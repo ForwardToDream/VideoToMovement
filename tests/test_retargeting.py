@@ -1,0 +1,93 @@
+"""Unit tests for retargeting stage (Mink IK on Roban S17 & serialization)."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from video_to_movement.common.schemas import HumanMotionData
+from video_to_movement.retargeting import (
+    export_leju_gmr_csv,
+    load_retargeting_config,
+    load_robot_spec,
+    load_robot_trajectory,
+    retarget_human_motion,
+    save_robot_trajectory,
+)
+
+
+def _make_synthetic_smpl24_motion(t_len: int = 12) -> HumanMotionData:
+    """Create a 12-frame standing + right-arm-raise SMPL-24 motion in Z-up."""
+    k3 = np.zeros((t_len, 24, 3), dtype=np.float32)
+    base = {
+        0: [0.0, 0.0, 0.90],    # pelvis
+        1: [0.0, 0.11, 0.88],   # left_hip
+        2: [0.0, -0.11, 0.88],  # right_hip
+        3: [0.0, 0.0, 1.02],    # spine1
+        4: [0.02, 0.11, 0.48],  # left_knee
+        5: [0.02, -0.11, 0.48], # right_knee
+        6: [0.0, 0.0, 1.18],    # spine2
+        7: [0.0, 0.11, 0.06],   # left_ankle
+        8: [0.0, -0.11, 0.06],  # right_ankle
+        9: [0.0, 0.0, 1.32],    # spine3
+        10: [0.14, 0.11, 0.01], # left_foot
+        11: [0.14, -0.11, 0.01],# right_foot
+        12: [0.0, 0.0, 1.44],   # neck
+        13: [0.0, 0.09, 1.38],  # left_collar
+        14: [0.0, -0.09, 1.38], # right_collar
+        15: [0.0, 0.0, 1.62],   # head
+        16: [0.0, 0.19, 1.38],  # left_shoulder
+        17: [0.0, -0.19, 1.38], # right_shoulder
+        18: [0.0, 0.22, 1.12],  # left_elbow
+        19: [0.0, -0.22, 1.12], # right_elbow
+        20: [0.0, 0.23, 0.88],  # left_wrist
+        21: [0.0, -0.23, 0.88], # right_wrist
+        22: [0.0, 0.23, 0.78],  # left_hand
+        23: [0.0, -0.23, 0.78], # right_hand
+    }
+    for idx, xyz in base.items():
+        k3[:, idx] = xyz
+
+    # Raise right arm forward & upward smoothly across frames
+    for t in range(t_len):
+        alpha = t / max(t_len - 1, 1)
+        k3[t, 19] = [0.22 * alpha, -0.20, 1.12 + 0.28 * alpha]
+        k3[t, 21] = [0.42 * alpha, -0.20, 0.88 + 0.62 * alpha]
+        k3[t, 23] = [0.48 * alpha, -0.20, 0.78 + 0.78 * alpha]
+
+    return HumanMotionData(
+        fps=30.0,
+        model_type="smpl",
+        root_transl=k3[:, 0].copy(),
+        global_orient=np.zeros((t_len, 3), dtype=np.float32),
+        body_pose=np.zeros((t_len, 63), dtype=np.float32),
+        foot_contact=np.ones((t_len, 2), dtype=np.float32),
+        keypoints_3d=k3,
+    )
+
+
+def test_mink_retargeter_and_io_roundtrip(tmp_path):
+    motion = _make_synthetic_smpl24_motion(t_len=12)
+    spec = load_robot_spec("config/robots/roban_s17/robot_roban_s17.yaml")
+    lo, hi = spec.pos_limits_rad
+
+    traj = retarget_human_motion(motion, output_dir=tmp_path)
+    assert traj.robot_name == "roban_s17"
+    assert traj.dof_pos.shape == (12, 21)
+    assert traj.root_pos.shape == (12, 3)
+    assert traj.root_rot.shape == (12, 4)
+    assert traj.com_pos is not None and np.all(np.isfinite(traj.com_pos))
+
+    # Strict joint limits compliance
+    assert np.all(traj.dof_pos >= np.array(lo) - 1e-4)
+    assert np.all(traj.dof_pos <= np.array(hi) + 1e-4)
+
+    # Right arm should move significantly more than stationary left arm
+    r_arm_disp = np.linalg.norm(traj.dof_pos[-1, 17:21] - traj.dof_pos[0, 17:21])
+    assert r_arm_disp > 0.3
+
+    loaded = load_robot_trajectory(tmp_path / "retargeted.pkl")
+    assert np.allclose(loaded.dof_pos, traj.dof_pos)
+
+    csv_path = export_leju_gmr_csv(traj, tmp_path / "out.csv")
+    rows = np.loadtxt(csv_path, delimiter=",")
+    assert rows.shape == (12, 28)

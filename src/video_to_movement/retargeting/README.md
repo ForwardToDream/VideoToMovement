@@ -1,8 +1,20 @@
-# 重定向模型
+# 重定向模块 (`retargeting`)
 
-- 定义 SMPL / SMPL-X 运动学表示、坐标系与统一骨架。
-- 对齐人体与机器人的尺度、关节及自由度。
-- 比较 Leju-GMR、PyRoki、Mink 与 Rig Unification 的 IK 或优化模型。
-- 明确关节限位、足部接触与自由度失配约束。
+基于 MuJoCo + Mink 微分逆运动学（QP 求解），将标准化 `HumanMotionData` 映射为 Roban S17 的 21 自由度 `RobotTrajectoryData`（保留关节限位、速度限位、尺度归一化与足部接触状态）。
+
+## 核心接口
+
+- [mink_retargeter.py](mink_retargeter.py)：`MinkHumanRetargeter`（按腿长/躯干比例自适应缩放并求解全身 QP IK）
+- [io.py](io.py)：`RobotTrajectoryData` `.pkl` / `.npz` 存取（基座四元数为 `xyzw`，关节为 XML 顺序）及 `leju-gmr` 兼容 CSV 导出
+- [runner.py](runner.py)：`retarget_human_motion` 与 CLI 入口
+
+## 运行方式
+
+```bash
+.venv/bin/python -m video_to_movement.retargeting \
+  --input data/human_motion/pop_gPO_sBM_c01_d10_mPO0_ch01/motion.npz
+```
+
+输出至 `data/retargeted_motion/<seq>/retargeted.pkl` 与 `retargeted.csv`。
 
 [Leju-GMR 源码与接口分析](leju_gmr_analysis.md)
