@@ -12,9 +12,10 @@
 
 ```bash
 .venv/bin/python -m video_to_movement.retargeting \
-  --input data/human_motion/pop_gPO_sBM_c01_d10_mPO0_ch01/motion.npz
+  --input runs/manual/pop-short/vision/motion.npz \
+  --output-dir runs/manual/pop-short/retargeting
 ```
 
-输出至 `data/retargeted_motion/<seq>/retargeted.pkl` 与 `retargeted.csv`。
+输出 `retargeted.pkl` 与 `retargeted.csv`。
 
 [Leju-GMR 源码与接口分析](leju_gmr_analysis.md)

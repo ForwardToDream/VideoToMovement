@@ -1,6 +1,6 @@
 # VideoToMovement
 
-从单目 RGB 舞蹈视频生成 Roban S17 人形机器人的原地舞蹈轨迹。当前已整理参考资料、机型配置与共享数据结构，端到端流程仍在开发。
+从单目 RGB 舞蹈视频生成 Roban S17 原地舞蹈轨迹，并用 MuJoCo 回放和评估。
 
 ## 首次克隆
 
@@ -13,6 +13,6 @@ bash scripts/setup/bootstrap.sh
 ## 项目导航
 
 - [模块依赖与数据流](src/video_to_movement/architecture.md) · [实施计划](ROADMAP.md)
-- [Python 源码](src/video_to_movement/README.md) · [测试](tests/)
+- [运行流水线](src/video_to_movement/pipeline/README.md) · [Python 源码](src/video_to_movement/README.md) · [测试](tests/)
 - [机器人配置](config/README.md) · [数据](data/README.md) · [实验](experiments/README.md)
 - [论文与上游源码](reference/README.md)

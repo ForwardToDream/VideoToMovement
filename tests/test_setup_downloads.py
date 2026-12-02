@@ -1,4 +1,5 @@
 import io
+import json
 import runpy
 import shutil
 import subprocess
@@ -10,12 +11,16 @@ import pytest
 
 
 SETUP_DIR = Path(__file__).resolve().parents[1] / "scripts" / "setup"
+CATALOG_PATH = SETUP_DIR.parents[1] / "data" / "raw_videos" / "aist_catalog.json"
 
 
 @pytest.fixture
 def run_setup_script(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     shutil.copytree(SETUP_DIR, repo / "scripts" / "setup")
+    catalog = repo / "data" / "raw_videos" / CATALOG_PATH.name
+    catalog.parent.mkdir(parents=True)
+    shutil.copyfile(CATALOG_PATH, catalog)
     monkeypatch.chdir(tmp_path)
 
     def run(name, *args):
@@ -53,18 +58,17 @@ def test_video_group_download_and_reuse(
     run_setup_script, monkeypatch, situation, folder, duration
 ):
     repo, run = run_setup_script
-    genres = ["PO", "LO", "WA", "MH", "JS", "LH"]
-    sequence_ids = [f"g{genre}_{situation}_c01_d01_m{genre}0_ch01" for genre in genres]
+    catalog = json.loads(CATALOG_PATH.read_text())
+    clips = {path: sequence for path, sequence in catalog.items() if path.startswith(f"{folder}/")}
+    raw = repo / "data" / "raw_videos"
+    old_short_video = raw / "short" / "pop_gPO_sBM_c01_d10_mPO0_ch01.mp4"
+    if folder == "short":
+        old_short_video.parent.mkdir()
+        old_short_video.write_bytes(b"a" * 500_000)
     requests = []
 
     def download(url_request, *, timeout):
-        requests.append(url_request.full_url)
-        if url_request.full_url.endswith(".csv"):
-            return io.BytesIO("\n".join(sequence_ids).encode())
-        if url_request.get_method() == "HEAD":
-            response = io.BytesIO()
-            response.headers = {"Content-Length": "40000000"}
-            return response
+        requests.append(Path(url_request.full_url).stem)
         return io.BytesIO(bytes(500_000))
 
     def probe(command, **kwargs):
@@ -76,12 +80,15 @@ def test_video_group_download_and_reuse(
     monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/ffprobe")
     monkeypatch.setattr(subprocess, "run", probe)
     run("download_dance_videos.py", "--situation", situation)
-    first_run_requests = len(requests)
-    assert first_run_requests > len(genres)
+    expected_downloads = set(clips.values())
+    if folder == "short":
+        expected_downloads.remove("gPO_sBM_c01_d10_mPO0_ch01")
+        assert not old_short_video.exists()
+        assert (raw / "short/pop-short.mp4").read_bytes() == b"a" * 500_000
+    assert sorted(requests) == sorted(expected_downloads)
     run("download_dance_videos.py", "--situation", situation)
-    assert len(requests) == first_run_requests
-    videos = list((repo / "data" / "raw_videos" / folder).glob("*.mp4"))
-    assert len(videos) == len(genres)
+    assert sorted(requests) == sorted(expected_downloads)
+    assert {p.relative_to(raw).as_posix() for p in (raw / folder).glob("*.mp4")} == set(clips)
 
 
 @pytest.mark.parametrize("migrate", [False, True])

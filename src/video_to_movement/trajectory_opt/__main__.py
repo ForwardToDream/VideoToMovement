@@ -18,11 +18,11 @@ def main() -> None:
     parser.add_argument("--input", required=True, help="Path to retargeted.pkl")
     parser.add_argument("--robot-config", default=str(DEFAULT_ROBOT_CONFIG))
     parser.add_argument("--opt-config", default=str(DEFAULT_OPT_CONFIG))
-    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
 
     in_path = Path(args.input)
-    out_dir = Path(args.output_dir) if args.output_dir else Path("data/optimized_motion") / in_path.parent.name
+    out_dir = Path(args.output_dir)
     traj = load_trajectory_pkl(in_path)
     opt = optimize_trajectory(
         traj,

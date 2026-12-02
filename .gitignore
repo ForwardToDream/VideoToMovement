@@ -29,9 +29,18 @@ venv/
 
 # Downloaded papers & source snapshots
 /reference/*
+!/reference/README.md
+!/reference/papers/
+/reference/papers/*
+!/reference/papers/README.md
+!/reference/third_party/
+/reference/third_party/*
+!/reference/third_party/README.md
 
-# Experiment outputs & logs
-/experiments/*
+# Local run archives and runtime assets
+/runs/
+/runtime/
+/experiments/logs/
 /data/human_motion/
 /data/retargeted_motion/
 /data/optimized_motion/

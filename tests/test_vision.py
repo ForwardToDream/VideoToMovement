@@ -158,7 +158,7 @@ def test_gvhmr_dict_adapter():
 
 
 def test_probe_real_short_video_if_present():
-    sample = Path("data/raw_videos/short/pop_gPO_sBM_c01_d10_mPO0_ch01.mp4")
+    sample = Path("data/raw_videos/short/pop-short.mp4")
     if not sample.is_file():
         pytest.skip("Sample short video not present")
     meta = probe_video(sample)

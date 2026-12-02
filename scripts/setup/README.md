@@ -18,3 +18,5 @@ bash scripts/setup/bootstrap.sh
 重跑时复用已有的有效资源。完整脚本会尝试各项下载，任一项失败时返回非零状态。视频使用条款见[数据说明](../../data/raw_videos/README.md)，模型权重见[数据目录](../../data/README.md)。
 
 参考项目以源码快照保存。旧检出的 Git 元数据会迁移到本地 `reference/.git-metadata-backup/`。备份保留原来的相对路径，`git-metadata` 对应原 `.git`。
+
+SAM3DBody 的源码由初始化脚本下载，模型和可执行文件按[视觉后端说明](../../src/video_to_movement/vision/README.md)准备。

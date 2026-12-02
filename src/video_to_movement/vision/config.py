@@ -8,16 +8,19 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+DEFAULT_SAM_BINARY = "runtime/sam3dbody/build/offline_sam_3dbody_render"
+DEFAULT_SAM_ORT_LIB = "runtime/sam3dbody/onnxruntime-gpu-1.32.0/lib"
+
 
 @dataclass
 class SAM3DBodyConfig:
     """Configuration for the SAM3DBody-cpp offline C++ backend."""
 
-    binary_path: str = "data/checkpoints/sam3dbody_build/offline_sam_3dbody_render"
+    binary_path: str = DEFAULT_SAM_BINARY
     onnx_dir: str = "data/checkpoints/sam3dbody"
     backbone_name: str = "backbone_fp16_trt.onnx"
     bvh_template: str = "reference/third_party/vision/SAM3DBody-cpp/bvh/lafan.bvh"
-    ort_lib_dir: str = "data/checkpoints/onnxruntime-gpu-1.32.0/lib"
+    ort_lib_dir: str = DEFAULT_SAM_ORT_LIB
     cuda_device: int = 0
     refined_pose: bool = True
     smoothing: str = "zero-phase"
@@ -76,7 +79,6 @@ class VisionConfig:
     """Top-level configuration parsed from config/robots/*/vision.yaml."""
 
     primary_backend: str = "sam3dbody"
-    secondary_backend: str = "rtmw3d"
     device: str = "auto"
     target_fps: float = 30.0
     static_cam: bool = True
@@ -103,17 +105,11 @@ def load_vision_config(path: str | Path) -> VisionConfig:
 
     return VisionConfig(
         primary_backend=str(v.get("primary_backend", "sam3dbody")),
-        secondary_backend=str(v.get("secondary_backend", "rtmw3d")),
         device=str(v.get("device", "auto")),
         target_fps=float(v.get("target_fps", 30.0)),
         static_cam=bool(cam_raw.get("static_cam", True)),
         sam3dbody=SAM3DBodyConfig(
-            binary_path=str(
-                sam_raw.get(
-                    "binary_path",
-                    "data/checkpoints/sam3dbody_build/offline_sam_3dbody_render",
-                )
-            ),
+            binary_path=str(sam_raw.get("binary_path", DEFAULT_SAM_BINARY)),
             onnx_dir=str(sam_raw.get("onnx_dir", "data/checkpoints/sam3dbody")),
             backbone_name=str(sam_raw.get("backbone_name", "backbone_fp16_trt.onnx")),
             bvh_template=str(
@@ -122,9 +118,7 @@ def load_vision_config(path: str | Path) -> VisionConfig:
                     "reference/third_party/vision/SAM3DBody-cpp/bvh/lafan.bvh",
                 )
             ),
-            ort_lib_dir=str(
-                sam_raw.get("ort_lib_dir", "data/checkpoints/onnxruntime-gpu-1.32.0/lib")
-            ),
+            ort_lib_dir=str(sam_raw.get("ort_lib_dir", DEFAULT_SAM_ORT_LIB)),
             cuda_device=int(sam_raw.get("cuda_device", 0)),
             refined_pose=bool(sam_raw.get("refined_pose", True)),
             smoothing=str(sam_raw.get("smoothing", "zero-phase")),

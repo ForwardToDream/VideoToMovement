@@ -47,8 +47,7 @@ def test_project_navigation_stays_short():
     local_resource_dirs = {
         ROOT / directory
         for directory in (
-            "data/raw_videos", "data/checkpoints", "data/human_motion",
-            "data/retargeted_motion", "data/optimized_motion", "experiments/logs",
+            "data/raw_videos", "data/checkpoints", "runs", "runtime",
             "reference/papers", "reference/third_party",
         )
     }

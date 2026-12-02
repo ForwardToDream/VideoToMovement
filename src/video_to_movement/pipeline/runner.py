@@ -22,28 +22,83 @@ from video_to_movement.simulation import (
 from video_to_movement.trajectory_opt import load_robot_limits, optimize_trajectory
 from video_to_movement.vision import extract_human_motion
 
-DEFAULT_PIPELINE_CONFIG = Path("config/robots/roban_s17/pipeline_roban_s17_inplace.yaml")
+from .run_storage import (
+    code_info,
+    reserve_run,
+    save_manifest,
+    snapshot_configs,
+    source_info,
+    timestamp,
+)
+
+DEFAULT_PIPELINE_CONFIG = Path("experiments/roban_s17_inplace_dance/pipeline.yaml")
 
 
 def run_pipeline(
     video_path: str | Path,
     pipeline_config_path: str | Path = DEFAULT_PIPELINE_CONFIG,
     render_video: bool = False,
+    *,
+    runs_dir: str | Path | None = None,
+    experiment: str | None = None,
+    vision_backend: str | None = None,
 ) -> Dict[str, Any]:
-    """Run the full video-to-humanoid-dance pipeline and return structured metrics."""
+    """Run the full pipeline into a new archive and return its report."""
     src_video = Path(video_path)
-    stem = src_video.stem
-    raw_cfg = (yaml.safe_load(Path(pipeline_config_path).read_text(encoding="utf-8")) or {}).get(
-        "pipeline", {}
-    )
-    cfgs = raw_cfg["configs"]
-    paths = raw_cfg["paths"]
+    config_path = Path(pipeline_config_path)
+    config_content = config_path.read_bytes()
+    raw_cfg = yaml.safe_load(config_content)["pipeline"]
+    experiment_name = experiment if experiment is not None else raw_cfg["name"]
+    archive_root = runs_dir if runs_dir is not None else raw_cfg.get("runs_dir", "runs")
+    source = source_info(src_video)
+    code = code_info()
+    run_dir = reserve_run(Path(archive_root), experiment_name, src_video)
+    record = {
+        "schema_version": 1,
+        "run_id": run_dir.name,
+        "experiment": experiment_name,
+        "started_at": timestamp(),
+        "status": "running",
+        "input": source,
+        "code": code,
+        "render_video": render_video,
+        "config": "config/pipeline.yaml",
+        "vision_backend_override": vision_backend,
+    }
+    save_manifest(run_dir, record)
+    try:
+        cfgs = snapshot_configs(run_dir, config_content, raw_cfg["configs"])
+        vision_config = yaml.safe_load(cfgs["vision"].read_text(encoding="utf-8")) or {}
+        vision_settings = vision_config.get("vision", vision_config)
+        if vision_backend is not None:
+            vision_settings["primary_backend"] = vision_backend
+            cfgs["vision"].write_text(yaml.safe_dump(vision_config, sort_keys=False), encoding="utf-8")
+        record["vision_backend"] = vision_settings.get("primary_backend")
+        report = _run_stages(src_video, cfgs, run_dir, render_video)
+        report.update(run_id=run_dir.name, experiment=experiment_name)
+        save_evaluation_report(report, run_dir / "report.json")
+    except BaseException as exc:
+        record.update(
+            status="failed",
+            finished_at=timestamp(),
+            error={"type": type(exc).__name__, "message": str(exc)},
+        )
+        save_manifest(run_dir, record)
+        raise
 
-    human_dir = Path(paths["human_motion_dir"]) / stem
-    retarget_dir = Path(paths["retargeted_motion_dir"]) / stem
-    opt_dir = Path(paths["optimized_motion_dir"]) / stem
-    exp_dir = Path(paths["experiments_dir"]) / stem
-    exp_dir.mkdir(parents=True, exist_ok=True)
+    record.update(status="succeeded", finished_at=timestamp(), report="report.json")
+    save_manifest(run_dir, record)
+    return {**report, "run_dir": str(run_dir)}
+
+
+def _run_stages(
+    src_video: Path, cfgs: dict[str, Path], run_dir: Path, render_video: bool
+) -> Dict[str, Any]:
+    human_dir = run_dir / "vision"
+    retarget_dir = run_dir / "retargeting"
+    opt_dir = run_dir / "trajectory_opt"
+    sim_dir = run_dir / "simulation"
+    sim_dir.mkdir()
 
     # 1. Vision extraction
     human_motion = extract_human_motion(
@@ -90,7 +145,7 @@ def run_pipeline(
     kin_sim = run_kinematic_playback(
         traj=optimized_traj,
         mjcf_xml=ctrl_cfg.mjcf_xml,
-        output_dir=exp_dir,
+        output_dir=sim_dir,
         render_preview=True,
         render_video=render_video,
         camera_distance=ctrl_cfg.camera_distance,
@@ -102,7 +157,7 @@ def run_pipeline(
         sim_dt=ctrl_cfg.sim_dt,
         fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
         fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
-        output_dir=exp_dir,
+        output_dir=sim_dir,
         render_preview=True,
         render_video=render_video,
         camera_distance=ctrl_cfg.camera_distance,
@@ -113,7 +168,7 @@ def run_pipeline(
             source_video=src_video,
             human_motion=human_motion,
             sim_video=kin_sim.video_path,
-            out_path=exp_dir / "compare_kinematic.mp4",
+            out_path=sim_dir / "compare_kinematic.mp4",
         )
 
     # 5. Quantitative evaluation
@@ -146,20 +201,26 @@ def run_pipeline(
         total_steps=phys_sim.total_steps,
     )
 
-    report: Dict[str, Any] = {
+    outputs = {
+        "human_motion_npz": human_dir / "motion.npz",
+        "human_motion_bvh": human_dir / "motion_lafan1.bvh",
+        "vision_preview": human_dir / "preview_2d3d.jpg",
+        "vision_video": human_dir / "preview_2d3d.mp4",
+        "retargeted_pkl": retarget_dir / "retargeted.pkl",
+        "retargeted_csv": retarget_dir / "retargeted.csv",
+        "optimized_pkl": opt_dir / "optimized.pkl",
+        "sim_kinematic_preview": kin_sim.preview_image_path,
+        "sim_physics_preview": phys_sim.preview_image_path,
+        "sim_kinematic_video": kin_sim.video_path,
+        "sim_physics_video": phys_sim.video_path,
+        "compare_kinematic_video": compare_video_path,
+    }
+    return {
         "video": str(src_video),
         "robot": ctrl_cfg.robot,
         "outputs": {
-            "human_motion_npz": str(human_dir / "motion.npz"),
-            "human_motion_bvh": str(human_dir / "motion_lafan1.bvh"),
-            "vision_preview": str(human_dir / "preview_2d3d.jpg"),
-            "retargeted_pkl": str(retarget_dir / "retargeted.pkl"),
-            "optimized_pkl": str(opt_dir / "optimized.pkl"),
-            "sim_kinematic_preview": str(kin_sim.preview_image_path) if kin_sim.preview_image_path else None,
-            "sim_physics_preview": str(phys_sim.preview_image_path) if phys_sim.preview_image_path else None,
-            "sim_kinematic_video": str(kin_sim.video_path) if kin_sim.video_path else None,
-            "sim_physics_video": str(phys_sim.video_path) if phys_sim.video_path else None,
-            "compare_kinematic_video": str(compare_video_path) if compare_video_path else None,
+            key: path.relative_to(run_dir).as_posix() if path is not None and path.is_file() else None
+            for key, path in outputs.items()
         },
         "retargeting_metrics": retarget_metrics,
         "optimization_metrics": opt_metrics,
@@ -170,5 +231,3 @@ def run_pipeline(
             "fell_at_step": phys_sim.fell_at_step,
         },
     }
-    save_evaluation_report(report, exp_dir / "report.json")
-    return report

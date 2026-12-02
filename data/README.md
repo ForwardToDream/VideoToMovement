@@ -1,5 +1,6 @@
 # 数据
 
-- [raw_videos/](raw_videos/README.md) 保存 AIST 原始视频。
-- `human_motion/`、`retargeted_motion/`、`optimized_motion/` 分别保存人体动作、重定向轨迹与优化轨迹。
-- `checkpoints/` 保存模型权重。SMPL-X 文件按 [视觉配置](../config/robots/roban_s17/vision.yaml) 放在 `data/checkpoints/body_models/smplx/`，获取方式见上游项目。
+- [raw_videos/](raw_videos/README.md) 保存 AIST 原始视频与来源清单。
+- `checkpoints/` 保存可复用模型权重。SAM3DBody 模型路径见[视觉配置](../config/robots/roban_s17/vision.yaml)。
+
+派生轨迹、预览和报告随[运行归档](../src/video_to_movement/pipeline/README.md)保存。

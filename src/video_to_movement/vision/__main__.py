@@ -20,8 +20,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--output-dir",
-        default=None,
-        help="Output directory (defaults to data/human_motion/<video_stem>).",
+        required=True,
+        help="Directory for this extraction.",
     )
     parser.add_argument(
         "--no-bvh",
@@ -43,7 +43,7 @@ def main() -> None:
     motion = extract_human_motion(
         video_path=Path(args.video),
         config_path=Path(args.config) if args.config else None,
-        output_dir=Path(args.output_dir) if args.output_dir else None,
+        output_dir=Path(args.output_dir),
         export_bvh=not args.no_bvh,
         render_preview=not args.no_preview,
         render_video=args.render_video,

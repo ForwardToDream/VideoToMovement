@@ -76,19 +76,21 @@ def main() -> None:
     parser.add_argument("--traj", required=True, help="Robot trajectory .pkl (optimized.pkl or retargeted.pkl).")
     parser.add_argument("--robot-config", default=str(DEFAULT_ROBOT_CONFIG), help="Robot YAML with mjcf_xml.")
     parser.add_argument("--mjcf", default=None, help="Optional override MJCF XML path.")
-    parser.add_argument("--out", default=None, help="Output directory for sim_kinematic.mp4 & preview.")
+    parser.add_argument("--out", "--output-dir", help="Output directory for rendered videos.")
     parser.add_argument("--source-video", default=None, help="Optional raw RGB video for comparison MP4.")
     parser.add_argument("--human-motion", default=None, help="Optional motion.npz for 3-panel comparison MP4.")
     parser.add_argument("--viewer", action="store_true", help="Open interactive MuJoCo 3D viewer.")
     parser.add_argument("--speed", type=float, default=1.0, help="Interactive viewer playback speed.")
     parser.add_argument("--no-loop", action="store_true", help="Play once in interactive viewer.")
     args = parser.parse_args()
+    if not args.viewer and not args.out:
+        parser.error("--out is required when rendering video")
 
     traj = _load_trajectory_pkl(Path(args.traj))
     mjcf = _resolve_mjcf(Path(args.robot_config), args.mjcf)
 
-    if args.out or not args.viewer:
-        out_dir = Path(args.out) if args.out else Path(args.traj).parent
+    if args.out:
+        out_dir = Path(args.out)
         res = run_kinematic_playback(
             traj=traj,
             mjcf_xml=mjcf,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Optional
 
 import numpy as np
@@ -43,11 +44,11 @@ def extract_human_motion(
     src_video = Path(video_path)
     cfg = load_vision_config(config_path) if config_path else VisionConfig()
 
-    out_root = (
-        Path(output_dir)
-        if output_dir is not None
-        else Path("data/human_motion") / src_video.stem
-    )
+    if output_dir is None:
+        scratch = Path("runs/standalone/vision")
+        scratch.mkdir(parents=True, exist_ok=True)
+        output_dir = mkdtemp(dir=scratch, prefix=f"{src_video.stem}-")
+    out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
     meta_in = probe_video(src_video)
@@ -55,6 +56,7 @@ def extract_human_motion(
     proc_video = resample_video_to_fps(
         src_video, resampled_path, target_fps=cfg.target_fps
     )
+    processed_video = resampled_path.name if proc_video == resampled_path else None
 
     kpts_2d: Optional[np.ndarray] = None
     scores_2d: Optional[np.ndarray] = None
@@ -84,10 +86,10 @@ def extract_human_motion(
                 "refined_pose": bool(cfg.sam3dbody.refined_pose),
                 "source_video": str(src_video),
                 "source_fps": meta_in.fps,
-                "processed_video": str(proc_video),
+                "processed_video": processed_video,
                 "coord_frame": "z_up",
                 "keypoint_names": list(SMPL_24_JOINT_NAMES),
-                "bvh_file": str(bvh_path),
+                "bvh_file": bvh_path.name,
             },
         )
     elif cfg.primary_backend == "rtmw3d":
@@ -123,7 +125,7 @@ def extract_human_motion(
                 **raw.metadata,
                 "source_video": str(src_video),
                 "source_fps": meta_in.fps,
-                "processed_video": str(proc_video),
+                "processed_video": processed_video,
                 "coord_frame": "z_up",
                 "keypoint_names": list(SMPL_24_JOINT_NAMES),
                 "mean_keypoint_score": float(np.mean(raw.scores[:, :23])),

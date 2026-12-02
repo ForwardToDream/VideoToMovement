@@ -33,11 +33,11 @@ def main() -> None:
     parser.add_argument("--input", required=True, help="Path to vision motion.npz")
     parser.add_argument("--robot-config", default=str(DEFAULT_ROBOT_CONFIG))
     parser.add_argument("--retarget-config", default=str(DEFAULT_RETARGET_CONFIG))
-    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
 
     in_path = Path(args.input)
-    out_dir = Path(args.output_dir) if args.output_dir else Path("data/retargeted_motion") / in_path.parent.name
+    out_dir = Path(args.output_dir)
     motion = _load_human_npz(in_path)
     traj = retarget_human_motion(
         motion,

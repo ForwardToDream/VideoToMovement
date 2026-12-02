@@ -1,0 +1,11 @@
+# Master Pipeline Configuration: Stationary Dance Video -> Leju Roban S17
+
+pipeline:
+  name: "roban_s17_inplace_dance"
+
+  configs:
+    robot: "config/robots/roban_s17/robot_roban_s17.yaml"
+    vision: "config/robots/roban_s17/vision.yaml"
+    retargeting: "config/robots/roban_s17/retargeting_roban_s17.yaml"
+    trajectory_opt: "config/robots/roban_s17/trajectory_opt_roban_s17.yaml"
+    control: "config/robots/roban_s17/control_roban_s17.yaml"

@@ -11,7 +11,8 @@
 
 ```bash
 .venv/bin/python -m video_to_movement.trajectory_opt \
-  --input data/retargeted_motion/pop_gPO_sBM_c01_d10_mPO0_ch01/retargeted.pkl
+  --input runs/manual/pop-short/retargeting/retargeted.pkl \
+  --output-dir runs/manual/pop-short/trajectory_opt
 ```
 
-输出至 `data/optimized_motion/<seq>/optimized.pkl`，含解析 `dof_vel`、`dof_acc` 与优化前后 Jerk 统计。
+输出 `optimized.pkl`，含 `dof_vel`、`dof_acc` 与优化前后 Jerk 统计。

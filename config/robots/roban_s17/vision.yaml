@@ -3,16 +3,15 @@
 
 vision:
   primary_backend: "sam3dbody"
-  secondary_backend: "rtmw3d"
   device: "auto"
   target_fps: 30.0  # Downsample 60fps source videos (e.g. AIST 59.94fps) to 30fps
 
   sam3dbody:
-    binary_path: "data/checkpoints/sam3dbody_build/offline_sam_3dbody_render"
+    binary_path: "runtime/sam3dbody/build/offline_sam_3dbody_render"
     onnx_dir: "data/checkpoints/sam3dbody"
     backbone_name: "backbone_fp16_trt.onnx"
     bvh_template: "reference/third_party/vision/SAM3DBody-cpp/bvh/lafan.bvh"
-    ort_lib_dir: "data/checkpoints/onnxruntime-gpu-1.32.0/lib"
+    ort_lib_dir: "runtime/sam3dbody/onnxruntime-gpu-1.32.0/lib"
     cuda_device: 0
     refined_pose: true
     smoothing: "zero-phase"

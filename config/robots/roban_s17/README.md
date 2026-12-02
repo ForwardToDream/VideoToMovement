@@ -1,6 +1,6 @@
 # Roban S17
 
-[原地舞蹈流程](pipeline_roban_s17_inplace.yaml) 汇总以下配置。
+[原地舞蹈流程](../../../experiments/roban_s17_inplace_dance/pipeline.yaml) 引用以下配置。
 
 | 配置 | 用途 |
 | --- | --- |

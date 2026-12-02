@@ -7,6 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ def resample_video_to_fps(
     """Resample video to exact target_fps via ffmpeg (time-consistent frame drop/dup).
 
     If source FPS already matches target_fps (within 0.2 Hz), returns src_path directly.
-    Reuses cached dst_path if it already exists with matching target_fps.
+    The output is generated from the current source on every call that needs resampling.
     """
     src = Path(src_path)
     dst = Path(dst_path)
@@ -83,37 +84,15 @@ def resample_video_to_fps(
     if abs(meta.fps - target_fps) <= 0.2:
         return src
 
-    if dst.is_file():
-        try:
-            cached = probe_video(dst)
-            if abs(cached.fps - target_fps) <= 0.2 and cached.nb_frames > 0:
-                return dst
-        except RuntimeError:
-            pass
-
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.with_name(f"{dst.stem}.tmp{dst.suffix}")
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(src),
-        "-vf",
-        f"fps={target_fps:.6f}",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "18",
-        str(tmp_dst),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        tmp_dst.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg resample failed for {src}: {res.stderr.strip()}")
-    tmp_dst.replace(dst)
+    with TemporaryDirectory(dir=dst.parent, prefix=".resample-") as directory:
+        tmp_dst = Path(directory) / dst.name
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(src), "-vf", f"fps={target_fps:.6f}",
+            "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18", str(tmp_dst),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg resample failed for {src}: {res.stderr.strip()}")
+        tmp_dst.replace(dst)
     return dst

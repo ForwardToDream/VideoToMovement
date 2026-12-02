@@ -1,0 +1,5 @@
+/reference/third_party/*/
+/reference/.git-metadata-backup/
+/data/checkpoints/
+/runs/
+/runtime/
