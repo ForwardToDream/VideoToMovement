@@ -18,7 +18,7 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-from video_to_movement.common.schemas import RobotTrajectoryData
+from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
 
 
 @dataclass
@@ -450,6 +450,193 @@ def render_side_by_side_comparison(
             _draw_hud(right_rs, title_right, origin=(12, 56))
 
             combined = np.hstack([left_rs, right_rs])
+            if writer is None:
+                ch, cw = combined.shape[:2]
+                writer = cv2.VideoWriter(
+                    str(out),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    sim_fps,
+                    (cw, ch),
+                )
+            writer.write(combined)
+            sim_idx += 1
+    finally:
+        src_cap.release()
+        sim_cap.release()
+        if writer is not None:
+            writer.release()
+
+    if out.is_file():
+        _transcode_h264(out)
+    return out
+
+
+_SMPL24_EDGES: Tuple[Tuple[int, int], ...] = (
+    (0, 1), (1, 4), (4, 7), (7, 10),
+    (0, 2), (2, 5), (5, 8), (8, 11),
+    (0, 3), (3, 6), (6, 9), (9, 12), (12, 15),
+    (9, 13), (13, 16), (16, 18), (18, 20), (20, 22),
+    (9, 14), (14, 17), (17, 19), (19, 21), (21, 23),
+)
+_LEFT_CHAINS = {1, 4, 7, 13, 16, 18, 20}
+_RIGHT_CHAINS = {2, 5, 8, 14, 17, 19, 21}
+
+
+def _project_points_3d(
+    pts: np.ndarray,
+    lookat: np.ndarray,
+    width: int,
+    height: int,
+    azimuth_deg: float = 148.0,
+    elevation_deg: float = -14.0,
+    distance: float = 2.6,
+    fovy_deg: float = 45.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Project Z-up 3D points using MuJoCo-matched free camera perspective."""
+    az = np.deg2rad(azimuth_deg)
+    el = np.deg2rad(elevation_deg)
+    fwd = np.array(
+        [np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)], dtype=np.float64
+    )
+    fwd /= max(np.linalg.norm(fwd), 1e-8)
+    world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    right = np.cross(fwd, world_up)
+    right /= max(np.linalg.norm(right), 1e-8)
+    up = np.cross(right, fwd)
+    up /= max(np.linalg.norm(up), 1e-8)
+
+    cam_pos = lookat - fwd * distance
+    rel = np.asarray(pts, dtype=np.float64) - cam_pos[None, :]
+    cx = rel @ right
+    cy = rel @ up
+    cz = np.maximum(rel @ fwd, 0.1)
+
+    fy = (0.5 * height) / np.tan(np.deg2rad(fovy_deg) * 0.5)
+    u = 0.5 * width + (cx / cz) * fy
+    v = 0.5 * height - (cy / cz) * fy
+    return np.column_stack([u, v]), cz
+
+
+def _render_human_3d_panel(
+    joints_3d: np.ndarray,
+    foot_contact: Optional[np.ndarray],
+    panel_wh: Tuple[int, int],
+    title: str,
+    t_s: float,
+) -> np.ndarray:
+    """Render 3D Z-up human skeleton from MuJoCo-matched camera with floor grid."""
+    w, h = int(panel_wh[0]), int(panel_wh[1])
+    panel = np.full((h, w, 3), 30, dtype=np.uint8)
+    cx, cy = float(joints_3d[0, 0]), float(joints_3d[0, 1])
+    lookat = np.array([cx, cy, 0.85], dtype=np.float64)
+
+    # Subtle z=0 perspective ground grid
+    grid_vals = np.linspace(-1.2, 1.2, 7)
+    for g in grid_vals:
+        line_x = np.array([[cx - 1.2, cy + g, 0.0], [cx + 1.2, cy + g, 0.0]])
+        uv_x, _ = _project_points_3d(line_x, lookat, w, h)
+        p1, p2 = tuple(np.round(uv_x[0]).astype(int)), tuple(np.round(uv_x[1]).astype(int))
+        cv2.line(panel, p1, p2, (58, 62, 66), 1, cv2.LINE_AA)
+
+        line_y = np.array([[cx + g, cy - 1.2, 0.0], [cx + g, cy + 1.2, 0.0]])
+        uv_y, _ = _project_points_3d(line_y, lookat, w, h)
+        q1, q2 = tuple(np.round(uv_y[0]).astype(int)), tuple(np.round(uv_y[1]).astype(int))
+        cv2.line(panel, q1, q2, (58, 62, 66), 1, cv2.LINE_AA)
+
+    uv, _ = _project_points_3d(joints_3d, lookat, w, h)
+    px = np.round(uv).astype(int)
+    for a, b in _SMPL24_EDGES:
+        if a < len(px) and b < len(px):
+            color = (
+                (110, 235, 130)
+                if a in _LEFT_CHAINS
+                else ((90, 165, 255) if a in _RIGHT_CHAINS else (235, 235, 235))
+            )
+            cv2.line(panel, tuple(px[a]), tuple(px[b]), color, 3, cv2.LINE_AA)
+
+    for j in range(min(len(px), 24)):
+        cv2.circle(panel, tuple(px[j]), 4, (255, 255, 255), -1, cv2.LINE_AA)
+
+    if foot_contact is not None:
+        if foot_contact[0] > 0.5 and 10 < len(px):
+            cv2.circle(panel, tuple(px[10]), 9, (90, 255, 110), 2, cv2.LINE_AA)
+        if foot_contact[1] > 0.5 and 11 < len(px):
+            cv2.circle(panel, tuple(px[11]), 9, (90, 255, 110), 2, cv2.LINE_AA)
+
+    _draw_hud(panel, f"{title} t={t_s:.2f}s", origin=(12, 28))
+    return panel
+
+
+def render_three_panel_comparison(
+    source_video: str | Path,
+    human_motion: HumanMotionData,
+    sim_video: str | Path,
+    out_path: str | Path,
+    title_left: str = "Human Dance",
+    title_mid: str = "Extracted 3D Human",
+    title_right: str = "Roban S17 (MuJoCo)",
+    target_height: int = 480,
+) -> Path:
+    """Synchronize raw video, extracted 3D human skeleton, and MuJoCo robot video into H.264 MP4."""
+    if human_motion.keypoints_3d is None:
+        raise ValueError("HumanMotionData.keypoints_3d is required for 3-panel comparison.")
+    src_cap = cv2.VideoCapture(str(source_video))
+    sim_cap = cv2.VideoCapture(str(sim_video))
+    if not src_cap.isOpened():
+        raise FileNotFoundError(f"Cannot open source video: {source_video}")
+    if not sim_cap.isOpened():
+        src_cap.release()
+        raise FileNotFoundError(f"Cannot open simulation video: {sim_video}")
+
+    sim_fps = float(sim_cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    src_fps = float(src_cap.get(cv2.CAP_PROP_FPS) or sim_fps)
+    human_fps = float(human_motion.fps)
+    kpts3d = np.asarray(human_motion.keypoints_3d, dtype=np.float64)
+    fc_arr = (
+        np.asarray(human_motion.foot_contact, dtype=np.float32)
+        if human_motion.foot_contact is not None
+        else None
+    )
+    t_human = kpts3d.shape[0]
+    mid_wh = (max(2, (target_height * 4 // 3) // 2 * 2), int(target_height))
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    writer: Optional[cv2.VideoWriter] = None
+    src_idx = -1
+    src_frame: Optional[np.ndarray] = None
+
+    try:
+        sim_idx = 0
+        while True:
+            ok_sim, sim_bgr = sim_cap.read()
+            if not ok_sim:
+                break
+
+            t_s = sim_idx / max(sim_fps, 1e-6)
+            target_src_idx = max(0, int(round(t_s * src_fps)))
+            while src_idx < target_src_idx:
+                ok_src, next_src = src_cap.read()
+                if not ok_src:
+                    break
+                src_frame = next_src
+                src_idx += 1
+
+            h_idx = min(t_human - 1, max(0, int(round(t_s * human_fps))))
+            left = src_frame if src_frame is not None else np.zeros_like(sim_bgr)
+            left_rs = _resize_to_height(left, target_height)
+            mid_rs = _render_human_3d_panel(
+                kpts3d[h_idx],
+                fc_arr[h_idx] if fc_arr is not None else None,
+                mid_wh,
+                title_mid,
+                t_s,
+            )
+            right_rs = _resize_to_height(sim_bgr, target_height)
+            _draw_hud(left_rs, title_left, origin=(12, 28))
+            _draw_hud(right_rs, title_right, origin=(12, 56))
+
+            combined = np.hstack([left_rs, mid_rs, right_rs])
             if writer is None:
                 ch, cw = combined.shape[:2]
                 writer = cv2.VideoWriter(

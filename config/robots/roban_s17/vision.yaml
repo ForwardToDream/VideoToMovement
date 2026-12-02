@@ -2,10 +2,25 @@
 # Optimized for stationary-camera, single-dancer, in-place dance videos
 
 vision:
-  primary_backend: "rtmw3d"
-  secondary_backend: "gvhmr"  # Used for Phase-2 comparison alongside WHAM
+  primary_backend: "sam3dbody"
+  secondary_backend: "rtmw3d"
   device: "auto"
   target_fps: 30.0  # Downsample 60fps source videos (e.g. AIST 59.94fps) to 30fps
+
+  sam3dbody:
+    binary_path: "data/checkpoints/sam3dbody_build/offline_sam_3dbody_render"
+    onnx_dir: "data/checkpoints/sam3dbody"
+    backbone_name: "backbone_fp16_trt.onnx"
+    bvh_template: "reference/third_party/vision/SAM3DBody-cpp/bvh/lafan.bvh"
+    ort_lib_dir: "data/checkpoints/onnxruntime-gpu-1.32.0/lib"
+    cuda_device: 0
+    refined_pose: true
+    smoothing: "zero-phase"
+    bw_cutoff: 6.0
+    interpolate_jitter: true
+    foot_contact: true
+    static_scene: true
+    max_persons: 1
 
   rtmw3d:
     backend: "onnxruntime"

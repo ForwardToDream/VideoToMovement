@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from video_to_movement.common.schemas import RobotTrajectoryData
+from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
 from video_to_movement.control import JointPDController, load_control_config
 from video_to_movement.evaluation import compute_tracking_and_stability_metrics, compute_trajectory_metrics
 from video_to_movement.simulation import (
     render_side_by_side_comparison,
+    render_three_panel_comparison,
     run_kinematic_playback,
     run_physics_rollout,
 )
@@ -139,3 +140,31 @@ def test_mujoco_video_render_and_side_by_side(tmp_path):
     assert cap.isOpened()
     assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 10
     cap.release()
+
+    kpts = np.zeros((10, 24, 3), dtype=np.float32)
+    kpts[:, :, 2] = 0.9
+    kpts[:, 10, 2] = 0.0
+    kpts[:, 11, 2] = 0.0
+    human_motion = HumanMotionData(
+        fps=25.0,
+        model_type="smpl",
+        root_transl=np.tile([0.0, 0.0, 0.9], (10, 1)).astype(np.float32),
+        global_orient=np.zeros((10, 3), dtype=np.float32),
+        body_pose=np.zeros((10, 63), dtype=np.float32),
+        betas=np.zeros((10,), dtype=np.float32),
+        foot_contact=np.ones((10, 2), dtype=np.float32),
+        keypoints_3d=kpts,
+    )
+    cmp3_mp4 = render_three_panel_comparison(
+        source_video=src_mp4,
+        human_motion=human_motion,
+        sim_video=kin.video_path,
+        out_path=tmp_path / "compare3.mp4",
+        target_height=120,
+    )
+    assert cmp3_mp4.is_file() and cmp3_mp4.stat().st_size > 1000
+    cap3 = cv2.VideoCapture(str(cmp3_mp4))
+    assert cap3.isOpened()
+    assert int(cap3.get(cv2.CAP_PROP_FRAME_COUNT)) == 10
+    assert int(cap3.get(cv2.CAP_PROP_FRAME_WIDTH)) > 300
+    cap3.release()

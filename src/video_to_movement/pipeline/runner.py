@@ -15,7 +15,7 @@ from video_to_movement.evaluation import (
 )
 from video_to_movement.retargeting import retarget_human_motion
 from video_to_movement.simulation import (
-    render_side_by_side_comparison,
+    render_three_panel_comparison,
     run_kinematic_playback,
     run_physics_rollout,
 )
@@ -109,8 +109,9 @@ def run_pipeline(
     )
     compare_video_path = None
     if render_video and kin_sim.video_path is not None and src_video.is_file():
-        compare_video_path = render_side_by_side_comparison(
+        compare_video_path = render_three_panel_comparison(
             source_video=src_video,
+            human_motion=human_motion,
             sim_video=kin_sim.video_path,
             out_path=exp_dir / "compare_kinematic.mp4",
         )

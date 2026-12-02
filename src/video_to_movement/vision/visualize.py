@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Iterable, Tuple
 
 import cv2
@@ -203,4 +205,32 @@ def render_preview_video(
     finally:
         cap.release()
         writer.release()
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is not None and out_path.is_file():
+        tmp = out_path.with_name(f".{out_path.stem}_raw{out_path.suffix}")
+        out_path.replace(tmp)
+        res = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(tmp),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            tmp.unlink(missing_ok=True)
+        else:
+            tmp.replace(out_path)
     return out_path

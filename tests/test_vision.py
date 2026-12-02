@@ -165,3 +165,170 @@ def test_probe_real_short_video_if_present():
     assert meta.width == 1920 and meta.height == 1080
     assert 59.0 < meta.fps < 61.0
     assert meta.duration_s > 10.0
+
+
+def test_sam3dbody_lafan_bvh_parser_and_zup_alignment(tmp_path):
+    from video_to_movement.vision.backends.sam3dbody import (
+        lafan_bvh_to_smpl24_zup,
+        parse_bvh_to_world_positions,
+    )
+    from video_to_movement.vision.config import PostprocessConfig
+    from video_to_movement.vision.postprocess import estimate_smpl24_foot_contact
+
+    # Minimal LAFAN1 BVH with Y-up (+X left, +Y up, +Z forward), offsets in cm
+    bvh_text = """HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0 95.0 0.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0.0 10.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT Spine1
+    {
+      OFFSET 0.0 12.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT Spine2
+      {
+        OFFSET 0.0 15.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT Neck
+        {
+          OFFSET 0.0 12.0 0.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          JOINT Head
+          {
+            OFFSET 0.0 14.0 0.0
+            CHANNELS 3 Zrotation Xrotation Yrotation
+            End Site
+            {
+              OFFSET 0.0 10.0 0.0
+            }
+          }
+        }
+        JOINT LeftShoulder
+        {
+          OFFSET 6.0 10.0 0.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          JOINT LeftArm
+          {
+            OFFSET 12.0 0.0 0.0
+            CHANNELS 3 Zrotation Xrotation Yrotation
+            JOINT LeftForeArm
+            {
+              OFFSET 25.0 0.0 0.0
+              CHANNELS 3 Zrotation Xrotation Yrotation
+              JOINT LeftHand
+              {
+                OFFSET 24.0 0.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                JOINT LeftHandMiddle1
+                {
+                  OFFSET 8.0 0.0 0.0
+                  CHANNELS 3 Zrotation Xrotation Yrotation
+                  End Site { OFFSET 5.0 0.0 0.0 }
+                }
+              }
+            }
+          }
+        }
+        JOINT RightShoulder
+        {
+          OFFSET -6.0 10.0 0.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          JOINT RightArm
+          {
+            OFFSET -12.0 0.0 0.0
+            CHANNELS 3 Zrotation Xrotation Yrotation
+            JOINT RightForeArm
+            {
+              OFFSET -25.0 0.0 0.0
+              CHANNELS 3 Zrotation Xrotation Yrotation
+              JOINT RightHand
+              {
+                OFFSET -24.0 0.0 0.0
+                CHANNELS 3 Zrotation Xrotation Yrotation
+                JOINT RightHandMiddle1
+                {
+                  OFFSET -8.0 0.0 0.0
+                  CHANNELS 3 Zrotation Xrotation Yrotation
+                  End Site { OFFSET -5.0 0.0 0.0 }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  JOINT LeftUpLeg
+  {
+    OFFSET 9.0 -5.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftLeg
+    {
+      OFFSET 0.0 -42.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT LeftFoot
+      {
+        OFFSET 0.0 -42.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT LeftToe
+        {
+          OFFSET 0.0 -6.0 14.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          End Site { OFFSET 0.0 0.0 6.0 }
+        }
+      }
+    }
+  }
+  JOINT RightUpLeg
+  {
+    OFFSET -9.0 -5.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT RightLeg
+    {
+      OFFSET 0.0 -42.0 0.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT RightFoot
+      {
+        OFFSET 0.0 -42.0 0.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT RightToe
+        {
+          OFFSET 0.0 -6.0 14.0
+          CHANNELS 3 Zrotation Xrotation Yrotation
+          End Site { OFFSET 0.0 0.0 6.0 }
+        }
+      }
+    }
+  }
+}
+MOTION
+Frames: 6
+Frame Time: 0.0333333
+""" + "\n".join(
+        " ".join(["10.0 95.0 -200.0"] + ["0.0"] * (24 * 3)) for _ in range(6)
+    ) + "\n"
+
+    bvh_file = tmp_path / "syn_lafan.bvh"
+    bvh_file.write_text(bvh_text, encoding="utf-8")
+
+    fps, _, world_m = parse_bvh_to_world_positions(bvh_file)
+    assert abs(fps - 30.0) < 0.05
+    assert world_m.shape[0] == 6
+
+    smpl24, out_fps, root_transl = lafan_bvh_to_smpl24_zup(bvh_file, PostprocessConfig())
+    assert abs(out_fps - 30.0) < 0.05
+    assert smpl24.shape == (6, 24, 3)
+    # Center XY at frame 0, ground Z=0 at toes/ankles
+    assert np.allclose(root_transl[0, :2], [0.0, 0.0], atol=1e-5)
+    assert abs(float(smpl24[0, 10, 2])) < 1e-4  # left_foot at z=0
+    assert smpl24[0, 15, 2] > smpl24[0, 0, 2] > smpl24[0, 10, 2]  # head > pelvis > foot
+    assert smpl24[0, 16, 1] > smpl24[0, 17, 1]  # left_shoulder +Y > right_shoulder -Y
+    assert smpl24[0, 10, 0] > smpl24[0, 7, 0]   # left_toe +X forward of left_ankle
+
+    fc = estimate_smpl24_foot_contact(smpl24, fps=out_fps)
+    assert fc.shape == (6, 2)
+    assert np.all(fc > 0.5)  # stationary feet are planted
