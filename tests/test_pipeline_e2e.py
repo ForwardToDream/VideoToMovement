@@ -7,7 +7,11 @@ import numpy as np
 from video_to_movement.common.schemas import RobotTrajectoryData
 from video_to_movement.control import JointPDController, load_control_config
 from video_to_movement.evaluation import compute_tracking_and_stability_metrics, compute_trajectory_metrics
-from video_to_movement.simulation import run_kinematic_playback, run_physics_rollout
+from video_to_movement.simulation import (
+    render_side_by_side_comparison,
+    run_kinematic_playback,
+    run_physics_rollout,
+)
 from video_to_movement.trajectory_opt import load_robot_limits
 
 
@@ -97,3 +101,41 @@ def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):
     )
     assert tm["joint_limit_violation_rate"] == 0.0
     assert 0.0 <= sm["episode_survival_ratio"] <= 1.0
+
+
+def test_mujoco_video_render_and_side_by_side(tmp_path):
+    import cv2
+
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    traj = _standing_traj(t_len=10, fps=25.0)
+    kin = run_kinematic_playback(
+        traj,
+        cfg.mjcf_xml,
+        output_dir=tmp_path,
+        render_preview=False,
+        render_video=True,
+        render_size=(160, 120),
+    )
+    assert kin.video_path is not None and kin.video_path.is_file()
+    assert kin.video_path.stat().st_size > 1000
+
+    src_mp4 = tmp_path / "src.mp4"
+    writer = cv2.VideoWriter(str(src_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (120, 160))
+    for _ in range(10):
+        writer.write(np.full((160, 120, 3), 80, dtype=np.uint8))
+    writer.release()
+
+    cmp_mp4 = render_side_by_side_comparison(
+        source_video=src_mp4,
+        sim_video=kin.video_path,
+        out_path=tmp_path / "compare.mp4",
+        target_height=120,
+    )
+    assert cmp_mp4.is_file() and cmp_mp4.stat().st_size > 1000
+    cap = cv2.VideoCapture(str(cmp_mp4))
+    assert cap.isOpened()
+    assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 10
+    cap.release()

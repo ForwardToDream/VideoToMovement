@@ -14,7 +14,11 @@ from video_to_movement.evaluation import (
     save_evaluation_report,
 )
 from video_to_movement.retargeting import retarget_human_motion
-from video_to_movement.simulation import run_kinematic_playback, run_physics_rollout
+from video_to_movement.simulation import (
+    render_side_by_side_comparison,
+    run_kinematic_playback,
+    run_physics_rollout,
+)
 from video_to_movement.trajectory_opt import load_robot_limits, optimize_trajectory
 from video_to_movement.vision import extract_human_motion
 
@@ -103,6 +107,13 @@ def run_pipeline(
         render_video=render_video,
         camera_distance=ctrl_cfg.camera_distance,
     )
+    compare_video_path = None
+    if render_video and kin_sim.video_path is not None and src_video.is_file():
+        compare_video_path = render_side_by_side_comparison(
+            source_video=src_video,
+            sim_video=kin_sim.video_path,
+            out_path=exp_dir / "compare_kinematic.mp4",
+        )
 
     # 5. Quantitative evaluation
     retarget_metrics = compute_trajectory_metrics(
@@ -145,6 +156,9 @@ def run_pipeline(
             "optimized_pkl": str(opt_dir / "optimized.pkl"),
             "sim_kinematic_preview": str(kin_sim.preview_image_path) if kin_sim.preview_image_path else None,
             "sim_physics_preview": str(phys_sim.preview_image_path) if phys_sim.preview_image_path else None,
+            "sim_kinematic_video": str(kin_sim.video_path) if kin_sim.video_path else None,
+            "sim_physics_video": str(phys_sim.video_path) if phys_sim.video_path else None,
+            "compare_kinematic_video": str(compare_video_path) if compare_video_path else None,
         },
         "retargeting_metrics": retarget_metrics,
         "optimization_metrics": opt_metrics,

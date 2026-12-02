@@ -8,10 +8,14 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
+import subprocess
+import time
 from typing import Callable, List, Optional, Tuple
 
 import cv2
 import mujoco as mj
+import mujoco.viewer
 import numpy as np
 
 from video_to_movement.common.schemas import RobotTrajectoryData
@@ -49,6 +53,67 @@ def _make_tracking_camera(lookat_xy: np.ndarray, distance: float) -> mj.MjvCamer
     return cam
 
 
+def _transcode_h264(mp4_path: Path) -> None:
+    """Re-encode an OpenCV mp4v file to H.264 yuv420p when ffmpeg/libx264 is available."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None or not mp4_path.is_file():
+        return
+    tmp_path = mp4_path.with_name(f".{mp4_path.stem}_raw{mp4_path.suffix}")
+    mp4_path.replace(tmp_path)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(tmp_path),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(mp4_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode == 0 and mp4_path.is_file() and mp4_path.stat().st_size > 0:
+        tmp_path.unlink(missing_ok=True)
+    else:
+        tmp_path.replace(mp4_path)
+
+
+def _draw_hud(
+    bgr: np.ndarray, text: str, origin: Tuple[int, int] = (12, 28)
+) -> np.ndarray:
+    """Draw a readable dark-backed HUD label on a BGR video frame."""
+    cv2.putText(
+        bgr,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (20, 20, 20),
+        4,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        bgr,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    return bgr
+
+
+def _ensure_offscreen_size(model: mj.MjModel, width: int, height: int) -> None:
+    model.vis.global_.offwidth = max(int(model.vis.global_.offwidth), int(width))
+    model.vis.global_.offheight = max(int(model.vis.global_.offheight), int(height))
+
+
 def _render_contact_sheet(
     frames_rgb: List[Tuple[int, float, np.ndarray]],
     out_path: Path,
@@ -58,16 +123,7 @@ def _render_contact_sheet(
     tiles = []
     for idx, t_s, rgb in frames_rgb:
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        cv2.putText(
-            bgr,
-            f"{title_prefix} t={t_s:.2f}s (f={idx})",
-            (12, 26),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
+        _draw_hud(bgr, f"{title_prefix} t={t_s:.2f}s (f={idx})")
         tiles.append(bgr)
 
     while len(tiles) < 6:
@@ -91,6 +147,7 @@ def run_kinematic_playback(
     render_preview: bool = True,
     render_video: bool = False,
     camera_distance: float = 2.0,
+    render_size: Tuple[int, int] = (640, 480),
 ) -> SimulationResult:
     """Replay RobotTrajectoryData kinematically in MuJoCo to extract CoM, feet, and renders."""
     model = mj.MjModel.from_xml_path(str(mjcf_xml))
@@ -113,13 +170,17 @@ def run_kinematic_playback(
     )
     sampled_frames: List[Tuple[int, float, np.ndarray]] = []
 
-    renderer = mj.Renderer(model, height=360, width=480) if (render_preview or render_video) else None
+    vid_w, vid_h = int(render_size[0]), int(render_size[1])
+    renderer = None
+    if render_preview or render_video:
+        _ensure_offscreen_size(model, vid_w, vid_h)
+        renderer = mj.Renderer(model, height=vid_h, width=vid_w)
     writer = None
     vid_path: Optional[Path] = None
     if render_video and output_dir is not None:
         vid_path = Path(output_dir) / "sim_kinematic.mp4"
         vid_path.parent.mkdir(parents=True, exist_ok=True)
-        writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), traj.fps, (480, 360))
+        writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), traj.fps, (vid_w, vid_h))
 
     try:
         for t in range(t_len):
@@ -139,12 +200,17 @@ def run_kinematic_playback(
                 if t in sample_indices:
                     sampled_frames.append((t, t / traj.fps, rgb.copy()))
                 if writer is not None:
-                    writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    _draw_hud(bgr, f"Kinematic t={t / traj.fps:.2f}s")
+                    writer.write(bgr)
     finally:
         if renderer is not None:
             renderer.close()
         if writer is not None:
             writer.release()
+
+    if vid_path is not None:
+        _transcode_h264(vid_path)
 
     preview_path: Optional[Path] = None
     if render_preview and sampled_frames and output_dir is not None:
@@ -192,6 +258,7 @@ def run_physics_rollout(
     render_preview: bool = True,
     render_video: bool = False,
     camera_distance: float = 2.0,
+    render_size: Tuple[int, int] = (640, 480),
 ) -> SimulationResult:
     """Run closed-loop 500 Hz MuJoCo physics simulation using compute_ctrl_fn(q, qd, q_des, qd_des)."""
     model = mj.MjModel.from_xml_path(str(mjcf_xml))
@@ -234,13 +301,17 @@ def run_physics_rollout(
         {min(t_len - 1, max(0, int(round(r * (t_len - 1))))) for r in (0.05, 0.15, 0.30, 0.50, 0.75, 0.95)}
     )
     sampled_frames: List[Tuple[int, float, np.ndarray]] = []
-    renderer = mj.Renderer(model, height=360, width=480) if (render_preview or render_video) else None
+    vid_w, vid_h = int(render_size[0]), int(render_size[1])
+    renderer = None
+    if render_preview or render_video:
+        _ensure_offscreen_size(model, vid_w, vid_h)
+        renderer = mj.Renderer(model, height=vid_h, width=vid_w)
     writer = None
     vid_path: Optional[Path] = None
     if render_video and output_dir is not None:
         vid_path = Path(output_dir) / "sim_physics.mp4"
         vid_path.parent.mkdir(parents=True, exist_ok=True)
-        writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), traj.fps, (480, 360))
+        writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), traj.fps, (vid_w, vid_h))
 
     sat_count = 0
     total_ctrl_elements = 0
@@ -285,12 +356,17 @@ def run_physics_rollout(
                 if t in sample_indices:
                     sampled_frames.append((t, t / traj.fps, rgb.copy()))
                 if writer is not None:
-                    writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    _draw_hud(bgr, f"Physics PD t={t / traj.fps:.2f}s")
+                    writer.write(bgr)
     finally:
         if renderer is not None:
             renderer.close()
         if writer is not None:
             writer.release()
+
+    if vid_path is not None:
+        _transcode_h264(vid_path)
 
     preview_path: Optional[Path] = None
     if render_preview and sampled_frames and output_dir is not None:
@@ -317,3 +393,120 @@ def run_physics_rollout(
         preview_image_path=preview_path,
         video_path=vid_path,
     )
+
+
+def _resize_to_height(frame: np.ndarray, target_h: int) -> np.ndarray:
+    h, w = frame.shape[:2]
+    scale = float(target_h) / float(max(h, 1))
+    new_w = max(2, int(round(w * scale)) // 2 * 2)
+    return cv2.resize(frame, (new_w, target_h), interpolation=cv2.INTER_AREA)
+
+
+def render_side_by_side_comparison(
+    source_video: str | Path,
+    sim_video: str | Path,
+    out_path: str | Path,
+    title_left: str = "Human Dance",
+    title_right: str = "Roban S17 (MuJoCo)",
+    target_height: int = 480,
+) -> Path:
+    """Synchronize source dance video and rendered MuJoCo video side-by-side into H.264 MP4."""
+    src_cap = cv2.VideoCapture(str(source_video))
+    sim_cap = cv2.VideoCapture(str(sim_video))
+    if not src_cap.isOpened():
+        raise FileNotFoundError(f"Cannot open source video: {source_video}")
+    if not sim_cap.isOpened():
+        src_cap.release()
+        raise FileNotFoundError(f"Cannot open simulation video: {sim_video}")
+
+    sim_fps = float(sim_cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    src_fps = float(src_cap.get(cv2.CAP_PROP_FPS) or sim_fps)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    writer: Optional[cv2.VideoWriter] = None
+    src_idx = -1
+    src_frame: Optional[np.ndarray] = None
+
+    try:
+        sim_idx = 0
+        while True:
+            ok_sim, sim_bgr = sim_cap.read()
+            if not ok_sim:
+                break
+
+            target_src_idx = max(0, int(round((sim_idx / max(sim_fps, 1e-6)) * src_fps)))
+            while src_idx < target_src_idx:
+                ok_src, next_src = src_cap.read()
+                if not ok_src:
+                    break
+                src_frame = next_src
+                src_idx += 1
+
+            left = src_frame if src_frame is not None else np.zeros_like(sim_bgr)
+            left_rs = _resize_to_height(left, target_height)
+            right_rs = _resize_to_height(sim_bgr, target_height)
+            _draw_hud(left_rs, title_left, origin=(12, 28))
+            _draw_hud(right_rs, title_right, origin=(12, 56))
+
+            combined = np.hstack([left_rs, right_rs])
+            if writer is None:
+                ch, cw = combined.shape[:2]
+                writer = cv2.VideoWriter(
+                    str(out),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    sim_fps,
+                    (cw, ch),
+                )
+            writer.write(combined)
+            sim_idx += 1
+    finally:
+        src_cap.release()
+        sim_cap.release()
+        if writer is not None:
+            writer.release()
+
+    if out.is_file():
+        _transcode_h264(out)
+    return out
+
+
+def launch_interactive_viewer(
+    traj: RobotTrajectoryData,
+    mjcf_xml: str | Path,
+    loop: bool = True,
+    playback_speed: float = 1.0,
+) -> None:
+    """Launch an interactive MuJoCo 3D viewer to play back RobotTrajectoryData."""
+    model = mj.MjModel.from_xml_path(str(mjcf_xml))
+    data = mj.MjData(model)
+    t_len = traj.root_pos.shape[0]
+    n_dof = traj.dof_pos.shape[1]
+    rr_wxyz = (
+        traj.root_rot[:, [3, 0, 1, 2]] if traj.quat_order == "xyzw" else traj.root_rot
+    )
+    frame_dt = 1.0 / max(float(traj.fps) * float(playback_speed), 1e-3)
+
+    with mj.viewer.launch_passive(model, data) as viewer:
+        viewer.cam.lookat[:] = [float(traj.root_pos[0, 0]), float(traj.root_pos[0, 1]), 0.65]
+        viewer.cam.distance = 2.0
+        viewer.cam.azimuth = 148.0
+        viewer.cam.elevation = -14.0
+        idx = 0
+        while viewer.is_running():
+            t0 = time.perf_counter()
+            data.qpos[:3] = traj.root_pos[idx]
+            data.qpos[3:7] = rr_wxyz[idx]
+            data.qpos[7 : 7 + n_dof] = traj.dof_pos[idx]
+            mj.mj_forward(model, data)
+            viewer.sync()
+
+            idx += 1
+            if idx >= t_len:
+                if loop:
+                    idx = 0
+                else:
+                    break
+            elapsed = time.perf_counter() - t0
+            if elapsed < frame_dt:
+                time.sleep(frame_dt - elapsed)

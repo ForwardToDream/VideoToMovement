@@ -1,6 +1,8 @@
-# 仿真验证模块 (`simulation`)
+# 仿真验证与视频渲染模块 (`simulation`)
 
-基于 MuJoCo（`MUJOCO_GL=egl` 离屏渲染）提供两类仿真验证入口：
+基于 MuJoCo 提供离屏渲染与交互式 3D 回放能力：
 
-- `run_kinematic_playback`：运动学逐帧回放，提取真实质心 `subtree_com`、双脚位置并输出 6 帧诊断拼图 `sim_kinematic_preview.jpg`
-- `run_physics_rollout`：500 Hz 动力学仿真与 50 Hz 关节驱动循环，记录倒地时刻、力矩饱和率与轨迹跟踪状态，并输出 `sim_physics_preview.jpg`
+- `run_kinematic_playback`：运动学逐帧回放，提取真实质心 `subtree_com` 与双脚位置，输出 6 帧诊断拼图 `sim_kinematic_preview.jpg`，开启 `render_video=True` 时导出 H.264 编码的完整视频 `sim_kinematic.mp4`。
+- `run_physics_rollout`：500 Hz 动力学仿真与 50 Hz 关节驱动循环，记录倒地时刻、力矩饱和率与轨迹跟踪状态，输出 `sim_physics_preview.jpg` 与完整视频 `sim_physics.mp4`。
+- `render_side_by_side_comparison`：将原始人类舞蹈视频与 MuJoCo 仿真视频按时间轴对齐并左右拼接导出为 `compare_kinematic.mp4`。
+- `launch_interactive_viewer` 与 `python -m video_to_movement.simulation`：支持命令行渲染 MP4 或打开交互式 MuJoCo 3D 窗口自由旋转/缩放视角观看舞蹈动作。

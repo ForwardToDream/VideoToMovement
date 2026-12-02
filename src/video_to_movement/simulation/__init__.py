@@ -1,9 +1,17 @@
 """Simulation stage: MuJoCo kinematic playback and physics rollout."""
 
-from .mujoco_sim import SimulationResult, run_kinematic_playback, run_physics_rollout
+from .mujoco_sim import (
+    SimulationResult,
+    launch_interactive_viewer,
+    render_side_by_side_comparison,
+    run_kinematic_playback,
+    run_physics_rollout,
+)
 
 __all__ = [
     "SimulationResult",
+    "launch_interactive_viewer",
+    "render_side_by_side_comparison",
     "run_kinematic_playback",
     "run_physics_rollout",
 ]

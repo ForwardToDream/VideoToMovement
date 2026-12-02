@@ -1,0 +1,100 @@
+"""CLI entry point for MuJoCo video rendering and interactive 3D playback."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import pickle
+from typing import Optional
+
+import numpy as np
+import yaml
+
+from video_to_movement.common.schemas import RobotTrajectoryData
+
+from .mujoco_sim import (
+    launch_interactive_viewer,
+    render_side_by_side_comparison,
+    run_kinematic_playback,
+)
+
+DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
+
+
+def _load_trajectory_pkl(path: Path) -> RobotTrajectoryData:
+    if not path.is_file():
+        raise FileNotFoundError(f"Trajectory file not found: {path}")
+    with path.open("rb") as f:
+        d = pickle.load(f)
+    return RobotTrajectoryData(
+        robot_name=str(d.get("robot", "roban_s17")),
+        fps=float(d["fps"]),
+        root_pos=np.asarray(d["root_pos"], dtype=np.float64),
+        root_rot=np.asarray(d["root_rot"], dtype=np.float64),
+        dof_pos=np.asarray(d["dof_pos"], dtype=np.float64),
+        joint_names=list(d.get("joint_names", [])),
+        quat_order=str(d.get("quat_order", "xyzw")),
+        dof_vel=np.asarray(d["dof_vel"], dtype=np.float64) if d.get("dof_vel") is not None else None,
+        dof_acc=np.asarray(d["dof_acc"], dtype=np.float64) if d.get("dof_acc") is not None else None,
+        foot_contact=np.asarray(d["foot_contact"], dtype=np.float32) if d.get("foot_contact") is not None else None,
+        com_pos=np.asarray(d["com_pos"], dtype=np.float64) if d.get("com_pos") is not None else None,
+        metadata=dict(d.get("metadata", {})),
+    )
+
+
+def _resolve_mjcf(robot_config: Path, mjcf_override: Optional[str]) -> Path:
+    if mjcf_override:
+        return Path(mjcf_override)
+    raw = yaml.safe_load(robot_config.read_text(encoding="utf-8")) or {}
+    mjcf = raw.get("robot", {}).get("mjcf_xml")
+    if not mjcf:
+        raise ValueError(f"robot.mjcf_xml missing in {robot_config}")
+    return Path(mjcf)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Render MuJoCo playback MP4 / side-by-side comparison or open interactive 3D viewer."
+    )
+    parser.add_argument("--traj", required=True, help="Robot trajectory .pkl (optimized.pkl or retargeted.pkl).")
+    parser.add_argument("--robot-config", default=str(DEFAULT_ROBOT_CONFIG), help="Robot YAML with mjcf_xml.")
+    parser.add_argument("--mjcf", default=None, help="Optional override MJCF XML path.")
+    parser.add_argument("--out", default=None, help="Output directory for sim_kinematic.mp4 & preview.")
+    parser.add_argument("--source-video", default=None, help="Optional raw RGB video for side-by-side MP4.")
+    parser.add_argument("--viewer", action="store_true", help="Open interactive MuJoCo 3D viewer.")
+    parser.add_argument("--speed", type=float, default=1.0, help="Interactive viewer playback speed.")
+    parser.add_argument("--no-loop", action="store_true", help="Play once in interactive viewer.")
+    args = parser.parse_args()
+
+    traj = _load_trajectory_pkl(Path(args.traj))
+    mjcf = _resolve_mjcf(Path(args.robot_config), args.mjcf)
+
+    if args.out or not args.viewer:
+        out_dir = Path(args.out) if args.out else Path(args.traj).parent
+        res = run_kinematic_playback(
+            traj=traj,
+            mjcf_xml=mjcf,
+            output_dir=out_dir,
+            render_preview=True,
+            render_video=True,
+        )
+        print(f"Saved MuJoCo kinematic video: {res.video_path}")
+        if args.source_video and res.video_path is not None:
+            cmp_path = render_side_by_side_comparison(
+                source_video=args.source_video,
+                sim_video=res.video_path,
+                out_path=out_dir / "compare_kinematic.mp4",
+            )
+            print(f"Saved side-by-side video: {cmp_path}")
+
+    if args.viewer:
+        launch_interactive_viewer(
+            traj=traj,
+            mjcf_xml=mjcf,
+            loop=not args.no_loop,
+            playback_speed=args.speed,
+        )
+
+
+if __name__ == "__main__":
+    main()
