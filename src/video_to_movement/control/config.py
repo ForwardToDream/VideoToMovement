@@ -1,0 +1,81 @@
+"""Configuration dataclasses and YAML loaders for robot control & simulation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List
+
+import numpy as np
+import yaml
+
+
+@dataclass
+class ControlConfig:
+    """Simulation, PD control, safety, and fall termination parameters."""
+
+    robot: str
+    mjcf_xml: Path
+    sim_dt: float
+    control_dt: float
+    camera_distance: float
+    kp_xml: np.ndarray
+    kd_xml: np.ndarray
+    pos_min_xml: np.ndarray
+    pos_max_xml: np.ndarray
+    torque_limits_xml: np.ndarray
+    xml_to_actuator_indices: List[int]
+    enable_torque_clip: bool
+    enable_joint_soft_limit: bool
+    soft_limit_margin_rad: float
+    emergency_damping_kd: float
+    fall_min_base_height_m: float
+    fall_max_roll_pitch_rad: float
+
+
+def load_control_config(
+    control_cfg_path: str | Path,
+    robot_cfg_path: str | Path,
+) -> ControlConfig:
+    """Load ControlConfig from control_*.yaml and robot_*.yaml."""
+    c_raw = (yaml.safe_load(Path(control_cfg_path).read_text(encoding="utf-8")) or {}).get(
+        "control", {}
+    )
+    r_raw = yaml.safe_load(Path(robot_cfg_path).read_text(encoding="utf-8")) or {}
+
+    sim = c_raw.get("simulation", {}) or {}
+    pd = c_raw.get("pd_controller", {}) or {}
+    gains_map = pd.get("gains_by_joint", {}) or {}
+    rl = c_raw.get("rl_tracker", {}) or {}
+    fall = rl.get("fall_termination", {}) or {}
+    safety = c_raw.get("safety", {}) or {}
+
+    joints = sorted(r_raw["joints"], key=lambda j: int(j["xml_index"]))
+    kp = np.array(
+        [float(gains_map.get(j["name"], {}).get("kp", 60.0)) for j in joints],
+        dtype=np.float64,
+    )
+    kd = np.array(
+        [float(gains_map.get(j["name"], {}).get("kd", 2.0)) for j in joints],
+        dtype=np.float64,
+    )
+
+    return ControlConfig(
+        robot=str(c_raw.get("robot", r_raw["robot"]["name"])),
+        mjcf_xml=Path(sim.get("mjcf_xml", r_raw["robot"]["mjcf_xml"])),
+        sim_dt=float(sim.get("sim_dt", 0.002)),
+        control_dt=float(sim.get("control_dt", 0.02)),
+        camera_distance=float(sim.get("camera_distance", 2.0)),
+        kp_xml=kp,
+        kd_xml=kd,
+        pos_min_xml=np.array([float(j["pos_limit_rad"][0]) for j in joints], dtype=np.float64),
+        pos_max_xml=np.array([float(j["pos_limit_rad"][1]) for j in joints], dtype=np.float64),
+        torque_limits_xml=np.array([float(j["torque_limit_nm"]) for j in joints], dtype=np.float64),
+        xml_to_actuator_indices=[int(i) for i in r_raw["joint_orders"]["xml_to_actuator_indices"]],
+        enable_torque_clip=bool(safety.get("enable_torque_clip", True)),
+        enable_joint_soft_limit=bool(safety.get("enable_joint_soft_limit", True)),
+        soft_limit_margin_rad=float(safety.get("soft_limit_margin_rad", 0.02)),
+        emergency_damping_kd=float(safety.get("emergency_damping_kd", 5.0)),
+        fall_min_base_height_m=float(fall.get("min_base_height_m", 0.45)),
+        fall_max_roll_pitch_rad=float(fall.get("max_roll_pitch_rad", 0.70)),
+    )

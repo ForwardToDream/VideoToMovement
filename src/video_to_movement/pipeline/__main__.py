@@ -1,0 +1,29 @@
+"""CLI entry point for full video-to-humanoid-dance pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+from .runner import DEFAULT_PIPELINE_CONFIG, run_pipeline
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run end-to-end RGB dance video -> Roban S17 trajectory & MuJoCo verification."
+    )
+    parser.add_argument("--video", required=True, help="Input dance video (.mp4).")
+    parser.add_argument("--config", default=str(DEFAULT_PIPELINE_CONFIG), help="Pipeline YAML.")
+    parser.add_argument("--render-video", action="store_true", help="Also export MP4 renders.")
+    args = parser.parse_args()
+
+    report = run_pipeline(
+        video_path=args.video,
+        pipeline_config_path=args.config,
+        render_video=args.render_video,
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

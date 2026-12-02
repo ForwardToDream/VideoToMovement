@@ -1,0 +1,99 @@
+"""End-to-end unit & integration tests for control, simulation, evaluation, and pipeline."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from video_to_movement.common.schemas import RobotTrajectoryData
+from video_to_movement.control import JointPDController, load_control_config
+from video_to_movement.evaluation import compute_tracking_and_stability_metrics, compute_trajectory_metrics
+from video_to_movement.simulation import run_kinematic_playback, run_physics_rollout
+from video_to_movement.trajectory_opt import load_robot_limits
+
+
+def _standing_traj(t_len: int = 25, fps: float = 50.0) -> RobotTrajectoryData:
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    dof = np.zeros((t_len, 21), dtype=np.float64)
+    # Slight balanced standing crouch
+    dof[:, 4] = 0.25  # leg_l4_joint (knee)
+    dof[:, 5] = -0.125
+    dof[:, 10] = 0.25  # leg_r4_joint (knee)
+    dof[:, 11] = -0.125
+    root_pos = np.tile(np.array([0.0, 0.0, 0.76]), (t_len, 1))
+    root_rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (t_len, 1))
+    return RobotTrajectoryData(
+        robot_name="roban_s17",
+        fps=fps,
+        root_pos=root_pos,
+        root_rot=root_rot,
+        dof_pos=dof,
+        joint_names=limits.joint_names,
+        quat_order="xyzw",
+        foot_contact=np.ones((t_len, 2), dtype=np.float32),
+    )
+
+
+def test_joint_pd_controller_maps_xml_to_actuator_and_clips():
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    pd = JointPDController(
+        kp_xml=cfg.kp_xml,
+        kd_xml=cfg.kd_xml,
+        torque_limits_xml=cfg.torque_limits_xml,
+        xml_to_actuator_indices=cfg.xml_to_actuator_indices,
+        pos_min_xml=cfg.pos_min_xml,
+        pos_max_xml=cfg.pos_max_xml,
+    )
+    q = np.zeros(21)
+    qd = np.zeros(21)
+    q_des = np.zeros(21)
+    # Perturb waist (xml idx 0 -> actuator idx 12) hugely to verify remapping and clipping
+    q_des[0] = 2.0
+    ctrl, sat = pd.compute_torques(q, qd, q_des, np.zeros(21))
+    assert sat[0]
+    assert abs(ctrl[12] - cfg.torque_limits_xml[0]) < 1e-6
+
+
+def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    pd = JointPDController(
+        kp_xml=cfg.kp_xml,
+        kd_xml=cfg.kd_xml,
+        torque_limits_xml=cfg.torque_limits_xml,
+        xml_to_actuator_indices=cfg.xml_to_actuator_indices,
+        pos_min_xml=cfg.pos_min_xml,
+        pos_max_xml=cfg.pos_max_xml,
+    )
+    traj = _standing_traj(t_len=25, fps=50.0)
+    kin = run_kinematic_playback(traj, cfg.mjcf_xml, output_dir=tmp_path, render_preview=False)
+    phys = run_physics_rollout(
+        traj,
+        cfg.mjcf_xml,
+        compute_ctrl_fn=pd.compute_torques,
+        sim_dt=cfg.sim_dt,
+        output_dir=tmp_path,
+        render_preview=False,
+    )
+    assert kin.survived_steps == 25
+    assert phys.survived_steps > 0
+    assert np.all(np.isfinite(phys.sim_com_pos))
+
+    tm = compute_trajectory_metrics(traj, pos_min=cfg.pos_min_xml, pos_max=cfg.pos_max_xml)
+    sm = compute_tracking_and_stability_metrics(
+        traj,
+        phys.sim_root_pos,
+        phys.sim_dof_pos,
+        phys.sim_com_pos,
+        phys.foot_pos_l,
+        phys.foot_pos_r,
+        phys.torque_saturation_rate,
+        phys.survived_steps,
+        phys.total_steps,
+    )
+    assert tm["joint_limit_violation_rate"] == 0.0
+    assert 0.0 <= sm["episode_survival_ratio"] <= 1.0

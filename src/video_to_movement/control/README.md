@@ -1,5 +1,6 @@
-# 稳定控制
+# 稳定控制模块 (`control`)
 
-离线阶段检查刚体动力学可行性，在线阶段比较关节 PD、WBC / TSID、MPC 与强化学习跟踪。
+提供关节空间 PD 控制基线与硬件安全限幅（后续扩展 WBC / TSID 与强化学习全身跟踪策略）。
 
-评估质心与 ZMP 裕度、足部滑移、接触力摩擦锥、关节超限及跌倒。测试单脚支撑、重心转移、快速挥臂与大幅躯干运动。
+- [config.py](config.py)：加载 `control_roban_s17.yaml` 与 `robot_roban_s17.yaml`
+- [pd.py](pd.py)：`JointPDController`，负责计算期望力矩、软限位保护、力矩限幅以及从 `xml_order`（腰部在索引 0）到 `actuator_order`（双腿 0..11、腰部 12）的索引重排
