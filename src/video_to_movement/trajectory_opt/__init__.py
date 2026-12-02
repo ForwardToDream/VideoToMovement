@@ -1,1 +1,27 @@
-"""Trajectory optimization stage: quintic/B-spline smoothing, min-jerk, feasibility."""
+"""Trajectory optimization stage: adaptive B-spline smoothing and kinematic limits."""
+
+from .config import (
+    RobotLimits,
+    TrajectoryOptConfig,
+    load_robot_limits,
+    load_trajectory_opt_config,
+)
+from .optimizer import (
+    detect_dance_keyframes,
+    optimize_robot_trajectory,
+    resample_trajectory,
+)
+from .runner import load_trajectory_pkl, optimize_trajectory, save_trajectory_pkl
+
+__all__ = [
+    "RobotLimits",
+    "TrajectoryOptConfig",
+    "detect_dance_keyframes",
+    "load_robot_limits",
+    "load_trajectory_opt_config",
+    "load_trajectory_pkl",
+    "optimize_robot_trajectory",
+    "optimize_trajectory",
+    "resample_trajectory",
+    "save_trajectory_pkl",
+]
