@@ -32,6 +32,10 @@ venv/
 
 # Experiment outputs & logs
 /experiments/*
+/data/human_motion/
+/data/retargeted_motion/
+/data/optimized_motion/
+/data/checkpoints/
 
 # OS / IDE
 .DS_Store

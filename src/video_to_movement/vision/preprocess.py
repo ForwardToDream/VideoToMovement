@@ -1,0 +1,119 @@
+"""Video metadata probing and true-FPS resampling via ffprobe / ffmpeg."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class VideoMeta:
+    """Metadata of an input video stream."""
+
+    path: Path
+    codec_name: str
+    width: int
+    height: int
+    fps: float
+    duration_s: float
+    nb_frames: int
+
+
+def probe_video(video_path: str | Path) -> VideoMeta:
+    """Inspect a video file with ffprobe and return VideoMeta."""
+    path = Path(video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Video file not found: {path}")
+
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration",
+        "-of",
+        "json",
+        str(path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffprobe failed for {path}: {res.stderr.strip()}")
+
+    streams = json.loads(res.stdout or "{}").get("streams", [])
+    if not streams:
+        raise RuntimeError(f"No video stream found in {path}")
+    s = streams[0]
+
+    rate_str = s.get("avg_frame_rate") or s.get("r_frame_rate") or "0/1"
+    if rate_str in {"0/0", "0"}:
+        rate_str = s.get("r_frame_rate") or "30/1"
+    fps = float(Fraction(rate_str))
+    duration_s = float(s.get("duration") or 0.0)
+    nb_frames = int(s.get("nb_frames") or round(duration_s * fps))
+
+    return VideoMeta(
+        path=path,
+        codec_name=str(s.get("codec_name", "unknown")),
+        width=int(s["width"]),
+        height=int(s["height"]),
+        fps=fps,
+        duration_s=duration_s,
+        nb_frames=nb_frames,
+    )
+
+
+def resample_video_to_fps(
+    src_path: str | Path,
+    dst_path: str | Path,
+    target_fps: float = 30.0,
+) -> Path:
+    """Resample video to exact target_fps via ffmpeg (time-consistent frame drop/dup).
+
+    If source FPS already matches target_fps (within 0.2 Hz), returns src_path directly.
+    Reuses cached dst_path if it already exists with matching target_fps.
+    """
+    src = Path(src_path)
+    dst = Path(dst_path)
+    meta = probe_video(src)
+    if abs(meta.fps - target_fps) <= 0.2:
+        return src
+
+    if dst.is_file():
+        try:
+            cached = probe_video(dst)
+            if abs(cached.fps - target_fps) <= 0.2 and cached.nb_frames > 0:
+                return dst
+        except RuntimeError:
+            pass
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.with_name(f"{dst.stem}.tmp{dst.suffix}")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src),
+        "-vf",
+        f"fps={target_fps:.6f}",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "18",
+        str(tmp_dst),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg resample failed for {src}: {res.stderr.strip()}")
+    tmp_dst.replace(dst)
+    return dst

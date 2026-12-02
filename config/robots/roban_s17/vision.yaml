@@ -2,10 +2,18 @@
 # Optimized for stationary-camera, single-dancer, in-place dance videos
 
 vision:
-  primary_backend: "gvhmr"
-  secondary_backend: "wham"  # Used for ablation comparison
-  device: "cuda"
-  target_fps: 30.0  # Downsample 60fps source videos (e.g. AIST 59.94fps) to 30fps for GVHMR/WHAM
+  primary_backend: "rtmw3d"
+  secondary_backend: "gvhmr"  # Used for Phase-2 comparison alongside WHAM
+  device: "auto"
+  target_fps: 30.0  # Downsample 60fps source videos (e.g. AIST 59.94fps) to 30fps
+
+  rtmw3d:
+    backend: "onnxruntime"
+    device: "auto"  # Uses CUDAExecutionProvider when available, else falls back cleanly to CPU
+    mode: "balanced"  # rtmlib Wholebody3d (YOLOX-M + RTMW3D-x 133 keypoints, Apache-2.0)
+    det_frequency: 5
+    tracking: false
+    min_keypoint_confidence: 0.25
 
   detection_and_2d_pose:
     detector: "yolov8x"
@@ -58,7 +66,7 @@ vision:
     method: "hybrid_kinematic"  # Use WHAM contact net when backend=wham, else kinematic velocity+height
     left_foot_joints: ["left_ankle", "left_foot"]
     right_foot_joints: ["right_ankle", "right_foot"]
-    velocity_threshold_m_s: 0.12
+    velocity_threshold_m_s: 0.22
     height_threshold_m: 0.06
     min_stance_frames: 3  # ~0.1s at 30fps
-    hysteresis_margin: 0.02
+    hysteresis_margin: 0.04

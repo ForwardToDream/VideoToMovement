@@ -1,0 +1,128 @@
+"""End-to-end orchestrator for monocular dance video -> HumanMotionData."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from video_to_movement.common.schemas import HumanMotionData
+
+from .backends.rtmw3d import RTMW3DBackend
+from .config import VisionConfig, load_vision_config
+from .io import save_human_motion
+from .postprocess import align_inplace_ground_and_root, estimate_foot_contact
+from .preprocess import probe_video, resample_video_to_fps
+from .skeleton import (
+    SMPL_24_JOINT_NAMES,
+    coco133_to_smpl24,
+    compute_smpl24_orientations,
+    export_lafan1_bvh,
+    unproject_rtmw3d_to_zup,
+)
+from .visualize import render_preview_sheet, render_preview_video
+
+DEFAULT_CONFIG_PATH = Path("config/robots/roban_s17/vision.yaml")
+
+
+def extract_human_motion(
+    video_path: str | Path,
+    config_path: str | Path | None = DEFAULT_CONFIG_PATH,
+    output_dir: str | Path | None = None,
+    export_bvh: bool = True,
+    render_preview: bool = True,
+    render_video: bool = False,
+) -> HumanMotionData:
+    """Extract standardized Z-up HumanMotionData from a monocular RGB dance video."""
+    src_video = Path(video_path)
+    cfg = load_vision_config(config_path) if config_path else VisionConfig()
+
+    out_root = (
+        Path(output_dir)
+        if output_dir is not None
+        else Path("data/human_motion") / src_video.stem
+    )
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    meta_in = probe_video(src_video)
+    resampled_path = out_root / f"input_{int(round(cfg.target_fps))}fps.mp4"
+    proc_video = resample_video_to_fps(
+        src_video, resampled_path, target_fps=cfg.target_fps
+    )
+
+    if cfg.primary_backend != "rtmw3d":
+        raise ValueError(
+            f"Unsupported primary_backend={cfg.primary_backend!r} for direct video extraction. "
+            "Use 'rtmw3d', or load precomputed GVHMR outputs via load_gvhmr_results()."
+        )
+
+    backend = RTMW3DBackend(cfg.rtmw3d)
+    raw = backend.extract(proc_video, fps=cfg.target_fps)
+
+    kpts_133_zup = unproject_rtmw3d_to_zup(
+        keypoints_2d=raw.keypoints_2d,
+        raw_z_rel_m=raw.keypoints_3d[..., 2],
+        image_size_wh=raw.image_size_wh,
+        scores=raw.scores,
+    )
+    aligned_133_zup, root_transl = align_inplace_ground_and_root(
+        kpts_133_zup, cfg=cfg.postprocess, fps=raw.fps
+    )
+    smpl24 = coco133_to_smpl24(aligned_133_zup, scores=raw.scores)
+    global_orient, body_pose = compute_smpl24_orientations(smpl24)
+    foot_contact = estimate_foot_contact(
+        aligned_133_zup, fps=raw.fps, cfg=cfg.foot_contact
+    )
+
+    motion = HumanMotionData(
+        fps=float(raw.fps),
+        model_type="smpl",
+        root_transl=root_transl.astype(np.float32),
+        global_orient=global_orient.astype(np.float32),
+        body_pose=body_pose.astype(np.float32),
+        betas=np.zeros((10,), dtype=np.float32),
+        foot_contact=foot_contact.astype(np.float32),
+        keypoints_3d=smpl24.astype(np.float32),
+        metadata={
+            **raw.metadata,
+            "source_video": str(src_video),
+            "source_fps": meta_in.fps,
+            "processed_video": str(proc_video),
+            "coord_frame": "z_up",
+            "keypoint_names": list(SMPL_24_JOINT_NAMES),
+            "mean_keypoint_score": float(np.mean(raw.scores[:, :23])),
+        },
+    )
+
+    save_human_motion(motion, out_root / "motion.npz")
+
+    if export_bvh:
+        export_lafan1_bvh(
+            smpl24=smpl24,
+            global_orient=global_orient,
+            body_pose=body_pose,
+            root_transl=root_transl,
+            fps=motion.fps,
+            output_path=out_root / "motion_lafan1.bvh",
+        )
+
+    if render_preview:
+        render_preview_sheet(
+            video_path=proc_video,
+            motion=motion,
+            out_image_path=out_root / "preview_2d3d.jpg",
+            keypoints_2d=raw.keypoints_2d,
+            scores=raw.scores,
+        )
+
+    if render_video:
+        render_preview_video(
+            video_path=proc_video,
+            motion=motion,
+            out_video_path=out_root / "preview_2d3d.mp4",
+            keypoints_2d=raw.keypoints_2d,
+            scores=raw.scores,
+        )
+
+    return motion

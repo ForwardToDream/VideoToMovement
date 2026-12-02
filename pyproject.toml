@@ -14,6 +14,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+vision = [
+    "opencv-python-headless>=4.9",
+    "pyyaml>=6.0",
+    "rtmlib>=0.0.13",
+    "onnxruntime-gpu>=1.18",
+]
+vision-cuda = [
+    "nvidia-cublas>=13.0",
+    "nvidia-cuda-runtime>=13.0",
+    "nvidia-cudnn-cu13>=9.0",
+    "nvidia-cufft>=12.0",
+    "nvidia-curand>=10.0",
+]
 dev = [
     "pytest>=7.4",
     "ruff>=0.4",
