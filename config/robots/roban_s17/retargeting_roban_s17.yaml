@@ -1,0 +1,47 @@
+# Human-to-Robot Motion Retargeting Configuration for Roban S17
+
+retargeting:
+  robot: "roban_s17"
+  primary_backend: "leju_gmr"
+  research_backend: "pyroki"  # Phase-2 optimization-based retargeting with explicit CoM/contact
+
+  leju_gmr:
+    repo_dir: "reference/third_party/retargeting/leju-gmr"
+    # Note: leju-gmr scripts/gvhmr_to_robot.py CLI choices currently only list ["roban_s14", "kuavo_s52"],
+    # whereas params.py IK_CONFIG_DICT["smplx"] already registers "roban_s17" -> smplx_to_s17.json.
+    # Our wrapper instantiates GeneralMotionRetargeting(src_human="smplx", tgt_robot="roban_s17") directly.
+    ik_configs:
+      smplx: "reference/third_party/retargeting/leju-gmr/general_motion_retargeting/ik_configs/smplx_to_s17.json"
+      smpl: "reference/third_party/retargeting/leju-gmr/general_motion_retargeting/ik_configs/smplx_to_s17.json"
+      bvh_leju: "reference/third_party/retargeting/leju-gmr/general_motion_retargeting/ik_configs/bvh_leju_to_s17.json"
+      bvh_lafan1: "reference/third_party/retargeting/leju-gmr/general_motion_retargeting/ik_configs/bvh_lafan1_to_s17.json"
+      bvh_qmai: "reference/third_party/retargeting/leju-gmr/general_motion_retargeting/ik_configs/bvh_qmai_to_s17.json"
+    solver: "daqp"
+    damping: 0.5
+    max_iter: 10
+    use_velocity_limit: true
+    max_joint_vel_rad_s: 9.424778  # 3 * pi
+    use_collision_avoidance: false  # Default collision patterns in leju-gmr target aelos; define s17 pairs before enabling
+    human_height_assumption_m: 1.8
+    ground_height_m: -0.01
+    initial_knee_flexion_fraction: 0.1
+    output:
+      format: "pkl"
+      fps: 50.0
+      root_rot_order: "xyzw"
+      dof_order: "xml_order"  # 21 DoFs matching biped_s17.xml
+
+  pyroki:
+    repo_dir: "reference/third_party/retargeting/pyroki"
+    urdf_path: "reference/third_party/retargeting/leju-gmr/assets/biped_s17/urdf/biped_s17.urdf"
+    weights:
+      upper_body_orientation: 12.0
+      hand_elbow_position: 8.0
+      foot_position: 25.0
+      foot_orientation: 15.0
+      pelvis_orientation: 10.0
+      joint_limit_penalty: 50.0
+      temporal_smoothness: 2.0
+      foot_contact_lock: 40.0
+      com_support_polygon: 20.0
+    human_scale_ratio_default: 0.80  # ~1.44m robot effective scale vs 1.8m human assumption

@@ -1,0 +1,77 @@
+# MuJoCo Simulation & Layered Stability Control Configuration for Roban S17
+
+control:
+  robot: "roban_s17"
+
+  simulation:
+    engine: "mujoco"
+    mjcf_xml: "reference/third_party/retargeting/leju-gmr/assets/biped_s17/xml/biped_s17.xml"
+    sim_dt: 0.002       # 500 Hz physics step
+    control_dt: 0.02    # 50 Hz high-level control / trajectory playback
+    decimation: 10
+    gravity: [0.0, 0.0, -9.81]
+    floor_friction: 0.6
+    camera_distance: 2.0
+
+  # Stage 1 baseline: Joint-space PD tracking (xml_order -> mapped to actuator_order at runtime)
+  pd_controller:
+    enable_gravity_compensation: false
+    gains_by_joint:
+      waist_yaw_joint: {kp: 80.0, kd: 3.0}
+      leg_l1_joint: {kp: 150.0, kd: 5.0}
+      leg_l2_joint: {kp: 150.0, kd: 5.0}
+      leg_l3_joint: {kp: 80.0, kd: 3.0}
+      leg_l4_joint: {kp: 150.0, kd: 5.0}
+      leg_l5_joint: {kp: 70.0, kd: 2.5}
+      leg_l6_joint: {kp: 60.0, kd: 2.5}
+      leg_r1_joint: {kp: 150.0, kd: 5.0}
+      leg_r2_joint: {kp: 150.0, kd: 5.0}
+      leg_r3_joint: {kp: 80.0, kd: 3.0}
+      leg_r4_joint: {kp: 150.0, kd: 5.0}
+      leg_r5_joint: {kp: 70.0, kd: 2.5}
+      leg_r6_joint: {kp: 60.0, kd: 2.5}
+      zarm_l1_joint: {kp: 35.0, kd: 1.5}
+      zarm_l2_joint: {kp: 40.0, kd: 1.5}
+      zarm_l3_joint: {kp: 30.0, kd: 1.2}
+      zarm_l4_joint: {kp: 30.0, kd: 1.2}
+      zarm_r1_joint: {kp: 35.0, kd: 1.5}
+      zarm_r2_joint: {kp: 40.0, kd: 1.5}
+      zarm_r3_joint: {kp: 30.0, kd: 1.2}
+      zarm_r4_joint: {kp: 30.0, kd: 1.2}
+
+  # Stage 2 model-based control: TSID / Whole-Body Control QP
+  wbc_tsid:
+    repo_dir: "reference/third_party/dynamics_and_opt/tsid"
+    pinocchio_repo: "reference/third_party/dynamics_and_opt/pinocchio"
+    control_dt: 0.002  # 500 Hz WBC QP loop
+    friction_coeff: 0.6
+    foot_contact_half_size_m:
+      x: 0.09
+      y: 0.045
+    zmp_safety_margin_m: 0.02
+    task_weights:
+      foot_contact: "hard"
+      com: 10.0
+      base_orientation: 5.0
+      upper_body_posture: 3.0
+      lower_body_posture: 1.0
+      torque_reg: 1.0e-4
+
+  # Stage 3 RL motion tracking interface (Isaac Lab / MuJoCo deployment)
+  rl_tracker:
+    reference_repos:
+      - "reference/third_party/control_and_rl/TWIST"
+      - "reference/third_party/control_and_rl/PBHC"
+      - "reference/third_party/control_and_rl/ASAP"
+    control_freq_hz: 50.0
+    action_scale: 0.25
+    policy_checkpoint: "data/checkpoints/rl_tracker_roban_s17.onnx"
+    fall_termination:
+      min_base_height_m: 0.45
+      max_roll_pitch_rad: 0.70
+
+  safety:
+    enable_torque_clip: true
+    enable_joint_soft_limit: true
+    soft_limit_margin_rad: 0.02
+    emergency_damping_kd: 5.0

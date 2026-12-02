@@ -1,0 +1,39 @@
+# Python / Build
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large media, datasets & checkpoints
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.npz
+*.pkl
+*.pt
+*.pth
+*.onnx
+*.ckpt
+*.safetensors
+*.bvh
+
+# Downloaded papers & source snapshots
+/reference/*
+
+# Experiment outputs & logs
+/experiments/*
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

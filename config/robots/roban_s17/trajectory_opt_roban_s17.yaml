@@ -1,0 +1,66 @@
+# Trajectory Smoothing, Rhythm Preservation & Feasibility Optimization for Roban S17
+
+trajectory_opt:
+  robot: "roban_s17"
+  input_fps: 30.0
+  output_fps: 50.0  # Target simulation/control frequency
+  method: "bspline"  # Primary: 5th-order B-spline; ablations: "quintic_poly", "savgol", "min_jerk_qp"
+
+  bspline:
+    degree: 5  # C3 continuity (continuous pos, vel, acc, jerk)
+    knot_interval_s: 0.06  # ~3 frames at 50Hz
+    solver: "scipy_slsqp"  # or "casadi_ipopt" for nonlinear CoM/contact constraints
+
+  ablation_profiles:
+    quintic_poly:
+      segment_duration_s: 0.2
+      enforce_boundary_vel_acc: true
+    savgol:
+      window_length: 11
+      polyorder: 3
+    min_jerk_qp:
+      horizon_mode: "global"
+      solver: "daqp"
+
+  weights:
+    posture_tracking:
+      waist: 1.2
+      left_arm: 1.5
+      right_arm: 1.5
+      left_leg: 1.0
+      right_leg: 1.0
+      root_pos: 2.0
+      root_rot: 2.0
+    velocity_rhythm: 0.5
+    acceleration: 0.05
+    jerk: 0.01
+    keyframe_locking: 5.0
+    com_stability: 2.0
+
+  adaptive_smoothing:
+    enabled: true
+    # Detect crisp dance beats / pose accents from upper-body angular speed & acceleration peaks
+    feature_joints:
+      - "waist_yaw_joint"
+      - "zarm_l1_joint"
+      - "zarm_l2_joint"
+      - "zarm_l4_joint"
+      - "zarm_r1_joint"
+      - "zarm_r2_joint"
+      - "zarm_r4_joint"
+    velocity_peak_percentile: 85
+    keyframe_window_s: 0.08
+    jerk_weight_scale_at_keyframe: 0.25  # Keep dance hits sharp
+    jerk_weight_scale_at_idle: 1.50      # Suppress jitter on slow holds
+
+  constraints:
+    joint_limit_margin_rad: 0.02
+    enforce_velocity_limits: true
+    enforce_acceleration_limits: true
+    enforce_torque_check_pinocchio: true
+    foot_contact_lock:
+      enabled: true
+      max_horizontal_slip_m: 0.005
+      stance_z_tolerance_m: 0.008
+    com_support_margin_m: 0.02
+    inplace_root_xy_bound_m: 0.80  # Sanity bound for Phase-1 stationary dance
