@@ -10,13 +10,13 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
+    "pyyaml>=6.0",
     "scipy>=1.11",
 ]
 
 [project.optional-dependencies]
 vision = [
     "opencv-python-headless>=4.9",
-    "pyyaml>=6.0",
 ]
 vision-cuda = [
     "nvidia-cublas>=13.0",

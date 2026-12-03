@@ -16,3 +16,12 @@ jobs:
           python-version: "3.10"
       - run: python -m pip install pytest
       - run: python -m pytest -q tests/test_architecture.py
+      - name: Smoke test the standalone retargeting wheel
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/retarget-venv"
+          runner_python="$RUNNER_TEMP/retarget-venv/bin/python"
+          wheel="$(find "$RUNNER_TEMP/wheels" -name 'video_to_movement-*.whl' -print -quit)"
+          "$runner_python" -m pip install "${wheel}[retargeting]"
+          cd "$RUNNER_TEMP"
+          "$runner_python" -m video_to_movement.retargeting --help

@@ -10,6 +10,8 @@
 
 ## 运行方式
 
+在运行环境中安装 `python -m pip install -e '.[retargeting]'`，并按[资源下载说明](../../../scripts/setup/README.md)准备机器人模型。
+
 ```bash
 .venv/bin/python -m video_to_movement.retargeting \
   --input runs/manual/pop-short/vision/motion.npz \
