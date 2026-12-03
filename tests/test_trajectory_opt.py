@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -177,3 +179,22 @@ def test_infeasible_export_reports_violations_after_projection():
 
     limits_only = TrajectoryOptConfig(enforce_velocity_limits=False, enforce_acceleration_limits=False)
     assert summarize_physical_feasibility(audit, limits_only)["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("num_frames,input_fps", [(12, 50.0), (12, 30.0), (1, 50.0)])
+def test_wxyz_optimization_preserves_base_orientation(num_frames, input_fps):
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    limits = replace(limits, mjcf_xml=None)
+    traj = RobotTrajectoryData(
+        robot_name="roban_s17",
+        fps=input_fps,
+        root_pos=np.tile([0.0, 0.0, 0.77], (num_frames, 1)),
+        root_rot=np.tile([1.0, 0.0, 0.0, 0.0], (num_frames, 1)),
+        dof_pos=np.zeros((num_frames, len(limits.joint_names))),
+        joint_names=limits.joint_names,
+        quat_order="wxyz",
+    )
+    opt = optimize_robot_trajectory(traj, limits, TrajectoryOptConfig())
+    assert opt.quat_order == "xyzw"
+    np.testing.assert_allclose(opt.root_rot, np.tile([0, 0, 0, 1], (opt.root_rot.shape[0], 1)))
+    assert np.isfinite(opt.metadata["trajectory_opt"]["keyframe_rmse_rad"])

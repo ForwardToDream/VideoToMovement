@@ -22,30 +22,34 @@ def resample_trajectory(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
     """Resample root_pos, root_rot (xyzw), dof_pos, foot_contact, com_pos to target_fps."""
     t_in_len = traj.root_pos.shape[0]
+    if t_in_len == 0:
+        raise ValueError("Cannot resample an empty trajectory")
     t_in = np.arange(t_in_len, dtype=np.float64) / float(traj.fps)
-    duration = t_in[-1]
+    q_in = traj.root_rot.astype(np.float64).copy()
+    if traj.quat_order == "wxyz":
+        q_in = q_in[:, [1, 2, 3, 0]]
+    elif traj.quat_order != "xyzw":
+        raise ValueError(f"Unsupported quat_order={traj.quat_order!r}")
+    for i in range(1, q_in.shape[0]):
+        if np.dot(q_in[i], q_in[i - 1]) < 0.0:
+            q_in[i] = -q_in[i]
     if t_in_len < 2 or abs(traj.fps - target_fps) < 1e-6:
         return (
             traj.root_pos.astype(np.float64).copy(),
-            traj.root_rot.astype(np.float64).copy(),
+            q_in,
             traj.dof_pos.astype(np.float64).copy(),
             traj.foot_contact.copy() if traj.foot_contact is not None else None,
             traj.com_pos.astype(np.float64).copy() if traj.com_pos is not None else None,
             t_in,
         )
 
+    duration = t_in[-1]
     n_out = max(2, int(round(duration * target_fps)) + 1)
     t_out = np.linspace(0.0, duration, n_out, dtype=np.float64)
 
     root_pos = CubicSpline(t_in, traj.root_pos.astype(np.float64), axis=0)(t_out)
     dof_pos = CubicSpline(t_in, traj.dof_pos.astype(np.float64), axis=0)(t_out)
 
-    q_in = traj.root_rot.astype(np.float64).copy()
-    if traj.quat_order == "wxyz":
-        q_in = q_in[:, [1, 2, 3, 0]]
-    for i in range(1, q_in.shape[0]):
-        if np.dot(q_in[i], q_in[i - 1]) < 0.0:
-            q_in[i] = -q_in[i]
     root_rot = Slerp(t_in, R.from_quat(q_in))(t_out).as_quat()
     for i in range(1, root_rot.shape[0]):
         if np.dot(root_rot[i], root_rot[i - 1]) < 0.0:
@@ -291,7 +295,10 @@ def optimize_robot_trajectory(
     jerk_w = np.full(t_len, cfg.jerk_scale_idle, dtype=np.float64)
     jerk_w[keyframes] = cfg.jerk_scale_keyframe
 
-    if cfg.method == "savgol":
+    if t_len == 1:
+        dof_opt, root_opt, root_rot_opt = dof_r, root_pos_r, root_rot_r
+        dof_vel, dof_acc = np.zeros_like(dof_r), np.zeros_like(dof_r)
+    elif cfg.method == "savgol":
         win = min(cfg.savgol_window_length, t_len if t_len % 2 == 1 else t_len - 1)
         if win >= cfg.savgol_polyorder + 2:
             dof_opt = savgol_filter(dof_r, window_length=win, polyorder=cfg.savgol_polyorder, axis=0)
@@ -374,6 +381,7 @@ def optimize_robot_trajectory(
         if np.any(active)
         else 1.0
     )
+    keyframe_rmse = float(np.sqrt(np.mean((dof_opt[keyframes] - dof_r[keyframes]) ** 2))) if np.any(keyframes) else 0.0
 
     return RobotTrajectoryData(
         robot_name=traj.robot_name,
@@ -397,7 +405,7 @@ def optimize_robot_trajectory(
                 "optimized_msj": opt_msj,
                 "jerk_reduction_ratio": float(raw_msj / max(opt_msj, 1e-12)),
                 "pose_rmse_rad": float(np.sqrt(np.mean((dof_opt - dof_r) ** 2))),
-                "keyframe_rmse_rad": float(np.sqrt(np.mean((dof_opt[keyframes] - dof_r[keyframes]) ** 2))),
+                "keyframe_rmse_rad": keyframe_rmse,
                 "amplitude_retention_ratio": amp_retention,
             },
             "physical_constraints": constraint_audit,
