@@ -149,9 +149,9 @@ class MinkHumanRetargeter:
             ("leg_r6_link", 50.0, 25.0),
             ("toe_r6_front", 45.0, 0.0),
             ("zarm_l3_link", 0.0, 14.0),
-            ("zarm_l4_link", 0.0, 12.0),
+            ("zarm_l4_link", 0.0, 14.0),
             ("zarm_r3_link", 0.0, 14.0),
-            ("zarm_r4_link", 0.0, 12.0),
+            ("zarm_r4_link", 0.0, 14.0),
         ]
         self.frame_tasks: Dict[str, mink.FrameTask] = {}
         self.tasks: List[mink.Task] = []
@@ -170,6 +170,13 @@ class MinkHumanRetargeter:
             pt = mink.PostureTask(self.model, cost=self.cfg.posture_weight)
             pt.set_target_from_configuration(self.configuration)
             self.tasks.append(pt)
+
+        # Temporal damping task anchored to previous frame's solved configuration
+        self.prev_pose_task = mink.PostureTask(self.model, cost=0.20)
+        self.prev_pose_task.set_target_from_configuration(self.configuration)
+        self.tasks.append(self.prev_pose_task)
+        self._prev_arm_y: Dict[str, np.ndarray] = {}
+        self._prev_foot_dir: Dict[str, np.ndarray] = {}
 
         self.limits: List[mink.Limit] = [mink.ConfigurationLimit(self.model)]
         if self.cfg.use_velocity_limit:
@@ -234,9 +241,13 @@ class MinkHumanRetargeter:
         p_r_ank = r_ank_raw.copy()
         p_r_ank[2] += z_shift
 
-        # Foot orientations: flat yaw-aligned when foot is near ground, tilted smoothly when lifted
-        l_foot_dir = _norm(np.array([pts[_L_FOOT, 0] - pts[_L_ANKLE, 0], pts[_L_FOOT, 1] - pts[_L_ANKLE, 1], 0.0]), pelvis_fwd)
-        r_foot_dir = _norm(np.array([pts[_R_FOOT, 0] - pts[_R_ANKLE, 0], pts[_R_FOOT, 1] - pts[_R_ANKLE, 1], 0.0]), pelvis_fwd)
+        # Foot orientations: continuous yaw-aligned foot forward vector with temporal fallback
+        prev_lf = self._prev_foot_dir.get("l", pelvis_fwd)
+        prev_rf = self._prev_foot_dir.get("r", pelvis_fwd)
+        l_foot_dir = _norm(np.array([pts[_L_FOOT, 0] - pts[_L_ANKLE, 0], pts[_L_FOOT, 1] - pts[_L_ANKLE, 1], 0.0]), prev_lf)
+        r_foot_dir = _norm(np.array([pts[_R_FOOT, 0] - pts[_R_ANKLE, 0], pts[_R_FOOT, 1] - pts[_R_ANKLE, 1], 0.0]), prev_rf)
+        self._prev_foot_dir["l"] = l_foot_dir.copy()
+        self._prev_foot_dir["r"] = r_foot_dir.copy()
         r_l_foot = _frame_from_zx(np.array([0.0, 0.0, 1.0]), l_foot_dir)
         r_r_foot = _frame_from_zx(np.array([0.0, 0.0, 1.0]), r_foot_dir)
         p_l_toe = p_l_ank + r_l_foot @ np.array([self.robot_foot_len, 0.0, self.robot_toe_z - self.robot_ankle_z])
@@ -252,22 +263,27 @@ class MinkHumanRetargeter:
         p_l_sh = _scale_pt(_L_SH, torso_scale, z_shift)
         p_r_sh = _scale_pt(_R_SH, torso_scale, z_shift)
 
-        # Arm frames: in biped_s17.xml, -Z of zarm_*3/4 points down along the arm!
-        # Construct frame with z = (proximal - distal), y_hint = torso_left for left arm / torso_right for right
+        # Arm frames: both zarm_l4_joint and zarm_r4_joint have hinge axis +Y ([0, 1, 0]) with negative
+        # flexion range, so elbow forward bend gives (f x u) along +Y without branch discontinuities.
         torso_left = r_torso[:, 1]
-        r_l_uarm = _frame_from_zx(pts[_L_SH] - pts[_L_ELB], torso_fwd)
-        l_uarm_bend = np.cross(pts[_L_ELB] - pts[_L_SH], pts[_L_WRI] - pts[_L_ELB])
-        if np.linalg.norm(l_uarm_bend) > 0.02:
-            r_l_farm = _frame_from_zy(pts[_L_ELB] - pts[_L_WRI], _norm(l_uarm_bend, torso_left))
-        else:
-            r_l_farm = _frame_from_zx(pts[_L_ELB] - pts[_L_WRI], torso_fwd)
 
-        r_r_uarm = _frame_from_zx(pts[_R_SH] - pts[_R_ELB], torso_fwd)
-        r_uarm_bend = np.cross(pts[_R_ELB] - pts[_R_SH], pts[_R_WRI] - pts[_R_ELB])
-        if np.linalg.norm(r_uarm_bend) > 0.02:
-            r_r_farm = _frame_from_zy(pts[_R_ELB] - pts[_R_WRI], _norm(r_uarm_bend, -torso_left))
-        else:
-            r_r_farm = _frame_from_zx(pts[_R_ELB] - pts[_R_WRI], torso_fwd)
+        def _arm_frames(side: str, sh_i: int, elb_i: int, wri_i: int) -> Tuple[np.ndarray, np.ndarray]:
+            u = _norm(pts[sh_i] - pts[elb_i], np.array([0.0, 0.0, 1.0]))
+            f = _norm(pts[elb_i] - pts[wri_i], u)
+            hinge_raw = np.cross(f, u)
+            bend_sin = float(np.linalg.norm(hinge_raw))
+            w = float(np.clip((bend_sin - 0.12) / 0.23, 0.0, 1.0)) ** 2
+            prev_y = self._prev_arm_y.get(side, torso_left)
+            prev_orth = _norm(prev_y - float(np.dot(prev_y, u)) * u, torso_left)
+            if float(np.dot(prev_orth, torso_left)) < 0.0 and bend_sin < 0.15:
+                prev_orth = -prev_orth
+            bend_y = hinge_raw / max(bend_sin, 1e-6) if bend_sin > 1e-6 else prev_orth
+            y_hinge = _norm(w * bend_y + (1.0 - w) * prev_orth, torso_left)
+            self._prev_arm_y[side] = y_hinge.copy()
+            return _frame_from_zy(u, y_hinge), _frame_from_zy(f, y_hinge)
+
+        r_l_uarm, r_l_farm = _arm_frames("l", _L_SH, _L_ELB, _L_WRI)
+        r_r_uarm, r_r_farm = _arm_frames("r", _R_SH, _R_ELB, _R_WRI)
 
         def _se3(rot: np.ndarray, pos: np.ndarray) -> mink.SE3:
             return mink.SE3.from_rotation_and_translation(mink.SO3.from_matrix(rot), pos)
@@ -304,6 +320,9 @@ class MinkHumanRetargeter:
             raise ValueError("MinkHumanRetargeter requires HumanMotionData.keypoints_3d with >= 24 SMPL joints.")
 
         self._init_neutral_pose(apply_knee_flex=True)
+        self._prev_arm_y.clear()
+        self._prev_foot_dir.clear()
+        self.prev_pose_task.set_target_from_configuration(self.configuration)
         k3 = np.asarray(motion.keypoints_3d, dtype=np.float64)
         t_len = k3.shape[0]
         leg_scale, torso_scale = self._compute_morph_scales(k3)
@@ -320,6 +339,7 @@ class MinkHumanRetargeter:
         ik_errors = np.zeros(t_len, dtype=np.float64)
 
         for t in range(t_len):
+            self.prev_pose_task.set_target_from_configuration(self.configuration)
             targets = self._build_frame_targets(k3[t], leg_scale, torso_scale, ground_z)
             for fname, se3 in targets.items():
                 self.frame_tasks[fname].set_target(se3)
@@ -337,7 +357,7 @@ class MinkHumanRetargeter:
                 )
                 self.configuration.integrate_inplace(vel, dt_ik)
                 curr_err = self._error_norm()
-                if prev_err - curr_err < 1e-4:
+                if prev_err - curr_err < 1e-5:
                     break
                 prev_err = curr_err
 

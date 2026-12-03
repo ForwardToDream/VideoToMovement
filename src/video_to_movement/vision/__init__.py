@@ -2,7 +2,7 @@
 
 from .config import VisionConfig, load_vision_config
 from .io import load_human_motion, save_human_motion, validate_human_motion
-from .postprocess import estimate_smpl24_foot_contact
+from .postprocess import estimate_smpl24_foot_contact, stabilize_smpl24_zup
 from .preprocess import VideoMeta, probe_video, resample_video_to_fps
 from .runner import extract_human_motion
 from .skeleton import (
@@ -24,5 +24,6 @@ __all__ = [
     "probe_video",
     "resample_video_to_fps",
     "save_human_motion",
+    "stabilize_smpl24_zup",
     "validate_human_motion",
 ]

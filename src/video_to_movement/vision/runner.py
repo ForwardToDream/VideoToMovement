@@ -12,7 +12,7 @@ from video_to_movement.common.schemas import HumanMotionData
 from .backends.sam3dbody import SAM3DBodyBackend, lafan_bvh_to_smpl24_zup
 from .config import SAM3DBODY_BACKEND, VisionConfig, load_vision_config
 from .io import save_human_motion
-from .postprocess import estimate_smpl24_foot_contact
+from .postprocess import stabilize_smpl24_zup
 from .preprocess import probe_video, resample_video_to_fps
 from .skeleton import SMPL_24_JOINT_NAMES, compute_smpl24_orientations
 from .visualize import render_preview_sheet, render_preview_video
@@ -51,13 +51,13 @@ def extract_human_motion(
     with TemporaryDirectory(dir=out_root, prefix=".sam3dbody-") as directory:
         temporary_bvh = Path(directory) / bvh_path.name
         backend.extract_bvh(proc_video, temporary_bvh)
-        smpl24, bvh_fps, root_transl = lafan_bvh_to_smpl24_zup(temporary_bvh, cfg.postprocess)
+        smpl24_raw, bvh_fps, _ = lafan_bvh_to_smpl24_zup(temporary_bvh, cfg.postprocess)
         if export_bvh:
             temporary_bvh.replace(bvh_path)
-    global_orient, body_pose = compute_smpl24_orientations(smpl24)
-    foot_contact = estimate_smpl24_foot_contact(
-        smpl24, fps=bvh_fps, cfg=cfg.foot_contact
+    smpl24, foot_contact, root_transl = stabilize_smpl24_zup(
+        smpl24_raw, fps=bvh_fps, post_cfg=cfg.postprocess, fc_cfg=cfg.foot_contact
     )
+    global_orient, body_pose = compute_smpl24_orientations(smpl24)
     motion = HumanMotionData(
         fps=float(bvh_fps),
         model_type="smpl",

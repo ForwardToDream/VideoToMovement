@@ -6,7 +6,11 @@ import numpy as np
 
 from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
 from video_to_movement.control import JointPDController, load_control_config
-from video_to_movement.evaluation import compute_tracking_and_stability_metrics, compute_trajectory_metrics
+from video_to_movement.evaluation import (
+    compute_tracking_and_stability_metrics,
+    compute_trajectory_metrics,
+    compute_vision_metrics,
+)
 from video_to_movement.simulation import (
     render_side_by_side_comparison,
     render_three_panel_comparison,
@@ -101,6 +105,7 @@ def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):
         phys.total_steps,
     )
     assert tm["joint_limit_violation_rate"] == 0.0
+    assert "acc_power_above_6hz_ratio" in tm
     assert 0.0 <= sm["episode_survival_ratio"] <= 1.0
 
 
@@ -168,3 +173,8 @@ def test_mujoco_video_render_and_side_by_side(tmp_path):
     assert int(cap3.get(cv2.CAP_PROP_FRAME_COUNT)) == 10
     assert int(cap3.get(cv2.CAP_PROP_FRAME_WIDTH)) > 300
     cap3.release()
+
+    vm = compute_vision_metrics(human_motion)
+    assert vm["num_frames"] == 10.0
+    assert "pelvis_hf_shake_x_mm" in vm
+    assert "human_acc_power_above_4hz_ratio" in vm

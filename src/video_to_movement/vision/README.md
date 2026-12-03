@@ -4,7 +4,7 @@
 
 ## 视觉后端
 
-[SAM3DBody-cpp](backends/sam3dbody.py) 调用 `offline_sam_3dbody_render`，输出 LAFAN1 BVH，再对齐至 Z-up SMPL-24 并估计足部接触。RTMW3D 已废弃，历史 `motion.npz` 可继续读取。
+[SAM3DBody-cpp](backends/sam3dbody.py) 调用 `offline_sam_3dbody_render`，输出 LAFAN1 BVH，对齐至 Z-up SMPL-24 后，通过分轴深度平滑与足部支撑锚定（[postprocess.py](postprocess.py)）消除前后呼吸抖动并估计足部接触。RTMW3D 已废弃，历史 `motion.npz` 可继续读取。
 
 ## 运行方式
 

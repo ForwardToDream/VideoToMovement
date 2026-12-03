@@ -11,6 +11,7 @@ from video_to_movement.control import JointPDController, load_control_config
 from video_to_movement.evaluation import (
     compute_tracking_and_stability_metrics,
     compute_trajectory_metrics,
+    compute_vision_metrics,
     save_evaluation_report,
 )
 from video_to_movement.retargeting import retarget_human_motion
@@ -166,6 +167,7 @@ def _run_stages(
         )
 
     # 5. Quantitative evaluation
+    vision_metrics = compute_vision_metrics(human_motion)
     retarget_metrics = compute_trajectory_metrics(
         retargeted_traj, pos_min=limits.pos_min, pos_max=limits.pos_max, vel_max=limits.vel_max
     )
@@ -216,6 +218,7 @@ def _run_stages(
             key: path.relative_to(run_dir).as_posix() if path is not None and path.is_file() else None
             for key, path in outputs.items()
         },
+        "vision_metrics": vision_metrics,
         "retargeting_metrics": retarget_metrics,
         "optimization_metrics": opt_metrics,
         "optimization_summary": optimized_traj.metadata.get("trajectory_opt", {}),

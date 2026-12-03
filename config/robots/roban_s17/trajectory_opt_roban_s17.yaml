@@ -9,6 +9,9 @@ trajectory_opt:
   bspline:
     degree: 5  # C3 continuity (continuous pos, vel, acc, jerk)
     knot_interval_s: 0.06  # ~3 frames at 50Hz
+    dof_cutoff_hz: 3.5
+    root_pos_cutoff_hz: 2.5
+    root_rot_cutoff_hz: 3.0
     solver: "scipy_slsqp"  # or "casadi_ipopt" for nonlinear CoM/contact constraints
 
   ablation_profiles:
@@ -33,8 +36,8 @@ trajectory_opt:
       root_rot: 2.0
     velocity_rhythm: 0.5
     acceleration: 0.05
-    jerk: 0.01
-    keyframe_locking: 5.0
+    jerk: 1.0
+    keyframe_locking: 3.0
     com_stability: 2.0
 
   adaptive_smoothing:
@@ -50,7 +53,8 @@ trajectory_opt:
       - "zarm_r4_joint"
     velocity_peak_percentile: 85
     keyframe_window_s: 0.08
-    jerk_weight_scale_at_keyframe: 0.25  # Keep dance hits sharp
+    min_keyframe_gap_s: 0.25
+    jerk_weight_scale_at_keyframe: 0.15  # Keep dance hits sharp
     jerk_weight_scale_at_idle: 1.50      # Suppress jitter on slow holds
 
   constraints:

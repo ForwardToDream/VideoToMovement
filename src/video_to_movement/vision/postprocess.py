@@ -1,11 +1,29 @@
-"""Foot contact estimation from Z-up human motion."""
+"""Foot contact estimation and monocular depth/root stabilization for Z-up human motion."""
 
 from __future__ import annotations
 
-import numpy as np
-from scipy.signal import savgol_filter
+from typing import Tuple
 
-from .config import FootContactConfig
+import numpy as np
+from scipy.signal import butter, savgol_filter, sosfiltfilt
+
+from .config import FootContactConfig, PostprocessConfig
+
+
+def _zero_phase_lowpass(
+    arr: np.ndarray,
+    fps: float,
+    cutoff_hz: float,
+    order: int = 4,
+) -> np.ndarray:
+    """Apply zero-phase Butterworth low-pass filtering along axis 0 with short-clip fallback."""
+    t_len = arr.shape[0]
+    nyq = 0.5 * float(fps)
+    if t_len < 15 or nyq <= 0.0 or cutoff_hz <= 0.0 or cutoff_hz >= 0.9 * nyq:
+        return arr.astype(np.float64, copy=True)
+    sos = butter(order, cutoff_hz / nyq, btype="low", output="sos")
+    padlen = min(3 * (2 * len(sos) + 1), t_len - 1)
+    return sosfiltfilt(sos, arr.astype(np.float64), axis=0, padlen=padlen)
 
 
 def _compute_side_contact(
@@ -80,3 +98,76 @@ def estimate_smpl24_foot_contact(
     for col, idxs in enumerate(([7, 10], [8, 11])):
         contacts[:, col] = _compute_side_contact(smpl24_zup[:, idxs, :], fps, cfg)
     return contacts
+
+
+def stabilize_smpl24_zup(
+    smpl24_zup: np.ndarray,
+    fps: float,
+    post_cfg: PostprocessConfig,
+    fc_cfg: FootContactConfig | None = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Suppress monocular depth breathing and anchor pelvis XY during foot stance.
+
+    Returns (stabilized_smpl24_zup, foot_contact, root_transl).
+    """
+    fc_cfg = fc_cfg or FootContactConfig()
+    pts_in = np.asarray(smpl24_zup, dtype=np.float32)
+    t_len = pts_in.shape[0]
+    if t_len < 4 or not post_cfg.stabilize_enabled:
+        fc = estimate_smpl24_foot_contact(pts_in, fps=fps, cfg=fc_cfg)
+        return pts_in.copy(), fc, pts_in[:, 0, :].copy()
+
+    root_raw = pts_in[:, 0, :].astype(np.float64)
+    local_raw = pts_in.astype(np.float64) - root_raw[:, None, :]
+
+    # Preserve crisp dance dynamics in local pose while removing >4.5 Hz regression noise
+    local_clean = _zero_phase_lowpass(local_raw, fps=fps, cutoff_hz=post_cfg.local_pose_cutoff_hz)
+    local_clean[:, 0, :] = 0.0
+
+    # Separately attenuate noisy monocular depth axis X vs lateral Y and vertical Z
+    root_lp = root_raw.copy()
+    root_lp[:, 0] = _zero_phase_lowpass(root_raw[:, 0], fps=fps, cutoff_hz=post_cfg.depth_cutoff_hz)
+    root_lp[:, 1:] = _zero_phase_lowpass(root_raw[:, 1:], fps=fps, cutoff_hz=post_cfg.lateral_cutoff_hz)
+
+    prelim = (root_lp[:, None, :] + local_clean).astype(np.float32)
+    fc = estimate_smpl24_foot_contact(prelim, fps=fps, cfg=fc_cfg)
+
+    strength = float(np.clip(post_cfg.contact_anchor_strength, 0.0, 1.0))
+    root_work = root_lp.copy()
+    if strength > 0.0:
+        l_mid_local = np.mean(local_clean[:, [7, 10], :2], axis=1)
+        r_mid_local = np.mean(local_clean[:, [8, 11], :2], axis=1)
+        for t in range(1, t_len):
+            delta_lp = root_lp[t, :2] - root_lp[t - 1, :2]
+            l_stance = fc[t - 1, 0] > 0.5 and fc[t, 0] > 0.5
+            r_stance = fc[t - 1, 1] > 0.5 and fc[t, 1] > 0.5
+            if l_stance or r_stance:
+                foot_deltas = []
+                if l_stance:
+                    foot_deltas.append(l_mid_local[t] - l_mid_local[t - 1])
+                if r_stance:
+                    foot_deltas.append(r_mid_local[t] - r_mid_local[t - 1])
+                d_local_xy = np.mean(foot_deltas, axis=0)
+                target_delta = (1.0 - strength) * delta_lp + strength * (-d_local_xy)
+                pred_xy = root_work[t - 1, :2] + target_delta
+                root_work[t, :2] = 0.92 * pred_xy + 0.08 * root_lp[t, :2]
+            else:
+                pred_xy = root_work[t - 1, :2] + delta_lp
+                root_work[t, :2] = 0.85 * pred_xy + 0.15 * root_lp[t, :2]
+
+    root_clean = root_work.copy()
+    root_clean[:, 0] = _zero_phase_lowpass(root_work[:, 0], fps=fps, cutoff_hz=post_cfg.depth_cutoff_hz)
+    root_clean[:, 1:] = _zero_phase_lowpass(root_work[:, 1:], fps=fps, cutoff_hz=post_cfg.lateral_cutoff_hz)
+
+    out = (root_clean[:, None, :] + local_clean).astype(np.float32)
+    if post_cfg.center_initial_xy:
+        xy0 = out[0, 0, :2].copy()
+        out[:, :, :2] -= xy0[None, None, :]
+    if post_cfg.align_ground_z:
+        foot_z = out[:, [7, 8, 10, 11], 2]
+        ground_z = float(np.percentile(np.min(foot_z, axis=1), 5.0))
+        out[:, :, 2] -= ground_z
+
+    final_fc = estimate_smpl24_foot_contact(out, fps=fps, cfg=fc_cfg)
+    root_transl = out[:, 0, :].astype(np.float32).copy()
+    return out, final_fc, root_transl

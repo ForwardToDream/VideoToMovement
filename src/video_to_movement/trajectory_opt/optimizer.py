@@ -6,7 +6,7 @@ from typing import Tuple
 
 import numpy as np
 from scipy.interpolate import BSpline, CubicSpline
-from scipy.signal import savgol_filter
+from scipy.signal import butter, savgol_filter, sosfiltfilt
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
@@ -78,16 +78,30 @@ def detect_dance_keyframes(
     if not feat_idx:
         feat_idx = list(range(dof_pos.shape[1]))
 
-    vel = np.gradient(dof_pos[:, feat_idx], 1.0 / fps, axis=0)
+    sig = dof_pos[:, feat_idx].astype(np.float64)
+    nyq = 0.5 * float(fps)
+    if t_len >= 15 and nyq > 3.5:
+        sos = butter(3, 3.0 / nyq, btype="low", output="sos")
+        sig = sosfiltfilt(sos, sig, axis=0, padlen=min(3 * (2 * len(sos) + 1), t_len - 1))
+
+    vel = np.gradient(sig, 1.0 / fps, axis=0)
     speed = np.linalg.norm(vel, axis=1)
     thr = float(np.percentile(speed, cfg.velocity_peak_percentile))
 
+    peaks = [
+        t
+        for t in range(1, t_len - 1)
+        if speed[t] >= thr and speed[t] >= speed[t - 1] and speed[t] >= speed[t + 1]
+    ]
+    min_gap = max(1, int(round(cfg.min_keyframe_gap_s * fps)))
+    selected: list[int] = []
+    for p in sorted(peaks, key=lambda idx: float(speed[idx]), reverse=True):
+        if all(abs(p - s) >= min_gap for s in selected):
+            selected.append(p)
+
     win = max(1, int(round(cfg.keyframe_window_s * fps)))
-    for t in range(1, t_len - 1):
-        if speed[t] >= thr and speed[t] >= speed[t - 1] and speed[t] >= speed[t + 1]:
-            lo = max(0, t - win)
-            hi = min(t_len, t + win + 1)
-            mask[lo:hi] = True
+    for t in selected:
+        mask[max(0, t - win) : min(t_len, t + win + 1)] = True
     mask[0] = True
     mask[-1] = True
     return mask
@@ -109,8 +123,9 @@ def _solve_adaptive_bspline(
     w_jerk: float,
     degree: int,
     knot_interval_s: float,
+    cutoff_hz: float = 3.5,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Fit a C^(k-2) B-spline minimizing tracking error + weighted acceleration & jerk."""
+    """Fit a C^(k-2) B-spline with dt-invariant frequency-calibrated acc & jerk penalties."""
     n_samples = t.shape[0]
     if n_samples <= degree + 2:
         vel = np.gradient(y_ref, t, axis=0)
@@ -129,13 +144,16 @@ def _solve_adaptive_bspline(
     D2 = _diff_matrix(n_samples, 2, dt) @ B
     D3 = _diff_matrix(n_samples, 3, dt) @ B
 
-    # Scale regularization so weights remain invariant to dt magnitude
+    # Continuous-time Butterworth-like cutoff calibration: |H(w)|^2 = 1 / (1 + (w/w_c)^6)
+    omega_c = 2.0 * np.pi * max(float(cutoff_hz), 0.2)
+    lam_acc = float(w_acc) / (omega_c ** 4)
+    lam_jerk = float(w_jerk) / (omega_c ** 6)
     w_t = track_weights[:, None]
     w_j = jerk_weights[: D3.shape[0], None]
     lhs = (
         B.T @ (w_t * B)
-        + (w_acc * (dt ** 3)) * (D2.T @ D2)
-        + (w_jerk * (dt ** 5)) * (D3.T @ (w_j * D3))
+        + lam_acc * (D2.T @ D2)
+        + lam_jerk * (D3.T @ (w_j * D3))
         + 1e-8 * np.eye(B.shape[1])
     )
     rhs = B.T @ (w_t * y_ref)
@@ -146,6 +164,51 @@ def _solve_adaptive_bspline(
     vel = spline.derivative(1)(t)
     acc = spline.derivative(2)(t)
     return pos, vel, acc
+
+
+def _smooth_root_rot_so3(
+    t: np.ndarray,
+    root_rot_xyzw: np.ndarray,
+    track_weights: np.ndarray,
+    jerk_weights: np.ndarray,
+    w_acc: float,
+    w_jerk: float,
+    degree: int,
+    knot_interval_s: float,
+    cutoff_hz: float,
+) -> np.ndarray:
+    """Smooth quaternion sequence in local Lie algebra so(3) tangent space."""
+    if root_rot_xyzw.shape[0] <= degree + 2:
+        return root_rot_xyzw.copy()
+    rots = R.from_quat(root_rot_xyzw)
+    r0 = rots[0]
+    rv = (r0.inv() * rots).as_rotvec()
+    # Keep rotation vectors continuous across +/- pi boundary
+    for i in range(1, rv.shape[0]):
+        nrm = float(np.linalg.norm(rv[i]))
+        if nrm > 1e-6:
+            cand = rv[i] - (2.0 * np.pi / nrm) * rv[i]
+            if np.linalg.norm(cand - rv[i - 1]) < np.linalg.norm(rv[i] - rv[i - 1]):
+                rv[i] = cand
+            cand_p = rv[i] + (2.0 * np.pi / nrm) * rv[i]
+            if np.linalg.norm(cand_p - rv[i - 1]) < np.linalg.norm(rv[i] - rv[i - 1]):
+                rv[i] = cand_p
+    rv_opt, _, _ = _solve_adaptive_bspline(
+        t=t,
+        y_ref=rv,
+        track_weights=track_weights,
+        jerk_weights=jerk_weights,
+        w_acc=w_acc,
+        w_jerk=w_jerk,
+        degree=degree,
+        knot_interval_s=knot_interval_s,
+        cutoff_hz=cutoff_hz,
+    )
+    q_opt = (r0 * R.from_rotvec(rv_opt)).as_quat()
+    for i in range(1, q_opt.shape[0]):
+        if np.dot(q_opt[i], q_opt[i - 1]) < 0.0:
+            q_opt[i] = -q_opt[i]
+    return q_opt
 
 
 def _smooth_quintic_segments(
@@ -252,11 +315,13 @@ def optimize_robot_trajectory(
             root_opt = savgol_filter(root_pos_r, window_length=win, polyorder=cfg.savgol_polyorder, axis=0)
         else:
             dof_opt, root_opt = dof_r.copy(), root_pos_r.copy()
+        root_rot_opt = root_rot_r.copy()
         dof_vel = np.gradient(dof_opt, dt, axis=0)
         dof_acc = np.gradient(dof_vel, dt, axis=0)
     elif cfg.method == "quintic_poly":
         dof_opt, dof_vel, dof_acc = _smooth_quintic_segments(t, dof_r, cfg.quintic_segment_s)
         root_opt, _, _ = _smooth_quintic_segments(t, root_pos_r, cfg.quintic_segment_s)
+        root_rot_opt = root_rot_r.copy()
     else:
         # Per-group tracking scaling combined with adaptive beat-aware jerk penalties
         dof_opt = np.zeros_like(dof_r)
@@ -274,6 +339,7 @@ def optimize_robot_trajectory(
                 w_jerk=cfg.weight_jerk,
                 degree=cfg.bspline_degree,
                 knot_interval_s=cfg.knot_interval_s,
+                cutoff_hz=cfg.dof_cutoff_hz,
             )
             dof_opt[:, cols] = p_g
             dof_vel[:, cols] = v_g
@@ -289,6 +355,18 @@ def optimize_robot_trajectory(
             w_jerk=cfg.weight_jerk,
             degree=cfg.bspline_degree,
             knot_interval_s=cfg.knot_interval_s,
+            cutoff_hz=cfg.root_pos_cutoff_hz,
+        )
+        root_rot_opt = _smooth_root_rot_so3(
+            t=t,
+            root_rot_xyzw=root_rot_r,
+            track_weights=track_w * rw,
+            jerk_weights=jerk_w,
+            w_acc=cfg.weight_acc,
+            w_jerk=cfg.weight_jerk,
+            degree=cfg.bspline_degree,
+            knot_interval_s=cfg.knot_interval_s,
+            cutoff_hz=cfg.root_rot_cutoff_hz,
         )
 
     # Enforce hard joint position margins & velocity limits, then refresh derivatives
@@ -319,12 +397,20 @@ def optimize_robot_trajectory(
 
     opt_jerk = np.diff(dof_opt, n=3, axis=0) / (dt ** 3) if t_len > 4 else np.zeros((1, dof_opt.shape[1]))
     opt_msj = float(np.mean(opt_jerk ** 2))
+    raw_std = np.std(dof_r, axis=0)
+    opt_std = np.std(dof_opt, axis=0)
+    active = raw_std > 0.02
+    amp_retention = (
+        float(np.mean(opt_std[active] / np.maximum(raw_std[active], 1e-6)))
+        if np.any(active)
+        else 1.0
+    )
 
     return RobotTrajectoryData(
         robot_name=traj.robot_name,
         fps=float(cfg.output_fps),
         root_pos=root_opt,
-        root_rot=root_rot_r,
+        root_rot=root_rot_opt,
         dof_pos=dof_opt,
         joint_names=list(joint_names),
         quat_order="xyzw",
@@ -343,6 +429,7 @@ def optimize_robot_trajectory(
                 "jerk_reduction_ratio": float(raw_msj / max(opt_msj, 1e-12)),
                 "pose_rmse_rad": float(np.sqrt(np.mean((dof_opt - dof_r) ** 2))),
                 "keyframe_rmse_rad": float(np.sqrt(np.mean((dof_opt[keyframes] - dof_r[keyframes]) ** 2))),
+                "amplitude_retention_ratio": amp_retention,
             },
         },
     )

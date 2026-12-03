@@ -47,6 +47,11 @@ class PostprocessConfig:
 
     center_initial_xy: bool = True
     align_ground_z: bool = True
+    stabilize_enabled: bool = True
+    depth_cutoff_hz: float = 1.8
+    lateral_cutoff_hz: float = 3.5
+    local_pose_cutoff_hz: float = 4.5
+    contact_anchor_strength: float = 0.85
 
 
 @dataclass
@@ -99,6 +104,11 @@ def load_vision_config(path: str | Path) -> VisionConfig:
         postprocess=PostprocessConfig(
             center_initial_xy=bool(coord_raw.get("center_initial_xy", True)),
             align_ground_z=bool(coord_raw.get("align_ground_z", True)),
+            stabilize_enabled=bool(coord_raw.get("stabilize_enabled", True)),
+            depth_cutoff_hz=float(coord_raw.get("depth_cutoff_hz", 1.8)),
+            lateral_cutoff_hz=float(coord_raw.get("lateral_cutoff_hz", 3.5)),
+            local_pose_cutoff_hz=float(coord_raw.get("local_pose_cutoff_hz", 4.5)),
+            contact_anchor_strength=float(coord_raw.get("contact_anchor_strength", 0.85)),
         ),
         foot_contact=FootContactConfig(
             velocity_threshold_m_s=float(

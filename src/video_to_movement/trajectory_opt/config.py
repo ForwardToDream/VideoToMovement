@@ -47,8 +47,11 @@ class TrajectoryOptConfig:
         }
     )
     weight_acc: float = 0.05
-    weight_jerk: float = 0.01
-    keyframe_locking_weight: float = 5.0
+    weight_jerk: float = 1.0
+    dof_cutoff_hz: float = 3.5
+    root_pos_cutoff_hz: float = 2.5
+    root_rot_cutoff_hz: float = 3.0
+    keyframe_locking_weight: float = 3.0
 
     adaptive_enabled: bool = True
     feature_joints: List[str] = field(
@@ -64,7 +67,8 @@ class TrajectoryOptConfig:
     )
     velocity_peak_percentile: float = 85.0
     keyframe_window_s: float = 0.08
-    jerk_scale_keyframe: float = 0.25
+    min_keyframe_gap_s: float = 0.25
+    jerk_scale_keyframe: float = 0.15
     jerk_scale_idle: float = 1.50
 
     joint_limit_margin_rad: float = 0.02
@@ -119,13 +123,17 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
             "root_pos": float(pw.get("root_pos", 2.0)),
         },
         weight_acc=float(w.get("acceleration", 0.05)),
-        weight_jerk=float(w.get("jerk", 0.01)),
-        keyframe_locking_weight=float(w.get("keyframe_locking", 5.0)),
+        weight_jerk=float(w.get("jerk", 1.0)),
+        dof_cutoff_hz=float(bs.get("dof_cutoff_hz", 3.5)),
+        root_pos_cutoff_hz=float(bs.get("root_pos_cutoff_hz", 2.5)),
+        root_rot_cutoff_hz=float(bs.get("root_rot_cutoff_hz", 3.0)),
+        keyframe_locking_weight=float(w.get("keyframe_locking", 3.0)),
         adaptive_enabled=bool(ad.get("enabled", True)),
         feature_joints=[str(x) for x in (ad.get("feature_joints") or [])],
         velocity_peak_percentile=float(ad.get("velocity_peak_percentile", 85.0)),
         keyframe_window_s=float(ad.get("keyframe_window_s", 0.08)),
-        jerk_scale_keyframe=float(ad.get("jerk_weight_scale_at_keyframe", 0.25)),
+        min_keyframe_gap_s=float(ad.get("min_keyframe_gap_s", 0.25)),
+        jerk_scale_keyframe=float(ad.get("jerk_weight_scale_at_keyframe", 0.15)),
         jerk_scale_idle=float(ad.get("jerk_weight_scale_at_idle", 1.50)),
         joint_limit_margin_rad=float(co.get("joint_limit_margin_rad", 0.02)),
         enforce_velocity_limits=bool(co.get("enforce_velocity_limits", True)),

@@ -91,3 +91,22 @@ def test_mink_retargeter_and_io_roundtrip(tmp_path):
     csv_path = export_leju_gmr_csv(traj, tmp_path / "out.csv")
     rows = np.loadtxt(csv_path, delimiter=",")
     assert rows.shape == (12, 28)
+
+
+def test_mink_retargeter_arm_extension_through_singularity_is_continuous(tmp_path):
+    """Sweeping elbow from straight arm to forward flexion should have no 180-deg roll jump."""
+    t_len = 20
+    motion = _make_synthetic_smpl24_motion(t_len=t_len)
+    k3 = motion.keypoints_3d.copy()
+    for t in range(t_len):
+        alpha = t / (t_len - 1)
+        # Keep shoulder->elbow nearly straight down on left arm, slowly flex wrist forward
+        k3[t, 18] = [0.0, 0.20, 1.12]
+        k3[t, 20] = [0.18 * alpha, 0.20, 0.88 + 0.14 * (alpha ** 2)]
+        k3[t, 22] = [0.24 * alpha, 0.20, 0.80 + 0.18 * (alpha ** 2)]
+    motion.keypoints_3d = k3
+
+    traj = retarget_human_motion(motion, output_dir=tmp_path)
+    # Left arm joints: xml_indices 13..16 -> max single-frame delta stays smooth (<0.35 rad)
+    step_delta = np.max(np.abs(np.diff(traj.dof_pos[:, 13:17], axis=0)))
+    assert step_delta < 0.35

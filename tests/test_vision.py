@@ -247,3 +247,34 @@ Frame Time: 0.0333333
     fc = estimate_smpl24_foot_contact(smpl24, fps=out_fps)
     assert fc.shape == (6, 2)
     assert np.all(fc > 0.5)  # stationary feet are planted
+
+
+def test_stabilize_smpl24_suppresses_depth_shake_and_preserves_arm_wave():
+    from video_to_movement.vision.config import FootContactConfig, PostprocessConfig
+    from video_to_movement.vision.postprocess import stabilize_smpl24_zup
+
+    t_len = 90
+    fps = 30.0
+    t = np.arange(t_len, dtype=np.float32) / fps
+    pts = np.zeros((t_len, 24, 3), dtype=np.float32)
+    pts[:, :, 2] = 0.9
+    pts[:, 1, 1] = 0.1
+    pts[:, 2, 1] = -0.1
+    pts[:, 7, :] = [0.0, 0.1, 0.04]
+    pts[:, 10, :] = [0.12, 0.1, 0.0]
+    pts[:, 8, :] = [0.0, -0.1, 0.04]
+    pts[:, 11, :] = [0.12, -0.1, 0.0]
+
+    # Inject 4 Hz monocular depth X shake (40mm) onto whole body, plus slow 0.8 Hz left wrist wave
+    depth_shake = 0.04 * np.sin(2.0 * np.pi * 4.0 * t)
+    pts[:, :, 0] += depth_shake[:, None]
+    arm_wave = 0.35 * np.sin(2.0 * np.pi * 0.8 * t)
+    pts[:, 20, 2] = 1.1 + arm_wave
+
+    stab, fc, root = stabilize_smpl24_zup(
+        pts, fps=fps, post_cfg=PostprocessConfig(), fc_cfg=FootContactConfig()
+    )
+    assert stab.shape == (t_len, 24, 3)
+    assert fc.shape == (t_len, 2)
+    assert np.std(root[:, 0]) < 0.008  # >5x reduction of 4 Hz depth shake
+    assert np.std(stab[:, 20, 2] - stab[:, 0, 2]) > 0.22  # 0.8 Hz arm wave preserved

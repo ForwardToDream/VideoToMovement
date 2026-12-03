@@ -20,6 +20,11 @@ vision:
   coordinate_alignment:
     center_initial_xy: true
     align_ground_z: true
+    stabilize_enabled: true
+    depth_cutoff_hz: 1.8
+    lateral_cutoff_hz: 3.5
+    local_pose_cutoff_hz: 4.5
+    contact_anchor_strength: 0.85
 
   foot_contact_estimation:
     velocity_threshold_m_s: 0.22
