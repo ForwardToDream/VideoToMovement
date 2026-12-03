@@ -137,6 +137,36 @@ def test_physics_and_control_clocks_track_30hz_reference(control_dt, expected_up
     assert updates == expected_updates
 
 
+@pytest.mark.parametrize("contacts", [None, np.zeros((3, 2))])
+def test_support_metrics_mark_missing_or_airborne_support_unavailable(contacts):
+    traj = replace(_standing_traj(t_len=3), foot_contact=contacts)
+    feet = np.column_stack((np.arange(3) * 0.10, np.zeros((3, 2))))
+    result = compute_tracking_and_stability_metrics(
+        traj, traj.root_pos, traj.dof_pos, traj.root_pos, feet, feet, 0.0, 3, 3,
+    )
+    assert result["stance_transition_count"] == 0
+    assert result["support_frame_count"] == 0
+    assert result["mean_foot_slip_per_step_m"] is None
+    assert result["mean_com_to_support_dist_m"] is None
+    assert result["max_com_to_support_dist_m"] is None
+
+
+def test_support_metrics_exclude_airborne_frames_and_keep_real_zero_slip():
+    contacts = np.array([[1, 0], [1, 0], [0, 0], [0, 1]])
+    traj = replace(_standing_traj(t_len=4), foot_contact=contacts)
+    left = np.zeros((4, 3))
+    right = np.tile([2.0, 0.0, 0.0], (4, 1))
+    com = np.array([[0, 0, 0], [1, 0, 0], [100, 0, 0], [2, 0, 0]])
+    result = compute_tracking_and_stability_metrics(
+        traj, traj.root_pos, traj.dof_pos, com, left, right, 0.0, 4, 4,
+    )
+    assert result["stance_transition_count"] == 1
+    assert result["support_frame_count"] == 3
+    assert result["mean_foot_slip_per_step_m"] == 0.0
+    assert result["mean_com_to_support_dist_m"] == pytest.approx(1 / 3)
+    assert result["max_com_to_support_dist_m"] == 1.0
+
+
 def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):
     cfg = load_control_config(
         "config/robots/roban_s17/control_roban_s17.yaml",

@@ -6,3 +6,5 @@
 - `compute_trajectory_metrics`：计算优化前后 Jerk、速度/加速度峰值、`>6 Hz` 高频能量占比与关节限位超限率
 - `compute_tracking_and_stability_metrics`：计算关节跟踪 RMSE、支撑期足部滑移、质心到支撑中心距离、力矩饱和率与仿真存活率
 - `save_evaluation_report`：输出结构化 JSON 评测报告
+
+支撑指标使用参考触地标签。`support_frame_count` 和 `stance_transition_count` 记录有效支撑帧与单脚连续触地间隔。没有有效样本时，对应指标为 `null`。

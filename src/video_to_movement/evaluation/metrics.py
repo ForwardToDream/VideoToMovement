@@ -120,41 +120,44 @@ def compute_tracking_and_stability_metrics(
     torque_saturation_rate: float,
     survived_steps: int,
     total_steps: int,
-) -> Dict[str, float]:
-    """Compute trajectory tracking error, foot slip during stance, and CoM support distance."""
+) -> dict[str, float | int | None]:
+    """Compute tracking and support metrics with coverage from reference contact labels."""
     dof_rmse = float(np.sqrt(np.mean((sim_dof_pos - ref_traj.dof_pos) ** 2)))
     root_rmse = float(np.sqrt(np.mean((sim_root_pos - ref_traj.root_pos) ** 2)))
 
-    # Foot slip across frames marked as stance (or lowest 50% foot height fallback)
-    slip_vals = []
-    fc = ref_traj.foot_contact
-    for idx, fpos in enumerate((foot_pos_l, foot_pos_r)):
-        if fpos.shape[0] < 2:
-            continue
-        horiz_disp = np.linalg.norm(np.diff(fpos[:, :2], axis=0), axis=1)
-        if fc is not None:
-            stance = (fc[:-1, idx] > 0.5) & (fc[1:, idx] > 0.5)
-            if np.any(stance):
-                slip_vals.append(float(np.mean(horiz_disp[stance])))
-        else:
-            slip_vals.append(float(np.mean(horiz_disp)))
-    mean_foot_slip_step_m = float(np.mean(slip_vals)) if slip_vals else 0.0
+    slip_means = []
+    stance_transitions = 0
+    com_dist = np.empty(0)
+    if ref_traj.foot_contact is not None:
+        contact = np.asarray(ref_traj.foot_contact)
+        feet = np.stack((foot_pos_l[:, :2], foot_pos_r[:, :2]), axis=1)
+        if contact.shape != feet.shape[:2]:
+            raise ValueError(f"foot_contact must have shape {feet.shape[:2]}, got {contact.shape}")
+        stance = np.isfinite(contact) & (contact > 0.5) & np.all(np.isfinite(feet), axis=2)
 
-    # Horizontal distance from CoM projection to midpoint of planted feet
-    support_mid = 0.5 * (foot_pos_l[:, :2] + foot_pos_r[:, :2])
-    if fc is not None:
-        only_l = (fc[:, 0] > 0.5) & (fc[:, 1] <= 0.5)
-        only_r = (fc[:, 1] > 0.5) & (fc[:, 0] <= 0.5)
-        support_mid[only_l] = foot_pos_l[only_l, :2]
-        support_mid[only_r] = foot_pos_r[only_r, :2]
-    com_dist = np.linalg.norm(sim_com_pos[:, :2] - support_mid, axis=1)
+        transitions = stance[:-1] & stance[1:]
+        displacement = np.linalg.norm(np.diff(feet, axis=0), axis=2)
+        for side in range(2):
+            values = displacement[transitions[:, side], side]
+            if values.size:
+                stance_transitions += values.size
+                slip_means.append(float(np.mean(values)))
+
+        com_xy = sim_com_pos[:, :2]
+        supported = np.any(stance, axis=1) & np.all(np.isfinite(com_xy), axis=1)
+        labelled_feet = stance[supported]
+        planted = np.where(labelled_feet[:, :, None], feet[supported], 0.0)
+        support_mid = planted.sum(axis=1) / labelled_feet.sum(axis=1, keepdims=True)
+        com_dist = np.linalg.norm(com_xy[supported] - support_mid, axis=1)
 
     return {
         "dof_tracking_rmse_rad": dof_rmse,
         "root_tracking_rmse_m": root_rmse,
-        "mean_foot_slip_per_step_m": mean_foot_slip_step_m,
-        "mean_com_to_support_dist_m": float(np.mean(com_dist)),
-        "max_com_to_support_dist_m": float(np.max(com_dist)),
+        "mean_foot_slip_per_step_m": float(np.mean(slip_means)) if slip_means else None,
+        "stance_transition_count": stance_transitions,
+        "mean_com_to_support_dist_m": float(np.mean(com_dist)) if com_dist.size else None,
+        "max_com_to_support_dist_m": float(np.max(com_dist)) if com_dist.size else None,
+        "support_frame_count": com_dist.size,
         "torque_saturation_rate": float(torque_saturation_rate),
         "survived_steps": float(survived_steps),
         "total_steps": float(total_steps),
