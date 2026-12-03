@@ -110,6 +110,7 @@ clone_repo "retargeting" "CoRe"     "https://github.com/tmjeong1103/CoRe.git" 0
 
 # vision
 clone_repo "vision" "SAM3DBody-cpp" "https://github.com/AmmarkoV/SAM3DBody-cpp.git" 0
+clone_repo "vision" "toyxyz_RGBMocap" "https://github.com/toyxyz/toyxyz_RGBMocap.git" 0
 clone_repo "vision" "GVHMR"   "https://github.com/zju3dv/GVHMR.git" 0
 clone_repo "vision" "WHAM"    "https://github.com/yohanshin/WHAM.git" 0
 clone_repo "vision" "ViTPose" "https://github.com/ViTAE-Transformer/ViTPose.git" 0

@@ -19,4 +19,6 @@ bash scripts/setup/bootstrap.sh
 
 参考项目以源码快照保存。旧检出的 Git 元数据会迁移到本地 `reference/.git-metadata-backup/`。备份保留原来的相对路径，`git-metadata` 对应原 `.git`。
 
+RGB MoCap 的本地路径和上游使用流程见[参考索引](../../reference/third_party/README.md#rgb-mocap)。
+
 SAM3DBody 的源码由初始化脚本下载，模型和可执行文件按[视觉后端说明](../../src/video_to_movement/vision/README.md)准备。
