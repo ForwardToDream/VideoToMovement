@@ -18,7 +18,7 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData
 
 
 @dataclass

@@ -10,7 +10,7 @@ from typing import Iterable, Tuple
 import cv2
 import numpy as np
 
-from video_to_movement.common.schemas import HumanMotionData
+from video_to_movement.common import HumanMotionData
 
 # SMPL-24 skeleton bones (parent, child)
 _SMPL24_EDGES: Tuple[Tuple[int, int], ...] = (

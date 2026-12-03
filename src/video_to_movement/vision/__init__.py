@@ -1,6 +1,6 @@
 """Vision stage: monocular 2D/3D pose extraction, coordinate alignment, and foot contacts."""
 
-from .config import VisionConfig, load_vision_config
+from .config import SAM3DBODY_BACKEND, VisionConfig, load_vision_config
 from .io import load_human_motion, save_human_motion, validate_human_motion
 from .postprocess import estimate_smpl24_foot_contact, stabilize_smpl24_zup
 from .preprocess import VideoMeta, probe_video, resample_video_to_fps
@@ -13,6 +13,7 @@ from .skeleton import (
 
 __all__ = [
     "SMPL_24_JOINT_NAMES",
+    "SAM3DBODY_BACKEND",
     "VideoMeta",
     "VisionConfig",
     "compute_smpl24_orientations",

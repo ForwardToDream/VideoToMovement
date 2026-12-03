@@ -9,24 +9,46 @@ PACKAGE = ROOT / "src" / "video_to_movement"
 DOC_LIMIT = 2_000
 
 
-def project_imports(path):
-    relative = path.relative_to(PACKAGE)
-    package = ".".join((PACKAGE.name, *relative.parent.parts))
+def project_imports(path, package):
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
+            imports = [(alias.name, None) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            name = resolve_name("." * node.level + (node.module or ""), package)
-            names = (
-                [f"{name}.{alias.name}" for alias in node.names]
-                if name == PACKAGE.name
-                else [name]
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            imports = (
+                [(f"{module}.{alias.name}", None) for alias in node.names]
+                if module == PACKAGE.name
+                else [(module, alias.name) for alias in node.names]
             )
         else:
             continue
-        for name in names:
-            if name.startswith(f"{PACKAGE.name}."):
-                yield name.split(".")[1], node.lineno
+        for module, symbol in imports:
+            if module.startswith(f"{PACKAGE.name}."):
+                yield module.split(".")[1:], symbol, node.lineno
+
+
+def public_exports(owner):
+    facade = PACKAGE / owner / "__init__.py"
+    if not facade.is_file():
+        return set()
+    source = facade.read_text(encoding="utf-8")
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
+        ):
+            return set(ast.literal_eval(node.value))
+    return set()
+
+
+def import_violation(owner, path_parts, symbol):
+    target = path_parts[0]
+    if target in {owner, "__version__"}:
+        return None
+    if owner != "pipeline" and (target != "common" or owner in {"common", "__init__"}):
+        return f"{owner} → {target} reverses the dependency direction"
+    if len(path_parts) != 1 or symbol not in public_exports(target):
+        return f"{owner} must import public exports from {target}"
+    return None
 
 
 def test_project_imports_follow_module_boundaries():
@@ -34,13 +56,26 @@ def test_project_imports_follow_module_boundaries():
     for path in sorted(PACKAGE.rglob("*.py")):
         relative = path.relative_to(PACKAGE)
         owner = relative.parts[0] if len(relative.parts) > 1 else path.stem
-        for target, line in project_imports(path):
-            if target in {owner, "__version__"}:
-                continue
-            if owner == "pipeline" or (owner not in {"common", "__init__"} and target == "common"):
-                continue
-            violations.append(f"{path.relative_to(ROOT)}:{line}: {owner} → {target}")
+        package = ".".join((PACKAGE.name, *relative.parent.parts))
+        for path_parts, symbol, line in project_imports(path, package):
+            message = import_violation(owner, path_parts, symbol)
+            if message:
+                violations.append(f"{path.relative_to(ROOT)}:{line}: {message}")
     assert not violations, "\n".join(violations)
+
+
+def test_boundary_check_rejects_private_stage_imports(tmp_path):
+    stage = tmp_path / "runner.py"
+    stage.write_text(
+        "from ..vision.config import SAM3DBODY_BACKEND\n"
+        "from ..vision import _private\n"
+        "from ..vision import SAM3DBODY_BACKEND\n",
+        encoding="utf-8",
+    )
+    imports = project_imports(stage, f"{PACKAGE.name}.pipeline")
+    assert [
+        line for parts, symbol, line in imports if import_violation("pipeline", parts, symbol)
+    ] == [1, 2]
 
 
 def test_project_navigation_stays_short():

@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 import numpy as np
 
-from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData
 
 
 def _highfreq_rms_mm(pos_1d_m: np.ndarray, fps: float, cutoff_hz: float = 2.0) -> float:

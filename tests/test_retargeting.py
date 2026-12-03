@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 
+from video_to_movement.common import save_human_motion
 from video_to_movement.common.schemas import HumanMotionData
+from video_to_movement.pipeline import runner
 from video_to_movement.retargeting import (
     export_leju_gmr_csv,
     load_retargeting_config,
     load_robot_spec,
     load_robot_trajectory,
     retarget_human_motion,
-    save_robot_trajectory,
 )
 
 
@@ -91,6 +95,27 @@ def test_mink_retargeter_and_io_roundtrip(tmp_path):
     csv_path = export_leju_gmr_csv(traj, tmp_path / "out.csv")
     rows = np.loadtxt(csv_path, delimiter=",")
     assert rows.shape == (12, 28)
+
+
+def test_pipeline_reports_artifacts_returned_by_each_stage(tmp_path, monkeypatch):
+    source = tmp_path / "sample.mp4"
+    source.touch()
+
+    def extract_motion(*, output_dir, artifacts, **kwargs):
+        motion = _make_synthetic_smpl24_motion()
+        artifacts["human_motion_npz"] = save_human_motion(motion, output_dir / "renamed.npz")
+        return motion
+
+    monkeypatch.setattr(runner, "extract_human_motion", extract_motion)
+    report = runner.run_pipeline(source, runs_dir=tmp_path / "runs")
+    run_dir = Path(report["run_dir"])
+    assert report["outputs"]["human_motion_npz"] == "vision/renamed.npz"
+    assert report["outputs"]["vision_video"] is None
+    assert all((run_dir / path).is_file() for path in report["outputs"].values() if path)
+    assert report["outputs"]["retargeted_pkl"] == "retargeting/retargeted.pkl"
+    assert report["outputs"]["optimized_pkl"] == "trajectory_opt/optimized.pkl"
+    assert report["physical_feasibility"]["status"] in {"passed", "failed"}
+    assert json.loads((run_dir / "run.json").read_text())["status"] == "succeeded"
 
 
 def test_mink_retargeter_arm_extension_through_singularity_is_continuous(tmp_path):

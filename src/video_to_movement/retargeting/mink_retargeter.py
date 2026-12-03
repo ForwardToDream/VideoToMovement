@@ -8,7 +8,7 @@ import mink
 import mujoco as mj
 import numpy as np
 
-from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData
 
 from .config import RetargetingConfig, RobotSpec
 

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 
 import numpy as np
 
-from video_to_movement.common.schemas import HumanMotionData
+from video_to_movement.common import HumanMotionData
 
 from .backends.sam3dbody import SAM3DBodyBackend, lafan_bvh_to_smpl24_zup
 from .config import SAM3DBODY_BACKEND, VisionConfig, load_vision_config
@@ -27,6 +27,8 @@ def extract_human_motion(
     export_bvh: bool = True,
     render_preview: bool = True,
     render_video: bool = False,
+    *,
+    artifacts: dict[str, Path] | None = None,
 ) -> HumanMotionData:
     """Extract standardized Z-up HumanMotionData from a monocular RGB dance video."""
     src_video = Path(video_path)
@@ -81,20 +83,24 @@ def extract_human_motion(
         },
     )
 
-    save_human_motion(motion, out_root / "motion.npz")
+    written = {"human_motion_npz": save_human_motion(motion, out_root / "motion.npz")}
+    if export_bvh:
+        written["human_motion_bvh"] = bvh_path
 
     if render_preview:
-        render_preview_sheet(
+        written["vision_preview"] = render_preview_sheet(
             video_path=proc_video,
             motion=motion,
             out_image_path=out_root / "preview_2d3d.jpg",
         )
 
     if render_video:
-        render_preview_video(
+        written["vision_video"] = render_preview_video(
             video_path=proc_video,
             motion=motion,
             out_video_path=out_root / "preview_2d3d.mp4",
         )
 
+    if artifacts is not None:
+        artifacts.update(written)
     return motion

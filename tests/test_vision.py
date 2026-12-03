@@ -64,10 +64,12 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.SAM3DBodyBackend, "extract_bvh", extract_bvh)
     monkeypatch.setattr(runner, "lafan_bvh_to_smpl24_zup", read_bvh)
     out = tmp_path / "output"
-    motion = extract_human_motion(source, None, out, export_bvh=False, render_preview=False)
+    artifacts = {}
+    motion = extract_human_motion(source, None, out, export_bvh=False, render_preview=False, artifacts=artifacts)
     assert motion.metadata["backend"] == "sam3dbody"
     assert motion.metadata["bvh_file"] is None
     assert (out / "motion.npz").is_file()
+    assert artifacts == {"human_motion_npz": out / "motion.npz"}
     assert not seen_bvh[0].exists()
     assert not (out / "motion_lafan1.bvh").exists()
 

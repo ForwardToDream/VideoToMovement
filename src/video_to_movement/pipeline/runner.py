@@ -25,8 +25,7 @@ from video_to_movement.simulation import (
     run_physics_rollout,
 )
 from video_to_movement.trajectory_opt import load_robot_limits, optimize_trajectory
-from video_to_movement.vision import extract_human_motion
-from video_to_movement.vision.config import SAM3DBODY_BACKEND
+from video_to_movement.vision import SAM3DBODY_BACKEND, extract_human_motion
 
 from .run_storage import (
     code_info,
@@ -98,6 +97,7 @@ def _run_stages(
     opt_dir = run_dir / "trajectory_opt"
     sim_dir = run_dir / "simulation"
     sim_dir.mkdir()
+    artifacts: dict[str, Path] = {}
 
     # 1. Vision extraction
     human_motion = extract_human_motion(
@@ -107,6 +107,7 @@ def _run_stages(
         export_bvh=True,
         render_preview=True,
         render_video=render_video,
+        artifacts=artifacts,
     )
 
     # 2. Human-to-robot retargeting
@@ -116,6 +117,7 @@ def _run_stages(
         retarget_config_path=cfgs["retargeting"],
         output_dir=retarget_dir,
         export_csv=True,
+        artifacts=artifacts,
     )
 
     # 3. Rhythm-preserving trajectory optimization
@@ -124,6 +126,7 @@ def _run_stages(
         robot_config_path=cfgs["robot"],
         opt_config_path=cfgs["trajectory_opt"],
         output_dir=opt_dir,
+        artifacts=artifacts,
     )
 
     # 4. Control & MuJoCo simulation (kinematic + 500Hz physics PD rollout)
@@ -210,24 +213,22 @@ def _run_stages(
     )
 
     outputs = {
-        "human_motion_npz": human_dir / "motion.npz",
-        "human_motion_bvh": human_dir / "motion_lafan1.bvh",
-        "vision_preview": human_dir / "preview_2d3d.jpg",
-        "vision_video": human_dir / "preview_2d3d.mp4",
-        "retargeted_pkl": retarget_dir / "retargeted.pkl",
-        "retargeted_csv": retarget_dir / "retargeted.csv",
-        "optimized_pkl": opt_dir / "optimized.pkl",
+        "vision_video": None,
+        **artifacts,
         "sim_kinematic_preview": kin_sim.preview_image_path,
         "sim_physics_preview": phys_sim.preview_image_path,
         "sim_kinematic_video": kin_sim.video_path,
         "sim_physics_video": phys_sim.video_path,
         "compare_kinematic_video": compare_video_path,
     }
+    missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]
+    if missing_outputs:
+        raise RuntimeError(f"Missing stage outputs: {', '.join(missing_outputs)}")
     return {
         "video": str(src_video),
         "robot": ctrl_cfg.robot,
         "outputs": {
-            key: path.relative_to(run_dir).as_posix() if path is not None and path.is_file() else None
+            key: path.relative_to(run_dir).as_posix() if path is not None else None
             for key, path in outputs.items()
         },
         "vision_metrics": vision_metrics,

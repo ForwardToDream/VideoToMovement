@@ -10,7 +10,7 @@ from scipy.signal import butter, savgol_filter, sosfiltfilt
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
-from video_to_movement.common.schemas import RobotTrajectoryData
+from video_to_movement.common import RobotTrajectoryData
 
 from .config import RobotLimits, TrajectoryOptConfig
 from .constraints import enforce_physical_constraints, summarize_physical_feasibility

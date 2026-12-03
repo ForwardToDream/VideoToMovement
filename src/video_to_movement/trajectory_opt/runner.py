@@ -20,6 +20,8 @@ def optimize_trajectory(
     robot_config_path: str | Path = DEFAULT_ROBOT_CONFIG,
     opt_config_path: str | Path = DEFAULT_OPT_CONFIG,
     output_dir: str | Path | None = None,
+    *,
+    artifacts: dict[str, Path] | None = None,
 ) -> RobotTrajectoryData:
     """Optimize a retargeted RobotTrajectoryData and optionally save optimized.pkl."""
     limits = load_robot_limits(robot_config_path)
@@ -27,5 +29,7 @@ def optimize_trajectory(
     opt_traj = optimize_robot_trajectory(traj, limits=limits, cfg=cfg)
 
     if output_dir is not None:
-        save_trajectory_pkl(opt_traj, Path(output_dir) / "optimized.pkl")
+        saved = save_trajectory_pkl(opt_traj, Path(output_dir) / "optimized.pkl")
+        if artifacts is not None:
+            artifacts["optimized_pkl"] = saved
     return opt_traj

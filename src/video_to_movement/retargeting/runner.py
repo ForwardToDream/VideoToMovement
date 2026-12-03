@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData
 
 from .config import load_retargeting_config, load_robot_spec
 from .io import export_leju_gmr_csv, save_robot_trajectory
@@ -20,6 +20,8 @@ def retarget_human_motion(
     retarget_config_path: str | Path = DEFAULT_RETARGET_CONFIG,
     output_dir: str | Path | None = None,
     export_csv: bool = True,
+    *,
+    artifacts: dict[str, Path] | None = None,
 ) -> RobotTrajectoryData:
     """Retarget HumanMotionData onto target humanoid robot and optionally save PKL/CSV."""
     robot_spec = load_robot_spec(robot_config_path)
@@ -29,9 +31,10 @@ def retarget_human_motion(
 
     if output_dir is not None:
         out_root = Path(output_dir)
-        out_root.mkdir(parents=True, exist_ok=True)
-        save_robot_trajectory(traj, out_root / "retargeted.pkl")
+        written = {"retargeted_pkl": save_robot_trajectory(traj, out_root / "retargeted.pkl")}
         if export_csv:
-            export_leju_gmr_csv(traj, out_root / "retargeted.csv")
+            written["retargeted_csv"] = export_leju_gmr_csv(traj, out_root / "retargeted.csv")
+        if artifacts is not None:
+            artifacts.update(written)
 
     return traj
