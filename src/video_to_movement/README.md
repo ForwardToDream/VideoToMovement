@@ -8,6 +8,8 @@ RGB 视频 → SAM3DBody-cpp 人体动作与足部接触 → 机器人重定向 
 
 `pipeline` 组装[实验配置](../../experiments/README.md)并管理运行归档，阶段接收输入、配置和输出路径。机型参数见[机器人配置](../../config/README.md)。
 
+优化和回放要求关节列按目标模型的 XML 顺序排列。提供 `joint_names` 时校验顺序，缺省时按 XML 顺序读取旧轨迹。
+
 ## 模块入口
 
 | 任务 | 入口 |

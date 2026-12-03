@@ -18,7 +18,7 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-from video_to_movement.common import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData, require_joint_order
 
 
 @dataclass
@@ -140,6 +140,22 @@ def _base_tilt_rad(quat_wxyz: np.ndarray) -> float:
     return float(np.arccos(up_z))
 
 
+def _load_playback_model(mjcf_xml: str | Path, traj: RobotTrajectoryData) -> mj.MjModel:
+    model = mj.MjModel.from_xml_path(str(mjcf_xml))
+    if (
+        model.njnt == 0
+        or model.jnt_type[0] != mj.mjtJoint.mjJNT_FREE
+        or model.nq != 7 + model.njnt - 1
+    ):
+        raise ValueError("Playback requires a floating base followed by one-DoF joints")
+    names = [
+        mj.mj_id2name(model, mj.mjtObj.mjOBJ_JOINT, joint_id)
+        for joint_id in range(1, model.njnt)
+    ]
+    require_joint_order(traj, names)
+    return model
+
+
 def run_kinematic_playback(
     traj: RobotTrajectoryData,
     mjcf_xml: str | Path,
@@ -150,7 +166,7 @@ def run_kinematic_playback(
     render_size: Tuple[int, int] = (640, 480),
 ) -> SimulationResult:
     """Replay RobotTrajectoryData kinematically in MuJoCo to extract CoM, feet, and renders."""
-    model = mj.MjModel.from_xml_path(str(mjcf_xml))
+    model = _load_playback_model(mjcf_xml, traj)
     data = mj.MjData(model)
 
     l_foot_bid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "leg_l6_link")
@@ -271,7 +287,7 @@ def run_physics_rollout(
     if not np.isfinite(traj.fps) or traj.fps <= 0.0:
         raise ValueError("trajectory fps must be finite and positive")
 
-    model = mj.MjModel.from_xml_path(str(mjcf_xml))
+    model = _load_playback_model(mjcf_xml, traj)
     model.opt.timestep = float(sim_dt)
     data = mj.MjData(model)
 
@@ -683,7 +699,7 @@ def launch_interactive_viewer(
     playback_speed: float = 1.0,
 ) -> None:
     """Launch an interactive MuJoCo 3D viewer to play back RobotTrajectoryData."""
-    model = mj.MjModel.from_xml_path(str(mjcf_xml))
+    model = _load_playback_model(mjcf_xml, traj)
     data = mj.MjData(model)
     t_len = traj.root_pos.shape[0]
     n_dof = traj.dof_pos.shape[1]

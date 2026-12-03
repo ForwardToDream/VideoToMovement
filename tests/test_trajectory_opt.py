@@ -203,3 +203,16 @@ def test_wxyz_optimization_preserves_base_orientation(num_frames, input_fps):
     assert opt.quat_order == "xyzw"
     np.testing.assert_allclose(opt.root_rot, np.tile([0, 0, 0, 1], (opt.root_rot.shape[0], 1)))
     assert np.isfinite(opt.metadata["trajectory_opt"]["keyframe_rmse_rad"])
+
+
+def test_optimization_rejects_mismatched_joint_columns():
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    traj = _make_noisy_traj()
+    with pytest.raises(ValueError, match="joint order"):
+        optimize_robot_trajectory(
+            replace(traj, joint_names=traj.joint_names[::-1]), limits, TrajectoryOptConfig(),
+        )
+    with pytest.raises(ValueError, match="21 joint columns"):
+        optimize_robot_trajectory(
+            replace(traj, joint_names=[], dof_pos=traj.dof_pos[:, :-1]), limits, TrajectoryOptConfig(),
+        )

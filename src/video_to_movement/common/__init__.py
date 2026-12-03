@@ -1,7 +1,7 @@
 """Common data schemas shared across vision, retargeting, optimization, and control."""
 
 from .motion_io import load_human_motion, save_human_motion, validate_human_motion
-from .schemas import HumanMotionData, RobotTrajectoryData
+from .schemas import HumanMotionData, RobotTrajectoryData, require_joint_order
 from .trajectory_io import (
     load_robot_trajectory,
     load_trajectory_pkl,
@@ -16,6 +16,7 @@ __all__ = [
     "load_human_motion",
     "load_robot_trajectory",
     "load_trajectory_pkl",
+    "require_joint_order",
     "save_human_motion",
     "save_robot_trajectory",
     "save_trajectory_pkl",

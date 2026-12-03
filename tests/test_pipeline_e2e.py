@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,6 +18,7 @@ from video_to_movement.evaluation import (
     compute_vision_metrics,
 )
 from video_to_movement.simulation import (
+    launch_interactive_viewer,
     render_side_by_side_comparison,
     render_three_panel_comparison,
     run_kinematic_playback,
@@ -72,6 +74,23 @@ def test_simulation_cli_reads_historical_motion_without_betas(tmp_path, monkeypa
     monkeypatch.setattr(simulation_cli, "render_three_panel_comparison", render_comparison)
     simulation_cli.main()
     assert (tmp_path / "compare_kinematic.mp4").is_file()
+
+
+def test_simulation_checks_joint_order_before_playing():
+    config = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    traj = _standing_traj()
+    bad = replace(traj, joint_names=traj.joint_names[::-1])
+    with pytest.raises(ValueError, match="joint order"):
+        run_kinematic_playback(bad, config.mjcf_xml, render_preview=False)
+    with pytest.raises(ValueError, match="joint order"):
+        run_physics_rollout(bad, config.mjcf_xml, lambda *args: None, render_preview=False)
+    with pytest.raises(ValueError, match="joint order"):
+        launch_interactive_viewer(bad, config.mjcf_xml)
+    legacy = run_kinematic_playback(replace(traj, joint_names=[]), config.mjcf_xml, render_preview=False)
+    np.testing.assert_array_equal(legacy.sim_dof_pos, traj.dof_pos)
 
 
 def test_joint_pd_controller_maps_xml_to_actuator_and_clips():

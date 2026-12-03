@@ -1,5 +1,6 @@
 """Unified data structures bridging human motion extraction and robot control."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 import numpy as np
@@ -31,10 +32,25 @@ class RobotTrajectoryData:
     root_pos: np.ndarray  # (T, 3) base/pelvis position in world frame [m]
     root_rot: np.ndarray  # (T, 4) base orientation quaternion (specify quat_order)
     dof_pos: np.ndarray  # (T, N_dof) joint positions [rad]
-    joint_names: List[str] = field(default_factory=list)
+    joint_names: List[str] = field(default_factory=list)  # column names in DOF array order
     quat_order: str = "xyzw"  # explicitly track "xyzw" vs "wxyz"
     dof_vel: Optional[np.ndarray] = None  # (T, N_dof) [rad/s]
     dof_acc: Optional[np.ndarray] = None  # (T, N_dof) [rad/s^2]
     foot_contact: Optional[np.ndarray] = None  # (T, 2) [left, right]
     com_pos: Optional[np.ndarray] = None  # (T, 3) center of mass [m]
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def require_joint_order(
+    trajectory: RobotTrajectoryData, expected: Sequence[str | None],
+) -> None:
+    """Check target joint count and order. Unnamed legacy data uses the target order."""
+    if trajectory.dof_pos.ndim != 2 or trajectory.dof_pos.shape[1] != len(expected):
+        raise ValueError(
+            f"Expected {len(expected)} joint columns, got dof_pos shape {trajectory.dof_pos.shape}"
+        )
+    if trajectory.joint_names and list(trajectory.joint_names) != list(expected):
+        raise ValueError(
+            f"Trajectory joint order {list(trajectory.joint_names)} does not match "
+            f"target joint order {list(expected)}"
+        )

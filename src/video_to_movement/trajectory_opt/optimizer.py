@@ -10,7 +10,7 @@ from scipy.signal import butter, savgol_filter, sosfiltfilt
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
-from video_to_movement.common import RobotTrajectoryData
+from video_to_movement.common import RobotTrajectoryData, require_joint_order
 
 from .config import RobotLimits, TrajectoryOptConfig
 from .constraints import enforce_physical_constraints, summarize_physical_feasibility
@@ -277,6 +277,7 @@ def optimize_robot_trajectory(
     cfg: TrajectoryOptConfig,
 ) -> RobotTrajectoryData:
     """Resample, smooth with adaptive rhythm preservation, and enforce joint limits."""
+    require_joint_order(traj, limits.joint_names)
     root_pos_r, root_rot_r, dof_r, fc_r, com_r, t = resample_trajectory(
         traj, target_fps=cfg.output_fps
     )
