@@ -7,11 +7,15 @@ import pytest
 
 from video_to_movement.common.schemas import RobotTrajectoryData
 from video_to_movement.trajectory_opt import (
+    RobotLimits,
+    TrajectoryOptConfig,
+    enforce_physical_constraints,
     load_robot_limits,
     load_trajectory_opt_config,
     optimize_robot_trajectory,
     optimize_trajectory,
 )
+from video_to_movement.trajectory_opt.constraints import summarize_physical_feasibility
 
 
 def _make_noisy_traj(t_len: int = 60, fps: float = 30.0) -> RobotTrajectoryData:
@@ -108,8 +112,6 @@ def test_calibrated_bspline_suppresses_hf_jitter_and_smooths_root_rot():
 
 def test_unified_physical_constraints_enforced_and_audited():
     """Verify acceleration projection, FK ground non-penetration, min knee, and ID torque audit."""
-    from video_to_movement.trajectory_opt import enforce_physical_constraints
-
     limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
     cfg = load_trajectory_opt_config("config/robots/roban_s17/trajectory_opt_roban_s17.yaml")
 
@@ -127,7 +129,7 @@ def test_unified_physical_constraints_enforced_and_audited():
     root_pos = np.tile(np.array([0.0, 0.0, 0.55]), (t_len, 1))
     root_rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (t_len, 1))
 
-    r_out, q_out, qd_out, qdd_out, com_out, audit = enforce_physical_constraints(
+    r_out, _, _, _, com_out, audit = enforce_physical_constraints(
         root_pos=root_pos,
         root_rot_xyzw=root_rot,
         dof_pos=dof,
@@ -148,3 +150,30 @@ def test_unified_physical_constraints_enforced_and_audited():
     assert float(np.mean(r_out[:, 2])) > 0.65
     assert com_out is not None and com_out.shape == (t_len, 3)
     assert np.isfinite(audit["upper_body_peak_torque_ratio"])
+
+
+def test_infeasible_export_reports_violations_after_projection():
+    dof = np.r_[np.full(250, -1.0), np.linspace(-1.0, 1.0, 90), np.ones(160)][:, None]
+    dt = 0.02
+    vel = np.gradient(dof, dt, axis=0)
+    acc = np.gradient(vel, dt, axis=0)
+    limits = RobotLimits(
+        joint_names=["joint"], pos_min=np.array([-1.0]), pos_max=np.array([1.0]),
+        vel_max=np.array([0.25]), acc_max=np.array([2.0]), torque_max=np.array([1.0]),
+        groups=["arm"],
+    )
+    cfg = TrajectoryOptConfig()
+    _, _, vel_out, acc_out, _, audit = enforce_physical_constraints(
+        np.zeros((len(dof), 3)), np.tile([0, 0, 0, 1], (len(dof), 1)),
+        dof, vel, acc, 1 / dt, limits, cfg,
+    )
+
+    assert audit["peak_vel_ratio"] == pytest.approx(np.max(np.abs(vel_out)) / limits.vel_max[0])
+    assert audit["peak_acc_ratio"] == pytest.approx(np.max(np.abs(acc_out)) / limits.acc_max[0])
+    result = summarize_physical_feasibility(audit, cfg)
+    assert result["status"] == "failed"
+    assert set(result["violations"]) == {"joint_velocity", "joint_acceleration"}
+    assert "self_collision" in result["unchecked"]
+
+    limits_only = TrajectoryOptConfig(enforce_velocity_limits=False, enforce_acceleration_limits=False)
+    assert summarize_physical_feasibility(audit, limits_only)["status"] == "incomplete"

@@ -13,7 +13,7 @@ from scipy.spatial.transform import Slerp
 from video_to_movement.common.schemas import RobotTrajectoryData
 
 from .config import RobotLimits, TrajectoryOptConfig
-from .constraints import enforce_physical_constraints
+from .constraints import enforce_physical_constraints, summarize_physical_feasibility
 
 
 def resample_trajectory(
@@ -401,5 +401,6 @@ def optimize_robot_trajectory(
                 "amplitude_retention_ratio": amp_retention,
             },
             "physical_constraints": constraint_audit,
+            "physical_feasibility": summarize_physical_feasibility(constraint_audit, cfg),
         },
     )

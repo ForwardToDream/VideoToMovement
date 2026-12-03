@@ -235,6 +235,7 @@ def _run_stages(
         "optimization_metrics": opt_metrics,
         "optimization_summary": optimized_traj.metadata.get("trajectory_opt", {}),
         "physical_constraints": optimized_traj.metadata.get("physical_constraints", {}),
+        "physical_feasibility": optimized_traj.metadata["physical_feasibility"],
         "kinematic_sim_metrics": kin_metrics,
         "physics_pd_sim_metrics": {
             **phys_metrics,

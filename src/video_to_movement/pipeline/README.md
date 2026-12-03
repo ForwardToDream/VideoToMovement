@@ -11,4 +11,4 @@ MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
 
 - `run.json` 记录输入 SHA-256、Git 版本、开始与结束时间和状态。执行出错时保留错误与已完成的产物。
 - `config/` 保存本次传给各阶段的配置副本。
-- 阶段产物分别位于 `vision/`、`retargeting/`、`trajectory_opt/` 和 `simulation/`。成功后生成 `report.json`，产物路径相对于本次运行目录。仿真是否倒地记录在报告的物理评测中。
+- 阶段产物分别位于 `vision/`、`retargeting/`、`trajectory_opt/` 和 `simulation/`。运行完成后生成 `report.json`，记录相对产物路径、[轨迹可行性](../trajectory_opt/README.md)和仿真倒地结果。

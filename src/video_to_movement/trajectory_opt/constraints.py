@@ -254,6 +254,7 @@ def audit_physical_constraints(
     if not upper_indices:
         upper_indices = list(range(len(limits.joint_names)))
 
+    can_check_ground = ctx.floor_id >= 0 and bool(ctx.robot_geoms)
     sc_frames = 0
     worst_sc_m = 0.0
     gnd_pen_frames = 0
@@ -279,7 +280,7 @@ def audit_physical_constraints(
         if has_sc:
             sc_frames += 1
 
-        if ctx.floor_id >= 0 and ctx.robot_geoms:
+        if can_check_ground:
             min_fd = min(
                 float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
                 for g in ctx.robot_geoms
@@ -289,7 +290,7 @@ def audit_physical_constraints(
                 gnd_pen_frames += 1
                 worst_gp_m = max(worst_gp_m, pen_m)
 
-    # Contact-free inverse dynamics is exact for upper body & waist torques
+    # Estimate upper-body torque with contacts disabled and a nonrotating base.
     ctx.model.opt.disableflags |= mj.mjtDisableBit.mjDSBL_CONTACT
     for t in range(t_len):
         ctx.data.qpos[:3] = root_pos[t]
@@ -310,13 +311,41 @@ def audit_physical_constraints(
         {
             "self_collision_frame_rate": float(sc_frames / t_len),
             "worst_self_collision_mm": float(worst_sc_m * 1000.0),
-            "ground_penetration_frame_rate": float(gnd_pen_frames / t_len),
-            "worst_ground_penetration_mm": float(worst_gp_m * 1000.0),
             "upper_body_peak_torque_ratio": float(np.max(upper_mat)),
             "upper_body_torque_violation_rate": float(np.mean(np.any(upper_mat > 1.0, axis=1))),
         }
     )
+    if can_check_ground:
+        metrics["ground_penetration_frame_rate"] = float(gnd_pen_frames / t_len)
+        metrics["worst_ground_penetration_mm"] = float(worst_gp_m * 1000.0)
     return metrics
+
+
+def summarize_physical_feasibility(
+    audit: dict[str, float], cfg: TrajectoryOptConfig,
+) -> dict[str, str | list[str]]:
+    """Summarize the checks on the exported trajectory, including unavailable checks."""
+    checks = {
+        "joint_position": ("pos_limit_violation_rate", 0.0),
+        "self_collision": ("self_collision_frame_rate", 0.0),
+        "ground_penetration": ("ground_penetration_frame_rate", 0.0),
+        "upper_body_torque_estimate": ("upper_body_torque_violation_rate", 0.0),
+    }
+    if cfg.enforce_velocity_limits:
+        checks["joint_velocity"] = ("peak_vel_ratio", 1.0 + 1e-9)
+    if cfg.enforce_acceleration_limits:
+        checks["joint_acceleration"] = ("peak_acc_ratio", 1.0 + 1e-9)
+
+    violations = []
+    unchecked = []
+    for check, (metric, ceiling) in checks.items():
+        value = audit.get(metric)
+        if value is None or not np.isfinite(value):
+            unchecked.append(check)
+        elif value > ceiling:
+            violations.append(check)
+    status = "failed" if violations else "incomplete" if unchecked else "passed"
+    return {"status": status, "violations": violations, "unchecked": unchecked}
 
 
 def enforce_physical_constraints(
@@ -344,13 +373,15 @@ def enforce_physical_constraints(
         enforce_acc=cfg.enforce_acceleration_limits,
     )
 
-    if np.allclose(dof_out, dof_pos, atol=1e-6):
-        dof_out = dof_pos.astype(np.float64, copy=True)
+    if np.array_equal(dof_out, dof_pos):
         vel_out = dof_vel.astype(np.float64, copy=True)
         acc_out = dof_acc.astype(np.float64, copy=True)
-    else:
+    elif dof_out.shape[0] > 1:
         vel_out = np.gradient(dof_out, dt, axis=0)
         acc_out = np.gradient(vel_out, dt, axis=0)
+    else:
+        vel_out = np.zeros_like(dof_out)
+        acc_out = np.zeros_like(dof_out)
 
     root_out = root_pos.astype(np.float64, copy=True)
     xy_norm = np.linalg.norm(root_out[:, :2], axis=1)

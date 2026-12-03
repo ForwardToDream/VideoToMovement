@@ -17,3 +17,5 @@
 ```
 
 输出 `optimized.pkl`，含 `dof_vel`、`dof_acc` 与优化前后 Jerk 统计。
+
+`physical_feasibility` 记录离线轨迹检查结论（`passed`、`failed` 或 `incomplete`）及问题项。上肢力矩为无接触估计。

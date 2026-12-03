@@ -35,6 +35,11 @@ def main() -> None:
         f"[OK] Optimized {opt.dof_pos.shape[0]} frames @ {opt.fps:.1f} fps | "
         f"jerk reduction = {stats['jerk_reduction_ratio']:.1f}x | pose_rmse = {stats['pose_rmse_rad']:.4f} rad"
     )
+    feasibility = opt.metadata["physical_feasibility"]
+    print(f"Physical feasibility: {feasibility['status']}")
+    for key in ("violations", "unchecked"):
+        if feasibility[key]:
+            print(f"  {key}: {', '.join(feasibility[key])}")
 
 
 if __name__ == "__main__":
