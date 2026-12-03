@@ -6,6 +6,8 @@ from typing import Sequence, Tuple
 
 import numpy as np
 
+from .config import ControlConfig
+
 
 class JointPDController:
     """Computes actuator-ordered joint torques from XML-ordered state & reference targets."""
@@ -31,6 +33,21 @@ class JointPDController:
         self.soft_limit_margin_rad = float(soft_limit_margin_rad)
         self.enable_torque_clip = bool(enable_torque_clip)
         self.enable_joint_soft_limit = bool(enable_joint_soft_limit)
+
+    @classmethod
+    def from_config(cls, config: ControlConfig) -> JointPDController:
+        """Create the configured controller, including the actuator map and safety limits."""
+        return cls(
+            kp_xml=config.kp_xml,
+            kd_xml=config.kd_xml,
+            torque_limits_xml=config.torque_limits_xml,
+            xml_to_actuator_indices=config.xml_to_actuator_indices,
+            pos_min_xml=config.pos_min_xml,
+            pos_max_xml=config.pos_max_xml,
+            soft_limit_margin_rad=config.soft_limit_margin_rad,
+            enable_torque_clip=config.enable_torque_clip,
+            enable_joint_soft_limit=config.enable_joint_soft_limit,
+        )
 
     def compute_torques(
         self,

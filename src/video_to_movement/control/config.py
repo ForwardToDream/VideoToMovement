@@ -9,6 +9,8 @@ from typing import List
 import numpy as np
 import yaml
 
+from video_to_movement.common import load_robot_config
+
 
 @dataclass
 class ControlConfig:
@@ -41,7 +43,7 @@ def load_control_config(
     c_raw = (yaml.safe_load(Path(control_cfg_path).read_text(encoding="utf-8")) or {}).get(
         "control", {}
     )
-    r_raw = yaml.safe_load(Path(robot_cfg_path).read_text(encoding="utf-8")) or {}
+    robot = load_robot_config(robot_cfg_path)
 
     sim = c_raw.get("simulation", {}) or {}
     pd = c_raw.get("pd_controller", {}) or {}
@@ -50,7 +52,11 @@ def load_control_config(
     fall = rl.get("fall_termination", {}) or {}
     safety = c_raw.get("safety", {}) or {}
 
-    joints = sorted(r_raw["joints"], key=lambda j: int(j["xml_index"]))
+    robot_name = c_raw.get("robot", robot.name)
+    mjcf_xml = sim.get("mjcf_xml", robot.mjcf_xml)
+    if not robot.joints or robot_name is None or mjcf_xml is None or robot.xml_to_actuator_indices is None:
+        raise ValueError(f"Control requires a robot name, MuJoCo model and joint mapping in {robot_cfg_path}")
+    joints = robot.joints
     sim_dt = float(sim.get("sim_dt", 0.002))
     kp = np.array(
         [float(gains_map.get(j["name"], {}).get("kp", 60.0)) for j in joints],
@@ -62,17 +68,17 @@ def load_control_config(
     )
 
     return ControlConfig(
-        robot=str(c_raw.get("robot", r_raw["robot"]["name"])),
-        mjcf_xml=Path(sim.get("mjcf_xml", r_raw["robot"]["mjcf_xml"])),
+        robot=str(robot_name),
+        mjcf_xml=Path(mjcf_xml),
         sim_dt=sim_dt,
         control_dt=float(sim.get("control_dt", sim_dt)),
         camera_distance=float(sim.get("camera_distance", 2.0)),
         kp_xml=kp,
         kd_xml=kd,
-        pos_min_xml=np.array([float(j["pos_limit_rad"][0]) for j in joints], dtype=np.float64),
-        pos_max_xml=np.array([float(j["pos_limit_rad"][1]) for j in joints], dtype=np.float64),
-        torque_limits_xml=np.array([float(j["torque_limit_nm"]) for j in joints], dtype=np.float64),
-        xml_to_actuator_indices=[int(i) for i in r_raw["joint_orders"]["xml_to_actuator_indices"]],
+        pos_min_xml=np.array([j["pos_limit_rad"][0] for j in joints], dtype=np.float64),
+        pos_max_xml=np.array([j["pos_limit_rad"][1] for j in joints], dtype=np.float64),
+        torque_limits_xml=np.array([j["torque_limit_nm"] for j in joints], dtype=np.float64),
+        xml_to_actuator_indices=robot.xml_to_actuator_indices,
         enable_torque_clip=bool(safety.get("enable_torque_clip", True)),
         enable_joint_soft_limit=bool(safety.get("enable_joint_soft_limit", True)),
         soft_limit_margin_rad=float(safety.get("soft_limit_margin_rad", 0.02)),

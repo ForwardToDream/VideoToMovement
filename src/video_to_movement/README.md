@@ -15,7 +15,7 @@ RGB 视频 → SAM3DBody-cpp 人体动作与足部接触 → 机器人重定向 
 | 任务 | 入口 |
 | --- | --- |
 | 端到端运行全流程 | [pipeline/](pipeline/README.md) |
-| 修改跨阶段数据契约或文件格式 | [common/](common/__init__.py) |
+| 修改跨阶段数据、机器人配置或文件格式 | [common/](common/__init__.py) |
 | 从视频提取人体动作 | [vision/](vision/README.md) |
 | 将人体动作映射为机器人轨迹 | [retargeting/](retargeting/README.md) |
 | 平滑轨迹或检查可行性 | [trajectory_opt/](trajectory_opt/README.md) |

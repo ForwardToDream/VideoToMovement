@@ -8,6 +8,8 @@ from typing import Dict, List, Tuple
 
 import yaml
 
+from video_to_movement.common import load_robot_config
+
 
 @dataclass(frozen=True)
 class JointSpec:
@@ -111,39 +113,31 @@ class RetargetingConfig:
 
 def load_robot_spec(path: str | Path) -> RobotSpec:
     """Load RobotSpec from config/robots/*/robot_*.yaml."""
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    r = raw["robot"]
-    m = raw["morphology"]
-    jo = raw["joint_orders"]
-
-    joints = [
-        JointSpec(
-            xml_index=int(j["xml_index"]),
-            name=str(j["name"]),
-            group=str(j["group"]),
-            axis=tuple(float(v) for v in j["axis"]),
-            pos_limit_rad=(float(j["pos_limit_rad"][0]), float(j["pos_limit_rad"][1])),
-            torque_limit_nm=float(j["torque_limit_nm"]),
-            vel_limit_rad_s=float(j["vel_limit_rad_s"]),
-            acc_limit_rad_s2=float(j["acc_limit_rad_s2"]),
-        )
-        for j in sorted(raw["joints"], key=lambda item: int(item["xml_index"]))
-    ]
+    robot = load_robot_config(path)
+    if (
+        not robot.joints
+        or robot.name is None
+        or robot.mjcf_xml is None
+        or robot.urdf is None
+        or robot.total_mass_kg is None
+        or robot.num_actuated_dof is None
+        or robot.xml_order is None
+        or robot.actuator_order is None
+        or robot.xml_to_actuator_indices is None
+    ):
+        raise ValueError(f"Retargeting requires robot model, morphology and joint orders in {path}")
 
     return RobotSpec(
-        name=str(r["name"]),
-        mjcf_xml=Path(r["mjcf_xml"]),
-        urdf=Path(r["urdf"]),
-        total_mass_kg=float(m["total_mass_kg"]),
-        num_actuated_dof=int(m["num_actuated_dof"]),
-        joints=joints,
-        xml_order=[str(x) for x in jo["xml_order"]],
-        actuator_order=[str(x) for x in jo["actuator_order"]],
-        xml_to_actuator_indices=[int(i) for i in jo["xml_to_actuator_indices"]],
-        default_standing_dof_pos={
-            str(k): float(v)
-            for k, v in (raw.get("default_standing_dof_pos_xml", {}) or {}).items()
-        },
+        name=robot.name,
+        mjcf_xml=robot.mjcf_xml,
+        urdf=robot.urdf,
+        total_mass_kg=robot.total_mass_kg,
+        num_actuated_dof=robot.num_actuated_dof,
+        joints=[JointSpec(**joint) for joint in robot.joints],
+        xml_order=robot.xml_order,
+        actuator_order=robot.actuator_order,
+        xml_to_actuator_indices=robot.xml_to_actuator_indices,
+        default_standing_dof_pos=robot.default_standing_dof_pos,
     )
 
 

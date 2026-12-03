@@ -5,7 +5,6 @@ control:
 
   simulation:
     engine: "mujoco"
-    mjcf_xml: "reference/third_party/retargeting/leju-gmr/assets/biped_s17/xml/biped_s17.xml"
     sim_dt: 0.002       # 500 Hz physics step
     control_dt: 0.002   # PD update period. Reference playback follows trajectory FPS.
     gravity: [0.0, 0.0, -9.81]

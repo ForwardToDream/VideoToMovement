@@ -132,17 +132,7 @@ def _run_stages(
     # 4. Control & MuJoCo simulation (kinematic playback and physics PD rollout)
     limits = load_robot_limits(cfgs["robot"])
     ctrl_cfg = load_control_config(cfgs["control"], cfgs["robot"])
-    pd_ctrl = JointPDController(
-        kp_xml=ctrl_cfg.kp_xml,
-        kd_xml=ctrl_cfg.kd_xml,
-        torque_limits_xml=ctrl_cfg.torque_limits_xml,
-        xml_to_actuator_indices=ctrl_cfg.xml_to_actuator_indices,
-        pos_min_xml=ctrl_cfg.pos_min_xml,
-        pos_max_xml=ctrl_cfg.pos_max_xml,
-        soft_limit_margin_rad=ctrl_cfg.soft_limit_margin_rad,
-        enable_torque_clip=ctrl_cfg.enable_torque_clip,
-        enable_joint_soft_limit=ctrl_cfg.enable_joint_soft_limit,
-    )
+    pd_ctrl = JointPDController.from_config(ctrl_cfg)
 
     kin_sim = run_kinematic_playback(
         traj=optimized_traj,

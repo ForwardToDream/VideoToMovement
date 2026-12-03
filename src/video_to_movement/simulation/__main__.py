@@ -6,9 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Optional
 
-import yaml
-
-from video_to_movement.common import load_human_motion, load_trajectory_pkl
+from video_to_movement.common import load_human_motion, load_robot_config, load_trajectory_pkl
 
 from .mujoco_sim import (
     launch_interactive_viewer,
@@ -23,11 +21,10 @@ DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
 def _resolve_mjcf(robot_config: Path, mjcf_override: Optional[str]) -> Path:
     if mjcf_override:
         return Path(mjcf_override)
-    raw = yaml.safe_load(robot_config.read_text(encoding="utf-8")) or {}
-    mjcf = raw.get("robot", {}).get("mjcf_xml")
-    if not mjcf:
+    mjcf = load_robot_config(robot_config).mjcf_xml
+    if mjcf is None:
         raise ValueError(f"robot.mjcf_xml missing in {robot_config}")
-    return Path(mjcf)
+    return mjcf
 
 
 def main() -> None:

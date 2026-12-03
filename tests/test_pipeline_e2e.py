@@ -172,14 +172,7 @@ def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):
         "config/robots/roban_s17/control_roban_s17.yaml",
         "config/robots/roban_s17/robot_roban_s17.yaml",
     )
-    pd = JointPDController(
-        kp_xml=cfg.kp_xml,
-        kd_xml=cfg.kd_xml,
-        torque_limits_xml=cfg.torque_limits_xml,
-        xml_to_actuator_indices=cfg.xml_to_actuator_indices,
-        pos_min_xml=cfg.pos_min_xml,
-        pos_max_xml=cfg.pos_max_xml,
-    )
+    pd = JointPDController.from_config(cfg)
     traj = _standing_traj(t_len=25, fps=50.0)
     kin = run_kinematic_playback(traj, cfg.mjcf_xml, output_dir=tmp_path, render_preview=False)
     phys = run_physics_rollout(
@@ -187,6 +180,7 @@ def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):
         cfg.mjcf_xml,
         compute_ctrl_fn=pd.compute_torques,
         sim_dt=cfg.sim_dt,
+        control_dt=cfg.control_dt,
         output_dir=tmp_path,
         render_preview=False,
     )

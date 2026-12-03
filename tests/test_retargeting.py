@@ -6,9 +6,12 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
+import yaml
 
-from video_to_movement.common import save_human_motion
+from video_to_movement.common import load_robot_config, save_human_motion
 from video_to_movement.common.schemas import HumanMotionData
+from video_to_movement.control import load_control_config
 from video_to_movement.pipeline import runner
 from video_to_movement.retargeting import (
     export_leju_gmr_csv,
@@ -17,6 +20,7 @@ from video_to_movement.retargeting import (
     load_robot_trajectory,
     retarget_human_motion,
 )
+from video_to_movement.trajectory_opt import load_robot_limits
 
 
 def _make_synthetic_smpl24_motion(t_len: int = 12) -> HumanMotionData:
@@ -67,6 +71,29 @@ def _make_synthetic_smpl24_motion(t_len: int = 12) -> HumanMotionData:
         foot_contact=np.ones((t_len, 2), dtype=np.float32),
         keypoints_3d=k3,
     )
+
+
+def test_robot_config_loaders_share_xml_order_and_limits(tmp_path):
+    config_dir = Path("config/robots/roban_s17")
+    raw = yaml.safe_load((config_dir / "robot_roban_s17.yaml").read_text())
+    raw["joints"].reverse()
+    robot_yaml = tmp_path / "robot.yaml"
+    robot_yaml.write_text(yaml.safe_dump(raw))
+
+    shared = load_robot_config(robot_yaml)
+    retarget = load_robot_spec(robot_yaml)
+    limits = load_robot_limits(robot_yaml)
+    control = load_control_config(config_dir / "control_roban_s17.yaml", robot_yaml)
+    assert limits.joint_names == [joint.name for joint in retarget.joints] == shared.xml_order
+    np.testing.assert_array_equal(limits.pos_min, control.pos_min_xml)
+    np.testing.assert_array_equal(limits.pos_max, control.pos_max_xml)
+    np.testing.assert_array_equal(limits.torque_max, control.torque_limits_xml)
+    assert shared.mjcf_xml == retarget.mjcf_xml == limits.mjcf_xml == control.mjcf_xml
+
+    raw["joint_orders"]["xml_order"].reverse()
+    robot_yaml.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="joint_orders.xml_order"):
+        load_robot_config(robot_yaml)
 
 
 def test_mink_retargeter_and_io_roundtrip(tmp_path):

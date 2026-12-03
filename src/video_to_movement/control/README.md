@@ -2,5 +2,6 @@
 
 提供关节空间 PD 控制基线与硬件安全限幅（后续扩展 WBC / TSID 与强化学习全身跟踪策略）。
 
-- [config.py](config.py)：加载 `control_roban_s17.yaml` 与 `robot_roban_s17.yaml`
-- [pd.py](pd.py)：`JointPDController`，负责计算期望力矩、软限位保护、力矩限幅以及从 `xml_order`（腰部在索引 0）到 `actuator_order`（双腿 0..11、腰部 12）的索引重排
+用 `load_control_config(control_yaml, robot_yaml)` 读取配置，再用 `JointPDController.from_config(config)` 创建控制器。
+
+`compute_torques` 接收 XML 关节顺序的当前位置、速度与目标，返回执行器顺序的力矩和 XML 顺序的饱和掩码。

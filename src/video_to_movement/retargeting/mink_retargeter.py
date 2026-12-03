@@ -260,7 +260,6 @@ class MinkHumanRetargeter:
         r_pelvis = _frame_from_zy(torso_up, hip_left)
         r_torso = _frame_from_zy(pts[_NECK] - pts[_SPINE1], sh_left)
         pelvis_fwd = r_pelvis[:, 0]
-        torso_fwd = r_torso[:, 0]
 
         # Scale root & legs uniformly by leg_scale, upper body relative to pelvis by torso_scale
         def _scale_pt(idx: int, s: float, z_shift: float = 0.0) -> np.ndarray:

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 import numpy as np
 import yaml
+
+from video_to_movement.common import load_robot_config
 
 
 @dataclass
@@ -87,18 +89,19 @@ class TrajectoryOptConfig:
 
 def load_robot_limits(robot_cfg_path: str | Path) -> RobotLimits:
     """Load joint limits in XML order from robot_*.yaml."""
-    raw = yaml.safe_load(Path(robot_cfg_path).read_text(encoding="utf-8")) or {}
-    joints = sorted(raw["joints"], key=lambda j: int(j["xml_index"]))
-    mjcf_raw = (raw.get("robot") or {}).get("mjcf_xml")
+    robot = load_robot_config(robot_cfg_path)
+    joints = robot.joints
+    if not joints:
+        raise ValueError(f"Robot joint limits are missing in {robot_cfg_path}")
     return RobotLimits(
-        joint_names=[str(j["name"]) for j in joints],
-        pos_min=np.array([float(j["pos_limit_rad"][0]) for j in joints], dtype=np.float64),
-        pos_max=np.array([float(j["pos_limit_rad"][1]) for j in joints], dtype=np.float64),
-        vel_max=np.array([float(j["vel_limit_rad_s"]) for j in joints], dtype=np.float64),
-        acc_max=np.array([float(j["acc_limit_rad_s2"]) for j in joints], dtype=np.float64),
-        torque_max=np.array([float(j["torque_limit_nm"]) for j in joints], dtype=np.float64),
-        groups=[str(j["group"]) for j in joints],
-        mjcf_xml=Path(mjcf_raw) if mjcf_raw else None,
+        joint_names=[j["name"] for j in joints],
+        pos_min=np.array([j["pos_limit_rad"][0] for j in joints], dtype=np.float64),
+        pos_max=np.array([j["pos_limit_rad"][1] for j in joints], dtype=np.float64),
+        vel_max=np.array([j["vel_limit_rad_s"] for j in joints], dtype=np.float64),
+        acc_max=np.array([j["acc_limit_rad_s2"] for j in joints], dtype=np.float64),
+        torque_max=np.array([j["torque_limit_nm"] for j in joints], dtype=np.float64),
+        groups=[j["group"] for j in joints],
+        mjcf_xml=robot.mjcf_xml,
     )
 
 
