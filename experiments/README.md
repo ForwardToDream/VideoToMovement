@@ -9,6 +9,6 @@
 | 稳定性 | CoM-ZMP 裕度、足底滑动量、跌倒率、关节与力矩越界率 |
 | 表现力 | 节拍对齐误差、动作幅度保持率、关键帧到位度 |
 
-使用 [AIST 视频](../data/raw_videos/README.md) 比较 SAM3DBody / RTMW3D，并对重定向、轨迹优化和控制器做消融。
+在 SAM3DBody-cpp 产出的人体动作上，使用 [AIST 视频](../data/raw_videos/README.md) 对重定向、轨迹优化和控制器做消融。
 
 运行结果保存在 `runs/<方案>/<运行 ID>/`。执行方式见[流水线说明](../src/video_to_movement/pipeline/README.md)。

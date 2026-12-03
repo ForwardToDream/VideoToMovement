@@ -7,7 +7,7 @@ MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
   --video data/raw_videos/short/pop-short.mp4
 ```
 
-默认使用[基线实验](../../../experiments/roban_s17_inplace_dance/pipeline.yaml)和 SAM3DBody。[后端准备](../vision/README.md)包含运行环境说明。加 `--vision-backend rtmw3d` 可显式切换后端，用 `--config` 指定实验配置。
+默认使用[基线实验](../../../experiments/roban_s17_inplace_dance/pipeline.yaml)。[SAM3DBody-cpp](../vision/README.md)是视频姿态推理入口。用 `--config` 指定实验配置。
 
 每次运行写入 `runs/<方案>/<运行 ID>/`。用 `--experiment` 指定归档组，`--runs-dir` 指定归档根目录。
 

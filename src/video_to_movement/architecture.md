@@ -23,4 +23,4 @@ pipeline → 各阶段模块 → common
 
 ## 后端计划
 
-集成计划覆盖 ViTPose / MMPose、WHAM / GVHMR、Leju-GMR / PyRoki、Pinocchio / Crocoddyl、MuJoCo / Isaac Lab 与 ROS 2。各阶段的依赖版本以集成验证为准。
+视频阶段使用 SAM3DBody-cpp。后续集成包括 Leju-GMR / PyRoki、Pinocchio / Crocoddyl、MuJoCo / Isaac Lab 与 ROS 2。

@@ -1,10 +1,6 @@
-# Vision & 3D Human Motion Recovery Configuration
-# Optimized for stationary-camera, single-dancer, in-place dance videos
-
+# SAM3DBody-cpp for stationary-camera, single-dancer videos
 vision:
-  primary_backend: "sam3dbody"
-  device: "auto"
-  target_fps: 30.0  # Downsample 60fps source videos (e.g. AIST 59.94fps) to 30fps
+  target_fps: 30.0
 
   sam3dbody:
     binary_path: "runtime/sam3dbody/build/offline_sam_3dbody_render"
@@ -21,66 +17,12 @@ vision:
     static_scene: true
     max_persons: 1
 
-  rtmw3d:
-    backend: "onnxruntime"
-    device: "auto"  # Uses CUDAExecutionProvider when available, else falls back cleanly to CPU
-    mode: "balanced"  # rtmlib Wholebody3d (YOLOX-M + RTMW3D-x 133 keypoints, Apache-2.0)
-    det_frequency: 5
-    tracking: false
-    min_keypoint_confidence: 0.25
-
-  detection_and_2d_pose:
-    detector: "yolov8x"
-    detector_repo: "reference/third_party/vision/GVHMR"
-    pose2d: "vitpose_h_coco17"
-    pose2d_repo: "reference/third_party/vision/ViTPose"
-    mmpose_repo: "reference/third_party/vision/mmpose"
-    single_person_mode: "largest_center_bbox"
-    bbox_padding_scale: 1.2
-    min_keypoint_confidence: 0.3
-
-  camera_and_global_motion:
-    camera_mode: "static"
-    static_cam: true  # Bypass DPVO visual odometry drift for static studio cameras
-    gvhmr:
-      repo_dir: "reference/third_party/vision/GVHMR"
-      output_file_name: "hmr4d_results.pt"
-      use_gravity_view: true
-    wham:
-      repo_dir: "reference/third_party/vision/WHAM"
-      run_slam: false  # Disabled for static camera phase
-
-  body_model:
-    type: "smplx"
-    smplx_repo: "reference/third_party/vision/smplx"
-    gender: "neutral"
-    model_dir: "data/checkpoints/body_models"  # Expected: data/checkpoints/body_models/smplx/SMPLX_*.npz
-    num_betas: 16  # Pad 10-dim SMPL/GVHMR betas to 16-dim for SMPL-X
-
   coordinate_alignment:
-    source_up: "y"
-    target_up: "z"
-    rot_matrix_y_to_z:
-      - [1.0, 0.0, 0.0]
-      - [0.0, 0.0, -1.0]
-      - [0.0, 1.0, 0.0]
     center_initial_xy: true
     align_ground_z: true
 
-  inplace_dance_postprocess:
-    detrend_xy_drift: false  # Toggle true for pure stationary tests with monocular depth drift
-    max_expected_xy_radius_m: 1.0
-    pre_filter:
-      enabled: false  # Leave raw for downstream trajectory_opt; enable mild smoothing only if IK diverges
-      method: "one_euro"  # or "savgol"
-      min_cutoff_hz: 1.5
-      beta: 0.05
-
   foot_contact_estimation:
-    method: "hybrid_kinematic"  # Use WHAM contact net when backend=wham, else kinematic velocity+height
-    left_foot_joints: ["left_ankle", "left_foot"]
-    right_foot_joints: ["right_ankle", "right_foot"]
     velocity_threshold_m_s: 0.22
     height_threshold_m: 0.06
-    min_stance_frames: 3  # ~0.1s at 30fps
+    min_stance_frames: 3
     hysteresis_margin: 0.04

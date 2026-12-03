@@ -10,7 +10,7 @@ from video_to_movement.pipeline import runner
 
 def test_repeated_runs_keep_independent_inputs_and_configs(tmp_path, monkeypatch):
     original = tmp_path / "vision.yaml"
-    original.write_text("vision:\n  primary_backend: sam3dbody\n")
+    original.write_text("vision:\n  target_fps: 30.0\n")
     config = tmp_path / "pipeline.yaml"
     configs = {
         role: str(original) for role in ("vision", "retargeting", "trajectory_opt", "robot", "control")
@@ -33,25 +33,20 @@ def test_repeated_runs_keep_independent_inputs_and_configs(tmp_path, monkeypatch
 
     monkeypatch.setattr(runner, "_run_stages", run_stages)
     first = runner.run_pipeline(sample("a", b"one"), config, runs_dir=archive)
-    second = runner.run_pipeline(
-        sample("b", b"two"), config, runs_dir=archive, vision_backend="rtmw3d"
-    )
+    original.write_text("vision:\n  target_fps: 15.0\n")
+    second = runner.run_pipeline(sample("b", b"two"), config, runs_dir=archive)
     assert first["run_id"] != second["run_id"]
-    for run, data, backend in [
-        (first, b"one", "sam3dbody"),
-        (second, b"two", "rtmw3d"),
-    ]:
+    for run, data, fps in [(first, b"one", 30.0), (second, b"two", 15.0)]:
         directory = Path(run["run_dir"])
         manifest = json.loads((directory / "run.json").read_text())
         report = json.loads((directory / manifest["report"]).read_text())
         assert manifest["status"] == "succeeded"
         assert manifest["input"]["sha256"] == hashlib.sha256(data).hexdigest()
-        assert manifest["vision_backend"] == backend
+        assert manifest["vision_backend"] == "sam3dbody"
         assert (directory / report["outputs"]["sample"]).read_bytes() == data
         assert yaml.safe_load((directory / "config/vision.yaml").read_text())["vision"][
-            "primary_backend"
-        ] == backend
-    assert "sam3dbody" in original.read_text()
+            "target_fps"
+        ] == fps
 
 
 def test_failed_run_keeps_an_error_record(tmp_path):

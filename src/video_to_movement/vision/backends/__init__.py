@@ -1,13 +1,5 @@
-"""Vision backend registry and raw prediction types."""
+"""SAM3DBody-cpp inference."""
 
-from .base import RawVisionPrediction, VisionBackend
-from .gvhmr import gvhmr_dict_to_human_motion, load_gvhmr_results
-from .rtmw3d import RTMW3DBackend
+from .sam3dbody import SAM3DBodyBackend
 
-__all__ = [
-    "RTMW3DBackend",
-    "RawVisionPrediction",
-    "VisionBackend",
-    "gvhmr_dict_to_human_motion",
-    "load_gvhmr_results",
-]
+__all__ = ["SAM3DBodyBackend"]

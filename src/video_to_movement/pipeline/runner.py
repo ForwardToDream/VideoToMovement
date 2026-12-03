@@ -21,6 +21,7 @@ from video_to_movement.simulation import (
 )
 from video_to_movement.trajectory_opt import load_robot_limits, optimize_trajectory
 from video_to_movement.vision import extract_human_motion
+from video_to_movement.vision.config import SAM3DBODY_BACKEND
 
 from .run_storage import (
     code_info,
@@ -41,7 +42,6 @@ def run_pipeline(
     *,
     runs_dir: str | Path | None = None,
     experiment: str | None = None,
-    vision_backend: str | None = None,
 ) -> Dict[str, Any]:
     """Run the full pipeline into a new archive and return its report."""
     src_video = Path(video_path)
@@ -63,17 +63,11 @@ def run_pipeline(
         "code": code,
         "render_video": render_video,
         "config": "config/pipeline.yaml",
-        "vision_backend_override": vision_backend,
+        "vision_backend": SAM3DBODY_BACKEND,
     }
     save_manifest(run_dir, record)
     try:
         cfgs = snapshot_configs(run_dir, config_content, raw_cfg["configs"])
-        vision_config = yaml.safe_load(cfgs["vision"].read_text(encoding="utf-8")) or {}
-        vision_settings = vision_config.get("vision", vision_config)
-        if vision_backend is not None:
-            vision_settings["primary_backend"] = vision_backend
-            cfgs["vision"].write_text(yaml.safe_dump(vision_config, sort_keys=False), encoding="utf-8")
-        record["vision_backend"] = vision_settings.get("primary_backend")
         report = _run_stages(src_video, cfgs, run_dir, render_video)
         report.update(run_id=run_dir.name, experiment=experiment_name)
         save_evaluation_report(report, run_dir / "report.json")

@@ -17,8 +17,6 @@ dependencies = [
 vision = [
     "opencv-python-headless>=4.9",
     "pyyaml>=6.0",
-    "rtmlib>=0.0.13",
-    "onnxruntime-gpu>=1.18",
 ]
 vision-cuda = [
     "nvidia-cublas>=13.0",

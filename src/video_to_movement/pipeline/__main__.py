@@ -16,7 +16,6 @@ def main() -> None:
     parser.add_argument("--config", default=str(DEFAULT_PIPELINE_CONFIG), help="Pipeline YAML.")
     parser.add_argument("--runs-dir", help="Root directory for run archives (default: runs).")
     parser.add_argument("--experiment", help="Archive group (defaults to the pipeline name).")
-    parser.add_argument("--vision-backend", choices=("sam3dbody", "rtmw3d"))
     parser.add_argument("--render-video", action="store_true", help="Also export MP4 renders.")
     args = parser.parse_args()
 
@@ -26,7 +25,6 @@ def main() -> None:
         render_video=args.render_video,
         runs_dir=args.runs_dir,
         experiment=args.experiment,
-        vision_backend=args.vision_backend,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
 
