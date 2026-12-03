@@ -5,3 +5,5 @@
 3. 加入 B-spline、自适应平滑与关键帧保持。
 4. 加入动力学检查、WBC / TSID 或强化学习跟踪。
 5. 在 Isaac Lab 验证，再准备 ROS 2 真机部署。
+
+候选方案包括重定向的 Leju-GMR、PyRoki，以及动力学的 Pinocchio、Crocoddyl。

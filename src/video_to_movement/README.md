@@ -1,8 +1,17 @@
 # Python 包
 
+## 架构
+
+RGB 视频 → SAM3DBody-cpp 人体动作与足部接触 → 机器人重定向 → 轨迹优化与可行性检查 → MuJoCo 回放、跟踪与评估。
+
+代码依赖为 `pipeline → 阶段模块 → common`。阶段通过共享数据交接，跨模块静态导入走包公开接口，由[架构测试](../../tests/test_architecture.py)检查。算法、后端适配和配置解析归对应阶段。
+
+`pipeline` 组装[实验配置](../../experiments/README.md)并管理运行归档，阶段接收输入、配置和输出路径。机型参数见[机器人配置](../../config/README.md)。
+
+## 模块入口
+
 | 任务 | 入口 |
 | --- | --- |
-| 查看阶段依赖与数据流 | [系统架构](architecture.md) |
 | 端到端运行全流程 | [pipeline/](pipeline/README.md) |
 | 修改跨阶段数据契约或文件格式 | [common/](common/__init__.py) |
 | 从视频提取人体动作 | [vision/](vision/README.md) |
