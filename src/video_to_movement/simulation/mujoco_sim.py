@@ -259,8 +259,18 @@ def run_physics_rollout(
     render_video: bool = False,
     camera_distance: float = 2.0,
     render_size: Tuple[int, int] = (640, 480),
+    *,
+    control_dt: float | None = None,
 ) -> SimulationResult:
-    """Run closed-loop 500 Hz MuJoCo physics simulation using compute_ctrl_fn(q, qd, q_des, qd_des)."""
+    """Track trajectory samples with periodic PD updates and held controls between updates."""
+    control_dt = sim_dt if control_dt is None else control_dt
+    if not np.isfinite(sim_dt) or sim_dt <= 0.0:
+        raise ValueError("sim_dt must be finite and positive")
+    if not np.isfinite(control_dt) or control_dt < sim_dt:
+        raise ValueError("control_dt must be finite and at least sim_dt")
+    if not np.isfinite(traj.fps) or traj.fps <= 0.0:
+        raise ValueError("trajectory fps must be finite and positive")
+
     model = mj.MjModel.from_xml_path(str(mjcf_xml))
     model.opt.timestep = float(sim_dt)
     data = mj.MjData(model)
@@ -270,17 +280,16 @@ def run_physics_rollout(
 
     t_len = traj.root_pos.shape[0]
     n_dof = traj.dof_pos.shape[1]
-    ctrl_dt = 1.0 / float(traj.fps)
-    decimation = max(1, int(round(ctrl_dt / sim_dt)))
+    ref_dt = 1.0 / float(traj.fps)
+    sim_steps_per_ref = ref_dt / sim_dt
+    sim_steps_per_control = control_dt / sim_dt
 
     rr_wxyz = (
         traj.root_rot[:, [3, 0, 1, 2]] if traj.quat_order == "xyzw" else traj.root_rot
     )
-    qd_ref = (
-        traj.dof_vel
-        if traj.dof_vel is not None
-        else np.gradient(traj.dof_pos, ctrl_dt, axis=0)
-    )
+    qd_ref = traj.dof_vel
+    if qd_ref is None:
+        qd_ref = np.gradient(traj.dof_pos, ref_dt, axis=0) if t_len > 1 else np.zeros_like(traj.dof_pos)
 
     # Initialize robot cleanly at frame 0 pose
     data.qpos[:3] = traj.root_pos[0]
@@ -317,22 +326,31 @@ def run_physics_rollout(
     total_ctrl_elements = 0
     fell_at_step: Optional[int] = None
     survived_steps = 0
+    physics_step = 0
+    control_updates = 0
+    next_control_step = 0
 
     try:
         for t in range(t_len):
             q_des = traj.dof_pos[t]
             qd_des = qd_ref[t]
-            for _ in range(decimation):
-                ctrl, sat = compute_ctrl_fn(
-                    data.qpos[7 : 7 + n_dof],
-                    data.qvel[6 : 6 + n_dof],
-                    q_des,
-                    qd_des,
-                )
-                data.ctrl[:] = ctrl
-                sat_count += int(np.sum(sat))
-                total_ctrl_elements += int(sat.size)
+            # Schedule against cumulative time so noninteger periods do not drift.
+            frame_end_step = round((t + 1) * sim_steps_per_ref)
+            while physics_step < frame_end_step:
+                if physics_step == next_control_step:
+                    ctrl, sat = compute_ctrl_fn(
+                        data.qpos[7 : 7 + n_dof],
+                        data.qvel[6 : 6 + n_dof],
+                        q_des,
+                        qd_des,
+                    )
+                    data.ctrl[:] = ctrl
+                    sat_count += int(np.sum(sat))
+                    total_ctrl_elements += int(sat.size)
+                    control_updates += 1
+                    next_control_step = round(control_updates * sim_steps_per_control)
                 mj.mj_step(model, data)
+                physics_step += 1
 
             sim_root_pos[t] = data.qpos[:3].copy()
             sim_root_rot[t] = data.qpos[[4, 5, 6, 3]].copy()

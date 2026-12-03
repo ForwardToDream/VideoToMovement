@@ -51,6 +51,7 @@ def load_control_config(
     safety = c_raw.get("safety", {}) or {}
 
     joints = sorted(r_raw["joints"], key=lambda j: int(j["xml_index"]))
+    sim_dt = float(sim.get("sim_dt", 0.002))
     kp = np.array(
         [float(gains_map.get(j["name"], {}).get("kp", 60.0)) for j in joints],
         dtype=np.float64,
@@ -63,8 +64,8 @@ def load_control_config(
     return ControlConfig(
         robot=str(c_raw.get("robot", r_raw["robot"]["name"])),
         mjcf_xml=Path(sim.get("mjcf_xml", r_raw["robot"]["mjcf_xml"])),
-        sim_dt=float(sim.get("sim_dt", 0.002)),
-        control_dt=float(sim.get("control_dt", 0.02)),
+        sim_dt=sim_dt,
+        control_dt=float(sim.get("control_dt", sim_dt)),
         camera_distance=float(sim.get("camera_distance", 2.0)),
         kp_xml=kp,
         kd_xml=kd,

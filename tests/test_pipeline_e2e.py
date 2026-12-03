@@ -6,6 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from video_to_movement.common import save_human_motion, save_trajectory_pkl
 from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
@@ -94,6 +95,27 @@ def test_joint_pd_controller_maps_xml_to_actuator_and_clips():
     ctrl, sat = pd.compute_torques(q, qd, q_des, np.zeros(21))
     assert sat[0]
     assert abs(ctrl[12] - cfg.torque_limits_xml[0]) < 1e-6
+
+
+@pytest.mark.parametrize("control_dt,expected_updates", [(None, 500), (0.010, 100)])
+def test_physics_and_control_clocks_track_30hz_reference(control_dt, expected_updates):
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    updates = 0
+
+    def control(*args):
+        nonlocal updates
+        updates += 1
+        return np.zeros(21), np.zeros(21, dtype=bool)
+
+    result = run_physics_rollout(
+        _standing_traj(t_len=30, fps=30.0), cfg.mjcf_xml, control,
+        sim_dt=0.002, control_dt=control_dt, render_preview=False,
+    )
+    assert result.total_steps == 30
+    assert updates == expected_updates
 
 
 def test_mujoco_kinematic_and_physics_rollout_and_metrics(tmp_path):

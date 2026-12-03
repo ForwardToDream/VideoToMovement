@@ -129,7 +129,7 @@ def _run_stages(
         artifacts=artifacts,
     )
 
-    # 4. Control & MuJoCo simulation (kinematic + 500Hz physics PD rollout)
+    # 4. Control & MuJoCo simulation (kinematic playback and physics PD rollout)
     limits = load_robot_limits(cfgs["robot"])
     ctrl_cfg = load_control_config(cfgs["control"], cfgs["robot"])
     pd_ctrl = JointPDController(
@@ -157,6 +157,7 @@ def _run_stages(
         mjcf_xml=ctrl_cfg.mjcf_xml,
         compute_ctrl_fn=pd_ctrl.compute_torques,
         sim_dt=ctrl_cfg.sim_dt,
+        control_dt=ctrl_cfg.control_dt,
         fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
         fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
         output_dir=sim_dir,
@@ -241,5 +242,7 @@ def _run_stages(
         "physics_pd_sim_metrics": {
             **phys_metrics,
             "fell_at_step": phys_sim.fell_at_step,
+            "sim_dt_s": ctrl_cfg.sim_dt,
+            "control_dt_s": ctrl_cfg.control_dt,
         },
     }
