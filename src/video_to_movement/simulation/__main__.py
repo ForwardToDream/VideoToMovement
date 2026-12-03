@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import pickle
 from typing import Optional
 
-import numpy as np
 import yaml
 
-from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import load_human_motion, load_trajectory_pkl
 
 from .mujoco_sim import (
     launch_interactive_viewer,
@@ -20,43 +18,6 @@ from .mujoco_sim import (
 )
 
 DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
-
-
-def _load_trajectory_pkl(path: Path) -> RobotTrajectoryData:
-    if not path.is_file():
-        raise FileNotFoundError(f"Trajectory file not found: {path}")
-    with path.open("rb") as f:
-        d = pickle.load(f)
-    return RobotTrajectoryData(
-        robot_name=str(d.get("robot", "roban_s17")),
-        fps=float(d["fps"]),
-        root_pos=np.asarray(d["root_pos"], dtype=np.float64),
-        root_rot=np.asarray(d["root_rot"], dtype=np.float64),
-        dof_pos=np.asarray(d["dof_pos"], dtype=np.float64),
-        joint_names=list(d.get("joint_names", [])),
-        quat_order=str(d.get("quat_order", "xyzw")),
-        dof_vel=np.asarray(d["dof_vel"], dtype=np.float64) if d.get("dof_vel") is not None else None,
-        dof_acc=np.asarray(d["dof_acc"], dtype=np.float64) if d.get("dof_acc") is not None else None,
-        foot_contact=np.asarray(d["foot_contact"], dtype=np.float32) if d.get("foot_contact") is not None else None,
-        com_pos=np.asarray(d["com_pos"], dtype=np.float64) if d.get("com_pos") is not None else None,
-        metadata=dict(d.get("metadata", {})),
-    )
-
-
-def _load_human_motion_npz(path: Path) -> HumanMotionData:
-    if not path.is_file():
-        raise FileNotFoundError(f"HumanMotionData file not found: {path}")
-    with np.load(path, allow_pickle=False) as d:
-        return HumanMotionData(
-            fps=float(d["fps"].item()),
-            model_type=str(d["model_type"].item()),
-            root_transl=np.array(d["root_transl"], dtype=np.float32),
-            global_orient=np.array(d["global_orient"], dtype=np.float32),
-            body_pose=np.array(d["body_pose"], dtype=np.float32),
-            betas=np.array(d["betas"], dtype=np.float32),
-            foot_contact=np.array(d["foot_contact"], dtype=np.float32) if "foot_contact" in d else None,
-            keypoints_3d=np.array(d["keypoints_3d"], dtype=np.float32) if "keypoints_3d" in d else None,
-        )
 
 
 def _resolve_mjcf(robot_config: Path, mjcf_override: Optional[str]) -> Path:
@@ -86,7 +47,7 @@ def main() -> None:
     if not args.viewer and not args.out:
         parser.error("--out is required when rendering video")
 
-    traj = _load_trajectory_pkl(Path(args.traj))
+    traj = load_trajectory_pkl(Path(args.traj))
     mjcf = _resolve_mjcf(Path(args.robot_config), args.mjcf)
 
     if args.out:
@@ -103,7 +64,7 @@ def main() -> None:
             if args.human_motion:
                 cmp_path = render_three_panel_comparison(
                     source_video=args.source_video,
-                    human_motion=_load_human_motion_npz(Path(args.human_motion)),
+                    human_motion=load_human_motion(Path(args.human_motion)),
                     sim_video=res.video_path,
                     out_path=out_dir / "compare_kinematic.mp4",
                 )

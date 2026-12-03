@@ -13,6 +13,7 @@ from video_to_movement.trajectory_opt import (
     TrajectoryOptConfig,
     enforce_physical_constraints,
     load_robot_limits,
+    load_trajectory_pkl,
     load_trajectory_opt_config,
     optimize_robot_trajectory,
     optimize_trajectory,
@@ -75,6 +76,10 @@ def test_trajectory_optimization_methods_reduce_jerk_and_respect_limits(method, 
         out_traj = optimize_trajectory(traj, output_dir=tmp_path)
         assert (tmp_path / "optimized.pkl").is_file()
         assert out_traj.dof_pos.shape == opt.dof_pos.shape
+        reloaded = load_trajectory_pkl(tmp_path / "optimized.pkl")
+        np.testing.assert_array_equal(reloaded.dof_vel, out_traj.dof_vel)
+        np.testing.assert_array_equal(reloaded.dof_acc, out_traj.dof_acc)
+        assert reloaded.metadata == out_traj.metadata
         assert stats["amplitude_retention_ratio"] > 0.85
 
 

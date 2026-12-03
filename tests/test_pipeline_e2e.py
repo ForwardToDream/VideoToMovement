@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 import numpy as np
 
+from video_to_movement.common import save_human_motion, save_trajectory_pkl
 from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
 from video_to_movement.control import JointPDController, load_control_config
 from video_to_movement.evaluation import (
@@ -17,6 +21,7 @@ from video_to_movement.simulation import (
     run_kinematic_playback,
     run_physics_rollout,
 )
+from video_to_movement.simulation import __main__ as simulation_cli
 from video_to_movement.trajectory_opt import load_robot_limits
 
 
@@ -40,6 +45,32 @@ def _standing_traj(t_len: int = 25, fps: float = 50.0) -> RobotTrajectoryData:
         quat_order="xyzw",
         foot_contact=np.ones((t_len, 2), dtype=np.float32),
     )
+
+
+def test_simulation_cli_reads_historical_motion_without_betas(tmp_path, monkeypatch):
+    motion = HumanMotionData(
+        fps=30.0, model_type="smpl", root_transl=np.zeros((4, 3)),
+        global_orient=np.zeros((4, 3)), body_pose=np.zeros((4, 69)),
+        left_hand_pose=np.ones((4, 3)), metadata={"backend": "rtmw3d"},
+    )
+    motion_path = save_human_motion(motion, tmp_path / "historical.npz")
+    traj_path = save_trajectory_pkl(_standing_traj(), tmp_path / "optimized.pkl")
+    monkeypatch.setattr(sys, "argv", [
+        "simulation", "--traj", str(traj_path), "--out", str(tmp_path),
+        "--source-video", str(tmp_path / "source.mp4"), "--human-motion", str(motion_path),
+    ])
+
+    def render_comparison(*, human_motion, out_path, **kwargs):
+        assert human_motion.betas is None
+        assert human_motion.metadata == motion.metadata
+        np.testing.assert_array_equal(human_motion.left_hand_pose, motion.left_hand_pose)
+        out_path.touch()
+        return out_path
+
+    monkeypatch.setattr(simulation_cli, "run_kinematic_playback", lambda **kw: SimpleNamespace(video_path="kin.mp4"))
+    monkeypatch.setattr(simulation_cli, "render_three_panel_comparison", render_comparison)
+    simulation_cli.main()
+    assert (tmp_path / "compare_kinematic.mp4").is_file()
 
 
 def test_joint_pd_controller_maps_xml_to_actuator_and_clips():
