@@ -1,0 +1,388 @@
+"""Trajectory-level hard physical constraints and MuJoCo feasibility auditing."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import mujoco as mj
+import numpy as np
+from scipy.ndimage import gaussian_filter1d
+
+from .config import RobotLimits, TrajectoryOptConfig
+
+
+@dataclass
+class _MujocoInspectContext:
+    """Cached MuJoCo handles for fast batched FK, collision, and inverse dynamics."""
+
+    model: mj.MjModel
+    data: mj.MjData
+    floor_id: int
+    robot_geoms: List[int]
+    qpos_idx: List[int]
+    dof_idx: List[int]
+
+
+def _build_mujoco_context(
+    mjcf_xml: Path,
+    joint_names: List[str],
+) -> _MujocoInspectContext:
+    model = mj.MjModel.from_xml_path(str(mjcf_xml))
+    data = mj.MjData(model)
+    floor_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
+    robot_geoms = [
+        g
+        for g in range(model.ngeom)
+        if g != floor_id
+        and (model.geom_contype[g] > 0 or model.geom_conaffinity[g] > 0)
+    ]
+    qpos_idx: List[int] = []
+    dof_idx: List[int] = []
+    for name in joint_names:
+        jid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, name)
+        if jid < 0:
+            raise ValueError(f"Joint '{name}' not found in MuJoCo model '{mjcf_xml}'.")
+        qpos_idx.append(int(model.jnt_qposadr[jid]))
+        dof_idx.append(int(model.jnt_dofadr[jid]))
+    return _MujocoInspectContext(
+        model=model,
+        data=data,
+        floor_id=floor_id,
+        robot_geoms=robot_geoms,
+        qpos_idx=qpos_idx,
+        dof_idx=dof_idx,
+    )
+
+
+def _xyzw_to_wxyz(q_xyzw: np.ndarray) -> np.ndarray:
+    return q_xyzw[:, [3, 0, 1, 2]]
+
+
+def compute_effective_position_bounds(
+    limits: RobotLimits,
+    cfg: TrajectoryOptConfig,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return effective [pos_lo, pos_hi] with soft margin and knee flexion floor."""
+    margin = np.minimum(
+        cfg.joint_limit_margin_rad,
+        0.1 * (limits.pos_max - limits.pos_min),
+    )
+    pos_lo = limits.pos_min + margin
+    pos_hi = limits.pos_max - margin
+
+    if cfg.min_knee_angle_rad > 0.0 and cfg.knee_joints:
+        name_to_idx = {name: i for i, name in enumerate(limits.joint_names)}
+        for kname in cfg.knee_joints:
+            idx = name_to_idx.get(kname)
+            if idx is not None:
+                pos_lo[idx] = max(
+                    pos_lo[idx],
+                    min(float(cfg.min_knee_angle_rad), float(pos_hi[idx]) - 1e-3),
+                )
+    return pos_lo, pos_hi
+
+
+def project_kinematic_limits(
+    dof_pos: np.ndarray,
+    dt: float,
+    pos_lo: np.ndarray,
+    pos_hi: np.ndarray,
+    vel_max: np.ndarray,
+    acc_max: np.ndarray,
+    enforce_vel: bool = True,
+    enforce_acc: bool = True,
+    max_iters: int = 600,
+) -> Tuple[np.ndarray, int]:
+    """Project joint trajectory onto position, velocity, and acceleration bounds via FISTA."""
+    q = np.clip(dof_pos.astype(np.float64, copy=True), pos_lo[None, :], pos_hi[None, :])
+    t_len = q.shape[0]
+    if t_len < 2 or (not enforce_vel and not enforce_acc):
+        return q, 0
+
+    max_step = 0.96 * vel_max[None, :] * dt
+    max_d2 = 0.96 * acc_max[None, :] * (dt ** 2)
+    step_alpha = 1.0 / 24.0  # L <= ||D2||_2^2 + 2 * ||D1||_2^2 = 16 + 8 = 24
+    y = q.copy()
+    t_nes = 1.0
+    iters = 0
+
+    for it in range(max_iters):
+        iters = it + 1
+        grad_q = np.zeros_like(q)
+        if enforce_acc and t_len >= 3:
+            d2 = y[2:] - 2.0 * y[1:-1] + y[:-2]
+            ex_a = np.sign(d2) * np.maximum(0.0, np.abs(d2) - max_d2)
+            if np.any(ex_a != 0.0):
+                grad_q[1:-1] -= 2.0 * ex_a
+                grad_q[:-2] += ex_a
+                grad_q[2:] += ex_a
+
+        if enforce_vel:
+            d1 = y[1:] - y[:-1]
+            ex_v = np.sign(d1) * np.maximum(0.0, np.abs(d1) - max_step)
+            if np.any(ex_v != 0.0):
+                grad_q[:-1] -= 2.0 * ex_v
+                grad_q[1:] += 2.0 * ex_v
+
+        q_next = np.clip(y - step_alpha * grad_q, pos_lo[None, :], pos_hi[None, :])
+        if float(np.sum((y - q_next) * (q_next - q))) > 0.0:
+            t_nes = 1.0
+            y = q_next.copy()
+        else:
+            t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t_nes * t_nes))
+            y = q_next + ((t_nes - 1.0) / t_next) * (q_next - q)
+            t_nes = t_next
+        q = q_next
+
+        vel = np.gradient(q, dt, axis=0)
+        vel_ok = (not enforce_vel) or (float(np.max(np.abs(vel) / vel_max[None, :])) <= 1.0)
+        acc_ok = True
+        if enforce_acc and t_len >= 3:
+            acc = np.gradient(vel, dt, axis=0)
+            acc_ok = float(np.max(np.abs(acc) / acc_max[None, :])) <= 1.0
+        if vel_ok and acc_ok:
+            break
+
+    return q, iters
+
+
+def enforce_ground_non_penetration(
+    root_pos: np.ndarray,
+    root_rot_xyzw: np.ndarray,
+    dof_pos: np.ndarray,
+    mjcf_xml: Path,
+    joint_names: List[str],
+    ground_height_m: float = 0.0,
+    smooth_sigma_frames: float = 2.5,
+) -> Tuple[np.ndarray, np.ndarray, float, int]:
+    """Lift root Z smoothly where any robot geom penetrates floor and refresh FK CoM."""
+    ctx = _build_mujoco_context(mjcf_xml, joint_names)
+    t_len = dof_pos.shape[0]
+    root_out = root_pos.astype(np.float64, copy=True)
+    com_out = np.zeros((t_len, 3), dtype=np.float64)
+    q_wxyz = _xyzw_to_wxyz(root_rot_xyzw)
+
+    if ctx.floor_id < 0 or not ctx.robot_geoms:
+        for t in range(t_len):
+            ctx.data.qpos[:3] = root_out[t]
+            ctx.data.qpos[3:7] = q_wxyz[t]
+            ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
+            mj.mj_kinematics(ctx.model, ctx.data)
+            mj.mj_comPos(ctx.model, ctx.data)
+            com_out[t] = ctx.data.subtree_com[0]
+        return root_out, com_out, 0.0, 0
+
+    min_floor_dist = np.zeros(t_len, dtype=np.float64)
+    for t in range(t_len):
+        ctx.data.qpos[:3] = root_out[t]
+        ctx.data.qpos[3:7] = q_wxyz[t]
+        ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
+        mj.mj_kinematics(ctx.model, ctx.data)
+        mj.mj_comPos(ctx.model, ctx.data)
+        min_floor_dist[t] = min(
+            float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
+            for g in ctx.robot_geoms
+        )
+        com_out[t] = ctx.data.subtree_com[0]
+
+    req_lift = np.maximum(0.0, float(ground_height_m) - min_floor_dist)
+    lifted_frames = int(np.sum(req_lift > 1e-4))
+    max_lift_m = float(np.max(req_lift)) if t_len > 0 else 0.0
+
+    if max_lift_m > 1e-6:
+        env = req_lift.copy()
+        if t_len >= 5 and smooth_sigma_frames > 0.1:
+            for _ in range(3):
+                env = np.maximum(
+                    req_lift,
+                    gaussian_filter1d(env, sigma=float(smooth_sigma_frames), mode="nearest"),
+                )
+        root_out[:, 2] += env
+        com_out[:, 2] += env
+        max_lift_m = float(np.max(env))
+
+    return root_out, com_out, max_lift_m, lifted_frames
+
+
+def audit_physical_constraints(
+    root_pos: np.ndarray,
+    root_rot_xyzw: np.ndarray,
+    dof_pos: np.ndarray,
+    dof_vel: np.ndarray,
+    dof_acc: np.ndarray,
+    fps: float,
+    limits: RobotLimits,
+    cfg: TrajectoryOptConfig,
+) -> Dict[str, float]:
+    """Compute kinematic, geometric (self-collision/floor), and upper-body ID feasibility stats."""
+    t_len = dof_pos.shape[0]
+    pos_viol = (dof_pos < limits.pos_min[None, :] - 1e-4) | (
+        dof_pos > limits.pos_max[None, :] + 1e-4
+    )
+    vel_ratio = np.abs(dof_vel) / limits.vel_max[None, :]
+    acc_ratio = np.abs(dof_acc) / limits.acc_max[None, :]
+
+    name_to_idx = {name: i for i, name in enumerate(limits.joint_names)}
+    knee_indices = [name_to_idx[n] for n in cfg.knee_joints if n in name_to_idx]
+    min_knee_rad = (
+        float(np.min(dof_pos[:, knee_indices])) if knee_indices and t_len > 0 else 0.0
+    )
+
+    metrics: Dict[str, float] = {
+        "pos_limit_violation_rate": float(np.mean(pos_viol)),
+        "vel_limit_violation_rate": float(np.mean(np.abs(dof_vel) > limits.vel_max[None, :] + 1e-3)),
+        "acc_limit_violation_rate": float(np.mean(np.abs(dof_acc) > limits.acc_max[None, :] + 1e-2)),
+        "peak_vel_ratio": float(np.max(vel_ratio)) if t_len > 0 else 0.0,
+        "peak_acc_ratio": float(np.max(acc_ratio)) if t_len > 0 else 0.0,
+        "min_knee_angle_rad": min_knee_rad,
+    }
+
+    if limits.mjcf_xml is None or not Path(limits.mjcf_xml).is_file() or t_len == 0:
+        return metrics
+
+    ctx = _build_mujoco_context(Path(limits.mjcf_xml), limits.joint_names)
+    dt = 1.0 / max(float(fps), 1e-3)
+    root_vel = np.gradient(root_pos, dt, axis=0) if t_len > 1 else np.zeros_like(root_pos)
+    root_acc = np.gradient(root_vel, dt, axis=0) if t_len > 1 else np.zeros_like(root_pos)
+    q_wxyz = _xyzw_to_wxyz(root_rot_xyzw)
+
+    upper_indices = [
+        i for i, grp in enumerate(limits.groups) if grp in {"waist", "left_arm", "right_arm"}
+    ]
+    if not upper_indices:
+        upper_indices = list(range(len(limits.joint_names)))
+
+    sc_frames = 0
+    worst_sc_m = 0.0
+    gnd_pen_frames = 0
+    worst_gp_m = 0.0
+    upper_tau_ratios: List[np.ndarray] = []
+
+    # Collision check pass with contacts enabled
+    for t in range(t_len):
+        ctx.data.qpos[:3] = root_pos[t]
+        ctx.data.qpos[3:7] = q_wxyz[t]
+        ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
+        mj.mj_forward(ctx.model, ctx.data)
+
+        has_sc = False
+        for ci in range(ctx.data.ncon):
+            c = ctx.data.contact[ci]
+            if c.dist >= -0.002:
+                continue
+            if c.geom1 == ctx.floor_id or c.geom2 == ctx.floor_id:
+                continue
+            has_sc = True
+            worst_sc_m = max(worst_sc_m, float(-c.dist))
+        if has_sc:
+            sc_frames += 1
+
+        if ctx.floor_id >= 0 and ctx.robot_geoms:
+            min_fd = min(
+                float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
+                for g in ctx.robot_geoms
+            )
+            pen_m = max(0.0, float(cfg.ground_height_m) - min_fd)
+            if pen_m > 0.001:
+                gnd_pen_frames += 1
+                worst_gp_m = max(worst_gp_m, pen_m)
+
+    # Contact-free inverse dynamics is exact for upper body & waist torques
+    ctx.model.opt.disableflags |= mj.mjtDisableBit.mjDSBL_CONTACT
+    for t in range(t_len):
+        ctx.data.qpos[:3] = root_pos[t]
+        ctx.data.qpos[3:7] = q_wxyz[t]
+        ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
+        ctx.data.qvel[:3] = root_vel[t]
+        ctx.data.qvel[3:6] = 0.0
+        ctx.data.qvel[ctx.dof_idx] = dof_vel[t]
+        ctx.data.qacc[:3] = root_acc[t]
+        ctx.data.qacc[3:6] = 0.0
+        ctx.data.qacc[ctx.dof_idx] = dof_acc[t]
+        mj.mj_inverse(ctx.model, ctx.data)
+        tau_u = np.abs(ctx.data.qfrc_inverse[np.asarray(ctx.dof_idx)[upper_indices]])
+        upper_tau_ratios.append(tau_u / limits.torque_max[upper_indices])
+
+    upper_mat = np.asarray(upper_tau_ratios, dtype=np.float64)
+    metrics.update(
+        {
+            "self_collision_frame_rate": float(sc_frames / t_len),
+            "worst_self_collision_mm": float(worst_sc_m * 1000.0),
+            "ground_penetration_frame_rate": float(gnd_pen_frames / t_len),
+            "worst_ground_penetration_mm": float(worst_gp_m * 1000.0),
+            "upper_body_peak_torque_ratio": float(np.max(upper_mat)),
+            "upper_body_torque_violation_rate": float(np.mean(np.any(upper_mat > 1.0, axis=1))),
+        }
+    )
+    return metrics
+
+
+def enforce_physical_constraints(
+    root_pos: np.ndarray,
+    root_rot_xyzw: np.ndarray,
+    dof_pos: np.ndarray,
+    dof_vel: np.ndarray,
+    dof_acc: np.ndarray,
+    fps: float,
+    limits: RobotLimits,
+    cfg: TrajectoryOptConfig,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, Dict[str, float]]:
+    """Enforce trajectory-level hard physical limits and run the MuJoCo feasibility audit."""
+    dt = 1.0 / max(float(fps), 1e-3)
+    pos_lo, pos_hi = compute_effective_position_bounds(limits, cfg)
+
+    dof_out, proj_iters = project_kinematic_limits(
+        dof_pos=dof_pos,
+        dt=dt,
+        pos_lo=pos_lo,
+        pos_hi=pos_hi,
+        vel_max=limits.vel_max,
+        acc_max=limits.acc_max,
+        enforce_vel=cfg.enforce_velocity_limits,
+        enforce_acc=cfg.enforce_acceleration_limits,
+    )
+
+    if np.allclose(dof_out, dof_pos, atol=1e-6):
+        dof_out = dof_pos.astype(np.float64, copy=True)
+        vel_out = dof_vel.astype(np.float64, copy=True)
+        acc_out = dof_acc.astype(np.float64, copy=True)
+    else:
+        vel_out = np.gradient(dof_out, dt, axis=0)
+        acc_out = np.gradient(vel_out, dt, axis=0)
+
+    root_out = root_pos.astype(np.float64, copy=True)
+    xy_norm = np.linalg.norm(root_out[:, :2], axis=1)
+    over = xy_norm > cfg.inplace_root_xy_bound_m
+    if np.any(over):
+        root_out[over, :2] *= (cfg.inplace_root_xy_bound_m / xy_norm[over])[:, None]
+
+    com_out: np.ndarray | None = None
+    max_lift_m = 0.0
+    lifted_frames = 0
+    if cfg.enforce_ground_non_penetration and limits.mjcf_xml is not None and Path(limits.mjcf_xml).is_file():
+        root_out, com_out, max_lift_m, lifted_frames = enforce_ground_non_penetration(
+            root_pos=root_out,
+            root_rot_xyzw=root_rot_xyzw,
+            dof_pos=dof_out,
+            mjcf_xml=Path(limits.mjcf_xml),
+            joint_names=limits.joint_names,
+            ground_height_m=cfg.ground_height_m,
+            smooth_sigma_frames=cfg.ground_lift_smooth_sigma_frames,
+        )
+
+    audit = audit_physical_constraints(
+        root_pos=root_out,
+        root_rot_xyzw=root_rot_xyzw,
+        dof_pos=dof_out,
+        dof_vel=vel_out,
+        dof_acc=acc_out,
+        fps=fps,
+        limits=limits,
+        cfg=cfg,
+    )
+    audit["kinematic_projection_iters"] = float(proj_iters)
+    audit["max_ground_lift_mm"] = float(max_lift_m * 1000.0)
+    audit["ground_lifted_frames"] = float(lifted_frames)
+    return root_out, dof_out, vel_out, acc_out, com_out, audit

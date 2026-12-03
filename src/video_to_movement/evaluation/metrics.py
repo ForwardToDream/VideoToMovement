@@ -67,6 +67,7 @@ def compute_trajectory_metrics(
     pos_min: np.ndarray | None = None,
     pos_max: np.ndarray | None = None,
     vel_max: np.ndarray | None = None,
+    acc_max: np.ndarray | None = None,
 ) -> Dict[str, float]:
     """Compute smoothness (jerk), speed/acc peaks, high-freq power, and limit violations."""
     dt = 1.0 / float(traj.fps)
@@ -95,6 +96,7 @@ def compute_trajectory_metrics(
         "root_hf_shake_x_mm": _highfreq_rms_mm(rp[:, 0], float(traj.fps), cutoff_hz=2.0),
         "joint_limit_violation_rate": 0.0,
         "vel_limit_violation_rate": 0.0,
+        "acc_limit_violation_rate": 0.0,
     }
     if pos_min is not None and pos_max is not None:
         viol = (q < pos_min[None, :] - 1e-4) | (q > pos_max[None, :] + 1e-4)
@@ -102,6 +104,9 @@ def compute_trajectory_metrics(
     if vel_max is not None:
         v_viol = np.abs(qd) > vel_max[None, :] + 1e-3
         metrics["vel_limit_violation_rate"] = float(np.mean(v_viol))
+    if acc_max is not None:
+        a_viol = np.abs(qdd) > acc_max[None, :] + 1e-2
+        metrics["acc_limit_violation_rate"] = float(np.mean(a_viol))
     return metrics
 
 

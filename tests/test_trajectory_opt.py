@@ -104,3 +104,47 @@ def test_calibrated_bspline_suppresses_hf_jitter_and_smooths_root_rot():
     t_out = np.arange(yaw_opt.shape[0], dtype=np.float64) / opt.fps
     yaw_clean = 0.2 * np.sin(2.0 * np.pi * 0.8 * t_out)
     assert float(np.sqrt(np.mean((yaw_opt - yaw_clean) ** 2))) < 0.02
+
+
+def test_unified_physical_constraints_enforced_and_audited():
+    """Verify acceleration projection, FK ground non-penetration, min knee, and ID torque audit."""
+    from video_to_movement.trajectory_opt import enforce_physical_constraints
+
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    cfg = load_trajectory_opt_config("config/robots/roban_s17/trajectory_opt_roban_s17.yaml")
+
+    t_len, fps = 50, 50.0
+    dt = 1.0 / fps
+    dof = np.zeros((t_len, len(limits.joint_names)), dtype=np.float64)
+    # Deliberately violate min knee angle (straight leg = 0.0) and inject huge arm spike
+    dof[20:24, 14] += 1.8
+    dof[24:28, 14] -= 1.8
+    dof_vel = np.gradient(dof, dt, axis=0)
+    dof_acc = np.gradient(dof_vel, dt, axis=0)
+    assert float(np.max(np.abs(dof_acc) / limits.acc_max[None, :])) > 3.0
+
+    # Deliberately drop root_pos.z into the floor
+    root_pos = np.tile(np.array([0.0, 0.0, 0.55]), (t_len, 1))
+    root_rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (t_len, 1))
+
+    r_out, q_out, qd_out, qdd_out, com_out, audit = enforce_physical_constraints(
+        root_pos=root_pos,
+        root_rot_xyzw=root_rot,
+        dof_pos=dof,
+        dof_vel=dof_vel,
+        dof_acc=dof_acc,
+        fps=fps,
+        limits=limits,
+        cfg=cfg,
+    )
+
+    assert audit["pos_limit_violation_rate"] == 0.0
+    assert audit["vel_limit_violation_rate"] == 0.0
+    assert audit["acc_limit_violation_rate"] == 0.0
+    assert audit["peak_acc_ratio"] <= 1.005
+    assert audit["min_knee_angle_rad"] >= cfg.min_knee_angle_rad - 1e-4
+    assert audit["ground_penetration_frame_rate"] == 0.0
+    assert audit["worst_ground_penetration_mm"] < 1.0
+    assert float(np.mean(r_out[:, 2])) > 0.65
+    assert com_out is not None and com_out.shape == (t_len, 3)
+    assert np.isfinite(audit["upper_body_peak_torque_ratio"])

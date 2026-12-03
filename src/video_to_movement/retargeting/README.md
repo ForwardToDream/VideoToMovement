@@ -1,10 +1,10 @@
 # 重定向模块 (`retargeting`)
 
-基于 MuJoCo + Mink 微分逆运动学（QP 求解），将标准化 `HumanMotionData` 映射为 Roban S17 的 21 自由度 `RobotTrajectoryData`（保留关节限位、速度限位、尺度归一化与足部接触状态）。
+基于 MuJoCo + Mink 微分逆运动学（QP 求解），将标准化 `HumanMotionData` 映射为 Roban S17 的 21 自由度 `RobotTrajectoryData`（内置 `CollisionAvoidanceLimit` 自碰撞规避、关节位置/速度限位、`min_knee_angle_rad` 膝角保护、尺度归一化与足部接触状态）。
 
 ## 核心接口
 
-- [mink_retargeter.py](mink_retargeter.py)：`MinkHumanRetargeter`（按腿长/躯干比例自适应缩放并求解全身 QP IK）
+- [mink_retargeter.py](mink_retargeter.py)：`MinkHumanRetargeter`（全身 QP IK 与自碰撞/防锁死约束）
 - [io.py](io.py)：`RobotTrajectoryData` `.pkl` / `.npz` 存取（基座四元数为 `xyzw`，关节为 XML 顺序）及 `leju-gmr` 兼容 CSV 导出
 - [runner.py](runner.py)：`retarget_human_motion` 与 CLI 入口
 

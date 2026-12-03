@@ -1,10 +1,11 @@
 # 轨迹优化模块 (`trajectory_opt`)
 
-对重定向得到的 `RobotTrajectoryData` 执行重采样（30 → 50 Hz）、节奏关键帧检测与自适应 5 阶 B-spline 最小加加速度平滑（同时提供 `quintic_poly` 与 `savgol` 消融分支），并强制施加关节位置、速度与原地根节点范围约束。
+对重定向得到的 `RobotTrajectoryData` 执行重采样（30 → 50 Hz）、节奏关键帧检测与自适应 5 阶 B-spline 最小加加速度平滑（同时提供 `quintic_poly` 与 `savgol` 消融分支），并汇总轨迹级硬物理约束与 MuJoCo 可行性审计。
 
 ## 核心接口
 
 - [optimizer.py](optimizer.py)：`optimize_robot_trajectory`、`detect_dance_keyframes`、`resample_trajectory`
+- [constraints.py](constraints.py)：`enforce_physical_constraints`、`project_kinematic_limits`、`audit_physical_constraints`（位置/速度/加速度硬限位、最小膝角、逐帧 FK 地面非穿透及平滑抬升、MuJoCo 自碰撞与上肢无接触逆动力学力矩审计）
 - [runner.py](runner.py)：`optimize_trajectory` 与 CLI 入口
 
 ## 运行方式

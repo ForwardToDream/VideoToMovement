@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("MUJOCO_GL", "egl")
+
 from pathlib import Path
 from typing import Any, Dict
 
@@ -169,10 +173,18 @@ def _run_stages(
     # 5. Quantitative evaluation
     vision_metrics = compute_vision_metrics(human_motion)
     retarget_metrics = compute_trajectory_metrics(
-        retargeted_traj, pos_min=limits.pos_min, pos_max=limits.pos_max, vel_max=limits.vel_max
+        retargeted_traj,
+        pos_min=limits.pos_min,
+        pos_max=limits.pos_max,
+        vel_max=limits.vel_max,
+        acc_max=limits.acc_max,
     )
     opt_metrics = compute_trajectory_metrics(
-        optimized_traj, pos_min=limits.pos_min, pos_max=limits.pos_max, vel_max=limits.vel_max
+        optimized_traj,
+        pos_min=limits.pos_min,
+        pos_max=limits.pos_max,
+        vel_max=limits.vel_max,
+        acc_max=limits.acc_max,
     )
     kin_metrics = compute_tracking_and_stability_metrics(
         ref_traj=optimized_traj,
@@ -222,6 +234,7 @@ def _run_stages(
         "retargeting_metrics": retarget_metrics,
         "optimization_metrics": opt_metrics,
         "optimization_summary": optimized_traj.metadata.get("trajectory_opt", {}),
+        "physical_constraints": optimized_traj.metadata.get("physical_constraints", {}),
         "kinematic_sim_metrics": kin_metrics,
         "physics_pd_sim_metrics": {
             **phys_metrics,

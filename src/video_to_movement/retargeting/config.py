@@ -45,6 +45,42 @@ class RobotSpec:
         return lo, hi
 
 
+def _default_s17_collision_body_pairs() -> List[Tuple[List[str], List[str]]]:
+    return [
+        (
+            ["leg_l2_link", "leg_l4_link", "leg_l6_link", "toe_l6_front"],
+            ["leg_r2_link", "leg_r4_link", "leg_r6_link", "toe_r6_front"],
+        ),
+        (
+            ["zarm_l3_link", "zarm_l4_link"],
+            [
+                "base_link",
+                "waist_yaw_link",
+                "zhead_1_link",
+                "zhead_2_link",
+                "leg_l1_link",
+                "leg_l2_link",
+                "leg_r1_link",
+                "leg_r2_link",
+            ],
+        ),
+        (
+            ["zarm_r3_link", "zarm_r4_link"],
+            [
+                "base_link",
+                "waist_yaw_link",
+                "zhead_1_link",
+                "zhead_2_link",
+                "leg_l1_link",
+                "leg_l2_link",
+                "leg_r1_link",
+                "leg_r2_link",
+            ],
+        ),
+        (["zarm_l3_link", "zarm_l4_link"], ["zarm_r3_link", "zarm_r4_link"]),
+    ]
+
+
 @dataclass
 class RetargetingConfig:
     """Settings for human-to-robot kinematic motion retargeting."""
@@ -56,6 +92,17 @@ class RetargetingConfig:
     max_iter: int = 12
     use_velocity_limit: bool = True
     max_joint_vel_rad_s: float = 9.424778
+    use_collision_avoidance: bool = True
+    collision_min_distance_m: float = 0.008
+    collision_detection_distance_m: float = 0.06
+    collision_gain: float = 0.85
+    collision_body_pairs: List[Tuple[List[str], List[str]]] = field(
+        default_factory=_default_s17_collision_body_pairs
+    )
+    min_knee_angle_rad: float = 0.08
+    knee_joints: List[str] = field(
+        default_factory=lambda: ["leg_l4_joint", "leg_r4_joint"]
+    )
     ground_height_m: float = 0.0
     initial_knee_flexion_fraction: float = 0.1
     output_fps: float = 30.0
@@ -106,6 +153,15 @@ def load_retargeting_config(path: str | Path) -> RetargetingConfig:
     rt = raw.get("retargeting", raw)
     gmr = rt.get("leju_gmr", {}) or {}
     out = gmr.get("output", {}) or {}
+    raw_pairs = gmr.get("collision_body_pairs")
+    if raw_pairs is not None:
+        collision_pairs = [
+            ([str(a) for a in pair[0]], [str(b) for b in pair[1]])
+            for pair in raw_pairs
+        ]
+    else:
+        collision_pairs = _default_s17_collision_body_pairs()
+
     return RetargetingConfig(
         robot=str(rt.get("robot", "roban_s17")),
         primary_backend=str(rt.get("primary_backend", "leju_gmr")),
@@ -114,6 +170,17 @@ def load_retargeting_config(path: str | Path) -> RetargetingConfig:
         max_iter=int(gmr.get("max_iter", 12)),
         use_velocity_limit=bool(gmr.get("use_velocity_limit", True)),
         max_joint_vel_rad_s=float(gmr.get("max_joint_vel_rad_s", 9.424778)),
+        use_collision_avoidance=bool(gmr.get("use_collision_avoidance", True)),
+        collision_min_distance_m=float(gmr.get("collision_min_distance_m", 0.008)),
+        collision_detection_distance_m=float(
+            gmr.get("collision_detection_distance_m", 0.06)
+        ),
+        collision_gain=float(gmr.get("collision_gain", 0.85)),
+        collision_body_pairs=collision_pairs,
+        min_knee_angle_rad=float(gmr.get("min_knee_angle_rad", 0.08)),
+        knee_joints=[
+            str(x) for x in (gmr.get("knee_joints") or ["leg_l4_joint", "leg_r4_joint"])
+        ],
         ground_height_m=float(gmr.get("ground_height_m", 0.0)),
         initial_knee_flexion_fraction=float(
             gmr.get("initial_knee_flexion_fraction", 0.1)

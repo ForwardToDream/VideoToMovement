@@ -13,6 +13,7 @@ from scipy.spatial.transform import Slerp
 from video_to_movement.common.schemas import RobotTrajectoryData
 
 from .config import RobotLimits, TrajectoryOptConfig
+from .constraints import enforce_physical_constraints
 
 
 def resample_trajectory(
@@ -266,24 +267,6 @@ def _smooth_quintic_segments(
     return pos, vel, acc
 
 
-def _clamp_kinematic_limits(
-    pos: np.ndarray,
-    dt: float,
-    pos_min: np.ndarray,
-    pos_max: np.ndarray,
-    vel_max: np.ndarray,
-    enforce_vel: bool,
-) -> np.ndarray:
-    """Project trajectory strictly inside joint position & step-velocity limits."""
-    out = np.clip(pos, pos_min[None, :], pos_max[None, :])
-    if enforce_vel and out.shape[0] > 1:
-        max_step = vel_max[None, :] * dt
-        for t in range(1, out.shape[0]):
-            delta = np.clip(out[t] - out[t - 1], -max_step[0], max_step[0])
-            out[t] = np.clip(out[t - 1] + delta, pos_min, pos_max)
-    return out
-
-
 def optimize_robot_trajectory(
     traj: RobotTrajectoryData,
     limits: RobotLimits,
@@ -369,31 +352,17 @@ def optimize_robot_trajectory(
             cutoff_hz=cfg.root_rot_cutoff_hz,
         )
 
-    # Enforce hard joint position margins & velocity limits, then refresh derivatives
-    margin = np.minimum(
-        cfg.joint_limit_margin_rad,
-        0.1 * (limits.pos_max - limits.pos_min),
+    # Enforce trajectory-level hard physical constraints & run feasibility audit
+    root_opt, dof_opt, dof_vel, dof_acc, com_fk, constraint_audit = enforce_physical_constraints(
+        root_pos=root_opt,
+        root_rot_xyzw=root_rot_opt,
+        dof_pos=dof_opt,
+        dof_vel=dof_vel,
+        dof_acc=dof_acc,
+        fps=cfg.output_fps,
+        limits=limits,
+        cfg=cfg,
     )
-    pos_lo = limits.pos_min + margin
-    pos_hi = limits.pos_max - margin
-    dof_clamped = _clamp_kinematic_limits(
-        dof_opt,
-        dt=dt,
-        pos_min=pos_lo,
-        pos_max=pos_hi,
-        vel_max=limits.vel_max,
-        enforce_vel=cfg.enforce_velocity_limits,
-    )
-    if not np.allclose(dof_clamped, dof_opt, atol=1e-6):
-        dof_opt = dof_clamped
-        dof_vel = np.gradient(dof_opt, dt, axis=0)
-        dof_acc = np.gradient(dof_vel, dt, axis=0)
-
-    # Sanity bound for stationary dance root XY excursion
-    xy_norm = np.linalg.norm(root_opt[:, :2], axis=1)
-    over = xy_norm > cfg.inplace_root_xy_bound_m
-    if np.any(over):
-        root_opt[over, :2] *= (cfg.inplace_root_xy_bound_m / xy_norm[over])[:, None]
 
     opt_jerk = np.diff(dof_opt, n=3, axis=0) / (dt ** 3) if t_len > 4 else np.zeros((1, dof_opt.shape[1]))
     opt_msj = float(np.mean(opt_jerk ** 2))
@@ -417,7 +386,7 @@ def optimize_robot_trajectory(
         dof_vel=dof_vel,
         dof_acc=dof_acc,
         foot_contact=fc_r,
-        com_pos=com_r,
+        com_pos=com_fk if com_fk is not None else com_r,
         metadata={
             **traj.metadata,
             "trajectory_opt": {
@@ -431,5 +400,6 @@ def optimize_robot_trajectory(
                 "keyframe_rmse_rad": float(np.sqrt(np.mean((dof_opt[keyframes] - dof_r[keyframes]) ** 2))),
                 "amplitude_retention_ratio": amp_retention,
             },
+            "physical_constraints": constraint_audit,
         },
     )

@@ -21,7 +21,17 @@ retargeting:
     max_iter: 10
     use_velocity_limit: true
     max_joint_vel_rad_s: 9.424778  # 3 * pi
-    use_collision_avoidance: false  # Default collision patterns in leju-gmr target aelos; define s17 pairs before enabling
+    use_collision_avoidance: true
+    collision_min_distance_m: 0.008
+    collision_detection_distance_m: 0.06
+    collision_gain: 0.85
+    collision_body_pairs:
+      - [["leg_l2_link", "leg_l4_link", "leg_l6_link", "toe_l6_front"], ["leg_r2_link", "leg_r4_link", "leg_r6_link", "toe_r6_front"]]
+      - [["zarm_l3_link", "zarm_l4_link"], ["base_link", "waist_yaw_link", "zhead_1_link", "zhead_2_link", "leg_l1_link", "leg_l2_link", "leg_r1_link", "leg_r2_link"]]
+      - [["zarm_r3_link", "zarm_r4_link"], ["base_link", "waist_yaw_link", "zhead_1_link", "zhead_2_link", "leg_l1_link", "leg_l2_link", "leg_r1_link", "leg_r2_link"]]
+      - [["zarm_l3_link", "zarm_l4_link"], ["zarm_r3_link", "zarm_r4_link"]]
+    min_knee_angle_rad: 0.08
+    knee_joints: ["leg_l4_joint", "leg_r4_joint"]
     human_height_assumption_m: 1.8
     ground_height_m: -0.01
     initial_knee_flexion_fraction: 0.1

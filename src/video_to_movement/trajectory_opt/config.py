@@ -21,6 +21,7 @@ class RobotLimits:
     acc_max: np.ndarray
     torque_max: np.ndarray
     groups: List[str]
+    mjcf_xml: Path | None = None
 
 
 @dataclass
@@ -74,6 +75,13 @@ class TrajectoryOptConfig:
     joint_limit_margin_rad: float = 0.02
     enforce_velocity_limits: bool = True
     enforce_acceleration_limits: bool = True
+    min_knee_angle_rad: float = 0.08
+    knee_joints: List[str] = field(
+        default_factory=lambda: ["leg_l4_joint", "leg_r4_joint"]
+    )
+    enforce_ground_non_penetration: bool = True
+    ground_height_m: float = 0.0
+    ground_lift_smooth_sigma_frames: float = 2.5
     inplace_root_xy_bound_m: float = 0.80
 
 
@@ -81,6 +89,7 @@ def load_robot_limits(robot_cfg_path: str | Path) -> RobotLimits:
     """Load joint limits in XML order from robot_*.yaml."""
     raw = yaml.safe_load(Path(robot_cfg_path).read_text(encoding="utf-8")) or {}
     joints = sorted(raw["joints"], key=lambda j: int(j["xml_index"]))
+    mjcf_raw = (raw.get("robot") or {}).get("mjcf_xml")
     return RobotLimits(
         joint_names=[str(j["name"]) for j in joints],
         pos_min=np.array([float(j["pos_limit_rad"][0]) for j in joints], dtype=np.float64),
@@ -89,6 +98,7 @@ def load_robot_limits(robot_cfg_path: str | Path) -> RobotLimits:
         acc_max=np.array([float(j["acc_limit_rad_s2"]) for j in joints], dtype=np.float64),
         torque_max=np.array([float(j["torque_limit_nm"]) for j in joints], dtype=np.float64),
         groups=[str(j["group"]) for j in joints],
+        mjcf_xml=Path(mjcf_raw) if mjcf_raw else None,
     )
 
 
@@ -138,5 +148,16 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
         joint_limit_margin_rad=float(co.get("joint_limit_margin_rad", 0.02)),
         enforce_velocity_limits=bool(co.get("enforce_velocity_limits", True)),
         enforce_acceleration_limits=bool(co.get("enforce_acceleration_limits", True)),
+        min_knee_angle_rad=float(co.get("min_knee_angle_rad", 0.08)),
+        knee_joints=[
+            str(x) for x in (co.get("knee_joints") or ["leg_l4_joint", "leg_r4_joint"])
+        ],
+        enforce_ground_non_penetration=bool(
+            co.get("enforce_ground_non_penetration", True)
+        ),
+        ground_height_m=float(co.get("ground_height_m", 0.0)),
+        ground_lift_smooth_sigma_frames=float(
+            co.get("ground_lift_smooth_sigma_frames", 2.5)
+        ),
         inplace_root_xy_bound_m=float(co.get("inplace_root_xy_bound_m", 0.80)),
     )

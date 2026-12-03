@@ -6,6 +6,11 @@ from .config import (
     load_robot_limits,
     load_trajectory_opt_config,
 )
+from .constraints import (
+    audit_physical_constraints,
+    enforce_physical_constraints,
+    project_kinematic_limits,
+)
 from .optimizer import (
     detect_dance_keyframes,
     optimize_robot_trajectory,
@@ -16,12 +21,15 @@ from .runner import load_trajectory_pkl, optimize_trajectory, save_trajectory_pk
 __all__ = [
     "RobotLimits",
     "TrajectoryOptConfig",
+    "audit_physical_constraints",
     "detect_dance_keyframes",
+    "enforce_physical_constraints",
     "load_robot_limits",
     "load_trajectory_opt_config",
     "load_trajectory_pkl",
     "optimize_robot_trajectory",
     "optimize_trajectory",
+    "project_kinematic_limits",
     "resample_trajectory",
     "save_trajectory_pkl",
 ]

@@ -67,6 +67,14 @@ class MinkHumanRetargeter:
 
         # Extract neutral robot reference heights & link positions
         self._init_neutral_pose(apply_knee_flex=False)
+        if self.cfg.min_knee_angle_rad > 0.0:
+            for kname in self.cfg.knee_joints:
+                jid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, kname)
+                if jid >= 0:
+                    lo, hi = self.model.jnt_range[jid]
+                    self.model.jnt_range[jid, 0] = max(
+                        float(lo), min(float(self.cfg.min_knee_angle_rad), float(hi) - 1e-3)
+                    )
         self.robot_ref_pos = self._read_body_positions(
             (
                 "base_link",
@@ -185,6 +193,41 @@ class MinkHumanRetargeter:
                 for j in self.robot_spec.joints
             }
             self.limits.append(mink.VelocityLimit(self.model, vlim))
+        self._base_limits: List[mink.Limit] = list(self.limits)
+        if self.cfg.use_collision_avoidance and self.cfg.collision_body_pairs:
+            geom_pairs = self._resolve_collision_geom_pairs(self.cfg.collision_body_pairs)
+            if geom_pairs:
+                self.limits.append(
+                    mink.limits.CollisionAvoidanceLimit(
+                        model=self.model,
+                        geom_pairs=geom_pairs,
+                        gain=self.cfg.collision_gain,
+                        minimum_distance_from_collisions=self.cfg.collision_min_distance_m,
+                        collision_detection_distance=self.cfg.collision_detection_distance_m,
+                    )
+                )
+
+    def _resolve_collision_geom_pairs(
+        self, body_pairs: List[Tuple[List[str], List[str]]]
+    ) -> List[Tuple[List[int], List[int]]]:
+        """Resolve body-name pairs to active MuJoCo collision geom ID pairs."""
+        body_geoms: Dict[str, List[int]] = {}
+        for g in range(self.model.ngeom):
+            if self.model.geom_contype[g] == 0 and self.model.geom_conaffinity[g] == 0:
+                continue
+            bname = mj.mj_id2name(
+                self.model, mj.mjtObj.mjOBJ_BODY, int(self.model.geom_bodyid[g])
+            )
+            if bname and bname != "world":
+                body_geoms.setdefault(bname, []).append(g)
+
+        resolved: List[Tuple[List[int], List[int]]] = []
+        for group_a, group_b in body_pairs:
+            geoms_a = [g for b in group_a for g in body_geoms.get(b, ())]
+            geoms_b = [g for b in group_b for g in body_geoms.get(b, ())]
+            if geoms_a and geoms_b:
+                resolved.append((geoms_a, geoms_b))
+        return resolved
 
     def _compute_morph_scales(self, k3: np.ndarray) -> Tuple[float, float]:
         human_hip_to_ank = float(
@@ -347,14 +390,24 @@ class MinkHumanRetargeter:
             n_iters = max(self.cfg.max_iter, 25 if t == 0 else self.cfg.max_iter)
             prev_err = self._error_norm()
             for _ in range(n_iters):
-                vel = mink.solve_ik(
-                    self.configuration,
-                    self.tasks,
-                    dt_ik,
-                    solver=self.cfg.solver,
-                    damping=self.cfg.damping,
-                    limits=self.limits,
-                )
+                try:
+                    vel = mink.solve_ik(
+                        self.configuration,
+                        self.tasks,
+                        dt_ik,
+                        solver=self.cfg.solver,
+                        damping=self.cfg.damping,
+                        limits=self.limits,
+                    )
+                except mink.exceptions.NoSolutionFound:
+                    vel = mink.solve_ik(
+                        self.configuration,
+                        self.tasks,
+                        dt_ik,
+                        solver=self.cfg.solver,
+                        damping=self.cfg.damping,
+                        limits=self._base_limits,
+                    )
                 self.configuration.integrate_inplace(vel, dt_ik)
                 curr_err = self._error_norm()
                 if prev_err - curr_err < 1e-5:
@@ -403,6 +456,8 @@ class MinkHumanRetargeter:
             metadata={
                 "retarget_backend": "mink_ik",
                 "solver": self.cfg.solver,
+                "use_collision_avoidance": bool(self.cfg.use_collision_avoidance),
+                "min_knee_angle_rad": float(self.cfg.min_knee_angle_rad),
                 "leg_scale": leg_scale,
                 "torso_scale": torso_scale,
                 "mean_ik_error": float(np.mean(ik_errors)),

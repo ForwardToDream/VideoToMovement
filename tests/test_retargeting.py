@@ -110,3 +110,51 @@ def test_mink_retargeter_arm_extension_through_singularity_is_continuous(tmp_pat
     # Left arm joints: xml_indices 13..16 -> max single-frame delta stays smooth (<0.35 rad)
     step_delta = np.max(np.abs(np.diff(traj.dof_pos[:, 13:17], axis=0)))
     assert step_delta < 0.35
+
+
+def test_mink_retargeter_enforces_min_knee_and_self_collision_avoidance():
+    """Verify minimum knee angle guard and active CollisionAvoidanceLimit against torso."""
+    from video_to_movement.retargeting import MinkHumanRetargeter
+    import mujoco as mj
+
+    spec = load_robot_spec("config/robots/roban_s17/robot_roban_s17.yaml")
+    cfg = load_retargeting_config("config/robots/roban_s17/retargeting_roban_s17.yaml")
+    retargeter = MinkHumanRetargeter(spec, cfg)
+    assert len(retargeter.limits) == 3
+
+    # Force hyper-straight knees and drive left wrist straight into pelvis/torso
+    t_len = 16
+    motion = _make_synthetic_smpl24_motion(t_len=t_len)
+    k3 = motion.keypoints_3d.copy()
+    k3[:, 4] = [0.0, 0.11, 0.48]
+    k3[:, 5] = [0.0, -0.11, 0.48]
+    for t in range(t_len):
+        alpha = t / (t_len - 1)
+        k3[t, 18] = [0.04, 0.18 * (1.0 - 0.5 * alpha), 1.12]
+        k3[t, 20] = [0.02, 0.18 * (1.0 - alpha), 0.96]
+        k3[t, 22] = [0.02, 0.18 * (1.0 - alpha), 0.94]
+    motion.keypoints_3d = k3
+
+    traj = retargeter.retarget(motion)
+    kl4 = traj.joint_names.index("leg_l4_joint")
+    kr4 = traj.joint_names.index("leg_r4_joint")
+    assert float(traj.dof_pos[:, kl4].min()) >= cfg.min_knee_angle_rad - 1e-3
+    assert float(traj.dof_pos[:, kr4].min()) >= cfg.min_knee_angle_rad - 1e-3
+
+    # Verify zero severe arm-vs-torso penetration (> 4 mm) in MuJoCo
+    m = retargeter.model
+    d = mj.MjData(m)
+    floor_id = mj.mj_name2id(m, mj.mjtObj.mjOBJ_GEOM, "floor")
+    q_wxyz = traj.root_rot[:, [3, 0, 1, 2]]
+    worst_sc = 0.0
+    for t in range(t_len):
+        d.qpos[:3] = traj.root_pos[t]
+        d.qpos[3:7] = q_wxyz[t]
+        d.qpos[7:] = traj.dof_pos[t]
+        mj.mj_forward(m, d)
+        for ci in range(d.ncon):
+            c = d.contact[ci]
+            if c.geom1 == floor_id or c.geom2 == floor_id:
+                continue
+            worst_sc = max(worst_sc, float(-c.dist))
+    assert worst_sc < 0.004

@@ -61,7 +61,11 @@ trajectory_opt:
     joint_limit_margin_rad: 0.02
     enforce_velocity_limits: true
     enforce_acceleration_limits: true
-    enforce_torque_check_pinocchio: true
+    min_knee_angle_rad: 0.08
+    knee_joints: ["leg_l4_joint", "leg_r4_joint"]
+    enforce_ground_non_penetration: true
+    ground_height_m: 0.0
+    ground_lift_smooth_sigma_frames: 2.5
     foot_contact_lock:
       enabled: true
       max_horizontal_slip_m: 0.005
