@@ -1,7 +1,5 @@
 # 端到端编排 (`pipeline`)
 
-按单向依赖 `pipeline → 阶段模块 → common` 串联视觉提取、Roban S17 运动重定向、自适应 B-spline 优化、PD 控制与 MuJoCo 运动学/动力学仿真及定量评估。
-
 ```bash
 MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
   --video data/raw_videos/short/pop-short.mp4

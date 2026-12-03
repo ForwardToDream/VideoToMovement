@@ -11,4 +11,4 @@
 
 在 SAM3DBody-cpp 产出的人体动作上，使用 [AIST 视频](../data/raw_videos/README.md) 对重定向、轨迹优化和控制器做消融。
 
-运行结果保存在 `runs/<方案>/<运行 ID>/`。执行方式见[流水线说明](../src/video_to_movement/pipeline/README.md)。
+执行与归档见[流水线说明](../src/video_to_movement/pipeline/README.md)。

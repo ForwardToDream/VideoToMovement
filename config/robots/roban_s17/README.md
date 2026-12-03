@@ -13,5 +13,3 @@
 - XML 的 `qpos[7:]` 腰关节在索引 0，执行器顺序在索引 12。转换使用 `xml_to_actuator_indices`。
 - MuJoCo 四元数使用 `wxyz`，Leju-GMR 导出使用 `xyzw`。
 - 每侧手臂 4 DoF，头部固定。左右髋首关节为 45° 斜轴，按 XML 或 URDF 轴向建模。
-
-[Leju-GMR 接口分析](../../../src/video_to_movement/retargeting/leju_gmr_analysis.md)
