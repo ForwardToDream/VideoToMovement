@@ -182,34 +182,65 @@ def _smooth_root_rot_so3(
     knot_interval_s: float,
     cutoff_hz: float,
 ) -> np.ndarray:
-    """Smooth quaternion sequence in local Lie algebra so(3) tangent space."""
+    """Smooth root orientation without +/- pi cut-locus flips across multi-turn spins."""
     if root_rot_xyzw.shape[0] <= degree + 2:
         return root_rot_xyzw.copy()
+
     rots = R.from_quat(root_rot_xyzw)
-    r0 = rots[0]
-    rv = (r0.inv() * rots).as_rotvec()
-    # Keep rotation vectors continuous across +/- pi boundary
-    for i in range(1, rv.shape[0]):
-        nrm = float(np.linalg.norm(rv[i]))
-        if nrm > 1e-6:
-            cand = rv[i] - (2.0 * np.pi / nrm) * rv[i]
-            if np.linalg.norm(cand - rv[i - 1]) < np.linalg.norm(rv[i] - rv[i - 1]):
-                rv[i] = cand
-            cand_p = rv[i] + (2.0 * np.pi / nrm) * rv[i]
-            if np.linalg.norm(cand_p - rv[i - 1]) < np.linalg.norm(rv[i] - rv[i - 1]):
-                rv[i] = cand_p
-    rv_opt, _, _ = _solve_adaptive_bspline(
-        t=t,
-        y_ref=rv,
-        track_weights=track_weights,
-        jerk_weights=jerk_weights,
-        w_acc=w_acc,
-        w_jerk=w_jerk,
-        degree=degree,
-        knot_interval_s=knot_interval_s,
-        cutoff_hz=cutoff_hz,
-    )
-    q_opt = (r0 * R.from_rotvec(rv_opt)).as_quat()
+    mats = rots.as_matrix()
+    is_upright = bool(np.min(mats[:, 2, 2]) > 0.25)
+
+    if is_upright:
+        # Decompose R = R_z(yaw) * R_tilt so multi-turn yaw unwraps cleanly and tilt stays small
+        yaw = np.unwrap(np.arctan2(mats[:, 1, 0], mats[:, 0, 0]))
+        z0 = np.zeros_like(yaw)
+        r_z_inv = R.from_rotvec(np.column_stack([z0, z0, -yaw]))
+        tilt_rv = (r_z_inv * rots).as_rotvec()
+
+        yaw_opt, _, _ = _solve_adaptive_bspline(
+            t=t,
+            y_ref=yaw[:, None],
+            track_weights=track_weights,
+            jerk_weights=jerk_weights,
+            w_acc=w_acc,
+            w_jerk=w_jerk,
+            degree=degree,
+            knot_interval_s=knot_interval_s,
+            cutoff_hz=cutoff_hz,
+        )
+        tilt_opt, _, _ = _solve_adaptive_bspline(
+            t=t,
+            y_ref=tilt_rv,
+            track_weights=track_weights,
+            jerk_weights=jerk_weights,
+            w_acc=w_acc,
+            w_jerk=w_jerk,
+            degree=degree,
+            knot_interval_s=knot_interval_s,
+            cutoff_hz=cutoff_hz,
+        )
+        r_opt = R.from_rotvec(np.column_stack([z0, z0, yaw_opt[:, 0]])) * R.from_rotvec(tilt_opt)
+        q_opt = r_opt.as_quat()
+    else:
+        # Inverted / acrobatic trajectory (e.g. backflips): hemisphere-continuous quaternion B-spline
+        q_cont = root_rot_xyzw.astype(np.float64, copy=True)
+        for i in range(1, q_cont.shape[0]):
+            if np.dot(q_cont[i], q_cont[i - 1]) < 0.0:
+                q_cont[i] = -q_cont[i]
+        q_smooth, _, _ = _solve_adaptive_bspline(
+            t=t,
+            y_ref=q_cont,
+            track_weights=track_weights,
+            jerk_weights=jerk_weights,
+            w_acc=w_acc,
+            w_jerk=w_jerk,
+            degree=degree,
+            knot_interval_s=knot_interval_s,
+            cutoff_hz=cutoff_hz,
+        )
+        norms = np.maximum(np.linalg.norm(q_smooth, axis=1, keepdims=True), 1e-8)
+        q_opt = q_smooth / norms
+
     for i in range(1, q_opt.shape[0]):
         if np.dot(q_opt[i], q_opt[i - 1]) < 0.0:
             q_opt[i] = -q_opt[i]

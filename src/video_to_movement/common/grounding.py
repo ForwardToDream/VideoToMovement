@@ -153,7 +153,11 @@ def estimate_smpl24_flight_clearance(
                 s1 += 1
             chord = np.linspace(fz[s0], fz[s1], s1 - s0 + 1)
             seg_h = np.maximum(0.0, fz[s0 : s1 + 1] - chord)
-            if float(np.max(seg_h)) >= 0.045:
+            peak_h = float(np.max(seg_h))
+            dur_s = float(s1 - s0) / max(float(fps), 1.0)
+            # Enforce ballistic duration-height consistency (h ~ (1/8) g T^2) to reject slow knee-bounces
+            is_ballistic_arch = dur_s <= 0.45 and peak_h >= 0.20 * (9.81 / 8.0) * (dur_s ** 2)
+            if peak_h >= 0.045 and (peak_h >= 0.120 or is_ballistic_arch):
                 clearance[s0 : s1 + 1] = np.maximum(clearance[s0 : s1 + 1], seg_h)
                 is_air[s0 : s1 + 1] = True
         i = j

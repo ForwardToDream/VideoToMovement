@@ -134,7 +134,7 @@ def test_pipeline_reports_artifacts_returned_by_each_stage(tmp_path, monkeypatch
         return motion
 
     monkeypatch.setattr(runner, "extract_human_motion", extract_motion)
-    report = runner.run_pipeline(source, runs_dir=tmp_path / "runs")
+    report = runner.run_pipeline(source, runs_dir=tmp_path / "runs", vision_store=None)
     run_dir = Path(report["run_dir"])
     assert report["outputs"]["human_motion_npz"] == "vision/renamed.npz"
     assert report["outputs"]["vision_video"] is None
@@ -159,7 +159,10 @@ def test_mink_retargeter_arm_extension_through_singularity_is_continuous(tmp_pat
     motion.keypoints_3d = k3
 
     traj = retarget_human_motion(motion, output_dir=tmp_path)
-    # Left arm joints: xml_indices 13..16 -> max single-frame delta stays smooth (<0.35 rad)
+    cfg = load_retargeting_config("config/robots/roban_s17/retargeting_roban_s17.yaml")
+    # Per-frame step stays within velocity limit AND arm extension shows no 180-deg roll jump
+    max_step = float(np.max(np.abs(np.diff(traj.dof_pos, axis=0))))
+    assert max_step <= cfg.max_joint_vel_rad_s / motion.fps + 0.05
     step_delta = np.max(np.abs(np.diff(traj.dof_pos[:, 13:17], axis=0)))
     assert step_delta < 0.35
 

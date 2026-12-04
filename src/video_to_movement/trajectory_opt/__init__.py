@@ -10,6 +10,8 @@ from .constraints import (
     audit_physical_constraints,
     enforce_physical_constraints,
     project_kinematic_limits,
+    resolve_self_collisions,
+    summarize_physical_feasibility,
 )
 from .optimizer import (
     detect_dance_keyframes,
@@ -31,5 +33,7 @@ __all__ = [
     "optimize_trajectory",
     "project_kinematic_limits",
     "resample_trajectory",
+    "resolve_self_collisions",
     "save_trajectory_pkl",
+    "summarize_physical_feasibility",
 ]

@@ -177,11 +177,11 @@ class MinkHumanRetargeter:
             ("site_right_shoulder", 12.0, 0.0),
             ("leg_l3_link", 8.0, 6.0),
             ("leg_l4_link", 10.0, 6.0),
-            ("leg_l6_link", 50.0, 25.0),
+            ("leg_l6_link", 50.0, 10.0),
             ("toe_l6_front", 45.0, 0.0),
             ("leg_r3_link", 8.0, 6.0),
             ("leg_r4_link", 10.0, 6.0),
-            ("leg_r6_link", 50.0, 25.0),
+            ("leg_r6_link", 50.0, 10.0),
             ("toe_r6_front", 45.0, 0.0),
             ("zarm_l3_link", 0.0, 14.0),
             ("zarm_l4_link", 0.0, 14.0),
@@ -429,13 +429,14 @@ class MinkHumanRetargeter:
                 self.frame_tasks[fname].set_target(se3)
 
             n_iters = max(self.cfg.max_iter, 25 if t == 0 else self.cfg.max_iter)
+            dt_step = dt_ik if t == 0 else (dt_ik / n_iters)
             prev_err = self._error_norm()
             for _ in range(n_iters):
                 try:
                     vel = mink.solve_ik(
                         self.configuration,
                         self.tasks,
-                        dt_ik,
+                        dt_step,
                         solver=self.cfg.solver,
                         damping=self.cfg.damping,
                         limits=self.limits,
@@ -444,12 +445,12 @@ class MinkHumanRetargeter:
                     vel = mink.solve_ik(
                         self.configuration,
                         self.tasks,
-                        dt_ik,
+                        dt_step,
                         solver=self.cfg.solver,
                         damping=self.cfg.damping,
                         limits=self._base_limits,
                     )
-                self.configuration.integrate_inplace(vel, dt_ik)
+                self.configuration.integrate_inplace(vel, dt_step)
                 curr_err = self._error_norm()
                 if prev_err - curr_err < 1e-5:
                     break

@@ -342,6 +342,15 @@ def test_flight_clearance_separates_jumps_flips_from_single_leg_and_tilt_drift()
     assert float(np.max(c_drift)) == 0.0
     assert float(np.mean(fc_drift > 0.5)) > 0.90
 
+    # 5) Slow 0.65 s grounded knee-bounce / heel-raise (55 mm height, incompatible with ballistic flight)
+    kp_bounce = base.copy()
+    for k in range(t_len):
+        if 1.0 <= t[k] <= 1.65:
+            kp_bounce[k, :, 2] += 0.055 * np.sin(np.pi * (t[k] - 1.0) / 0.65)
+    c_bounce, a_bounce, _ = estimate_smpl24_flight_clearance(kp_bounce, fps)
+    assert int(np.sum(a_bounce)) == 0
+    assert float(np.max(c_bounce)) == 0.0
+
 
 def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch):
     """Verify vision cache layout, SHA-256 invalidation, discovery, and batch skipping."""

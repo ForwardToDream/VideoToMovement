@@ -85,8 +85,11 @@ class TrajectoryOptConfig:
     enforce_ground_contact: bool = True
     ground_height_m: float = 0.0
     ground_lift_smooth_sigma_frames: float = 2.5
-    ground_contact_smooth_sigma_frames: float = 1.5
-    inplace_root_xy_bound_m: float = 0.80
+    ground_contact_smooth_sigma_frames: float = 4.0
+    enforce_self_collision_resolution: bool = True
+    self_collision_margin_m: float = 0.008
+    enforce_upper_body_torque_limit: bool = True
+    inplace_root_xy_bound_m: float = 0.0
 
 
 def load_robot_limits(robot_cfg_path: str | Path) -> RobotLimits:
@@ -166,7 +169,14 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
             co.get("ground_lift_smooth_sigma_frames", 2.5)
         ),
         ground_contact_smooth_sigma_frames=float(
-            co.get("ground_contact_smooth_sigma_frames", 1.5)
+            co.get("ground_contact_smooth_sigma_frames", 4.0)
         ),
-        inplace_root_xy_bound_m=float(co.get("inplace_root_xy_bound_m", 0.80)),
+        enforce_self_collision_resolution=bool(
+            co.get("enforce_self_collision_resolution", True)
+        ),
+        self_collision_margin_m=float(co.get("self_collision_margin_m", 0.008)),
+        enforce_upper_body_torque_limit=bool(
+            co.get("enforce_upper_body_torque_limit", True)
+        ),
+        inplace_root_xy_bound_m=float(co.get("inplace_root_xy_bound_m", 0.0)),
     )

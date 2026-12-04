@@ -273,3 +273,78 @@ def test_bidirectional_fk_grounding_fixes_floating_and_preserves_jumps():
     assert audit_jp["ground_penetration_frame_rate"] == 0.0
     assert audit_jp["grounded_foot_float_max_mm"] < 2.0
     assert audit_jp["max_airborne_clearance_mm"] > 240.0
+
+
+def test_multiturn_root_rot_smoothing_has_no_180_flip():
+    """Continuous 4-turn pirouette must stay upright without +/-pi SO(3) flips."""
+    from scipy.spatial.transform import Rotation as R
+
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    limits = replace(limits, mjcf_xml=None)
+    cfg = load_trajectory_opt_config("config/robots/roban_s17/trajectory_opt_roban_s17.yaml")
+
+    t_len, fps = 180, 30.0
+    t = np.arange(t_len, dtype=np.float64) / fps
+    yaw = np.linspace(0.0, 8.0 * np.pi, t_len)
+    pitch = np.radians(10.0) * np.sin(2.0 * np.pi * 0.5 * t)
+    roll = np.radians(8.0) * np.cos(2.0 * np.pi * 0.5 * t)
+    r_in = R.from_euler("zyx", np.column_stack([yaw, pitch, roll]))
+
+    dof = np.zeros((t_len, len(limits.joint_names)), dtype=np.float64)
+    dof[:, 4] = 0.25
+    dof[:, 10] = 0.25
+    traj = RobotTrajectoryData(
+        robot_name="roban_s17",
+        fps=fps,
+        root_pos=np.tile([0.0, 0.0, 0.77], (t_len, 1)),
+        root_rot=r_in.as_quat(),
+        dof_pos=dof,
+        joint_names=limits.joint_names,
+        quat_order="xyzw",
+    )
+    opt = optimize_robot_trajectory(traj, limits=limits, cfg=cfg)
+    r_opt = R.from_quat(opt.root_rot)
+    t_out = np.linspace(0.0, 1.0, opt.root_rot.shape[0])
+    idx_nn = np.round(t_out * (t_len - 1)).astype(int)
+    err_deg = np.degrees(np.linalg.norm((r_in[idx_nn].inv() * r_opt).as_rotvec(), axis=1))
+    e_opt = r_opt.as_euler("zyx", degrees=True)
+    assert float(np.max(err_deg)) < 10.0
+    assert float(np.max(np.abs(e_opt[:, 1]))) < 20.0
+    assert float(np.max(np.abs(e_opt[:, 2]))) < 20.0
+
+
+def test_self_collision_resolution_eliminates_penetration_and_keeps_kinematic_limits():
+    """Crossed legs entering self-collision must be resolved to 0% collision with status=passed."""
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    cfg = load_trajectory_opt_config("config/robots/roban_s17/trajectory_opt_roban_s17.yaml")
+    t_len, fps = 40, 50.0
+    dt = 1.0 / fps
+    dof = np.zeros((t_len, len(limits.joint_names)), dtype=np.float64)
+    dof[:, 4] = 0.25
+    dof[:, 10] = 0.25
+    # Strongly adduct both hips inward in mid-clip to force leg-leg self-collision
+    bump = np.exp(-0.5 * ((np.arange(t_len) - 20.0) / 4.0) ** 2)
+    l2 = limits.joint_names.index("leg_l2_joint")
+    r2 = limits.joint_names.index("leg_r2_joint")
+    dof[:, l2] = -0.35 * bump
+    dof[:, r2] = 0.35 * bump
+
+    dof_vel = np.gradient(dof, dt, axis=0)
+    dof_acc = np.gradient(dof_vel, dt, axis=0)
+    root_pos = np.tile(np.array([0.0, 0.0, 0.77]), (t_len, 1))
+    root_rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (t_len, 1))
+
+    _, _, _, _, _, audit = enforce_physical_constraints(
+        root_pos=root_pos,
+        root_rot_xyzw=root_rot,
+        dof_pos=dof,
+        dof_vel=dof_vel,
+        dof_acc=dof_acc,
+        fps=fps,
+        limits=limits,
+        cfg=cfg,
+    )
+    assert audit["self_collision_frame_rate"] == 0.0
+    assert audit["vel_limit_violation_rate"] == 0.0
+    assert audit["acc_limit_violation_rate"] == 0.0
+    assert summarize_physical_feasibility(audit, cfg)["status"] == "passed"
