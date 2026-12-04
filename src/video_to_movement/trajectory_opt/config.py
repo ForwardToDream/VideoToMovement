@@ -82,8 +82,10 @@ class TrajectoryOptConfig:
         default_factory=lambda: ["leg_l4_joint", "leg_r4_joint"]
     )
     enforce_ground_non_penetration: bool = True
+    enforce_ground_contact: bool = True
     ground_height_m: float = 0.0
     ground_lift_smooth_sigma_frames: float = 2.5
+    ground_contact_smooth_sigma_frames: float = 1.5
     inplace_root_xy_bound_m: float = 0.80
 
 
@@ -158,9 +160,13 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
         enforce_ground_non_penetration=bool(
             co.get("enforce_ground_non_penetration", True)
         ),
+        enforce_ground_contact=bool(co.get("enforce_ground_contact", True)),
         ground_height_m=float(co.get("ground_height_m", 0.0)),
         ground_lift_smooth_sigma_frames=float(
             co.get("ground_lift_smooth_sigma_frames", 2.5)
+        ),
+        ground_contact_smooth_sigma_frames=float(
+            co.get("ground_contact_smooth_sigma_frames", 1.5)
         ),
         inplace_root_xy_bound_m=float(co.get("inplace_root_xy_bound_m", 0.80)),
     )

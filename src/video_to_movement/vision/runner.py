@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 
 import numpy as np
 
-from video_to_movement.common import HumanMotionData
+from video_to_movement.common import HumanMotionData, estimate_smpl24_flight_clearance
 
 from .backends.sam3dbody import SAM3DBodyBackend, lafan_bvh_to_smpl24_zup
 from .config import SAM3DBODY_BACKEND, VisionConfig, load_vision_config
@@ -59,6 +59,7 @@ def extract_human_motion(
     smpl24, foot_contact, root_transl = stabilize_smpl24_zup(
         smpl24_raw, fps=bvh_fps, post_cfg=cfg.postprocess, fc_cfg=cfg.foot_contact
     )
+    flight_clr, is_air, _ = estimate_smpl24_flight_clearance(smpl24, fps=bvh_fps)
     global_orient, body_pose = compute_smpl24_orientations(smpl24)
     motion = HumanMotionData(
         fps=float(bvh_fps),
@@ -80,6 +81,8 @@ def extract_human_motion(
             "coord_frame": "z_up",
             "keypoint_names": list(SMPL_24_JOINT_NAMES),
             "bvh_file": bvh_path.name if export_bvh else None,
+            "flight_clearance_m": flight_clr.astype(np.float64).tolist(),
+            "airborne_frame_ratio": float(np.mean(is_air)),
         },
     )
 

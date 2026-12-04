@@ -7,6 +7,12 @@ from typing import Tuple
 import numpy as np
 from scipy.signal import butter, savgol_filter, sosfiltfilt
 
+from video_to_movement.common import (
+    compute_local_floor_baseline,
+    estimate_smpl24_flight_clearance,
+    fit_floor_plane_heights,
+)
+
 from .config import FootContactConfig, PostprocessConfig
 
 
@@ -30,12 +36,16 @@ def _compute_side_contact(
     foot_pts: np.ndarray,
     fps: float,
     cfg: FootContactConfig,
+    min_z_rel_override: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute binary contact vector (T,) from one foot's Z-up 3D landmarks (T, F, 3)."""
     t_len = foot_pts.shape[0]
     dt = 1.0 / max(fps, 1e-3)
-    min_z = np.min(foot_pts[:, :, 2], axis=1)
-    min_z_rel = min_z - float(np.percentile(min_z, 5.0))
+    if min_z_rel_override is not None:
+        min_z_rel = np.asarray(min_z_rel_override, dtype=np.float64)
+    else:
+        min_z = np.min(foot_pts[:, :, 2], axis=1)
+        min_z_rel = min_z - float(np.percentile(min_z, 5.0))
 
     mean_pt = np.mean(foot_pts, axis=1)
     if t_len >= 5:
@@ -93,10 +103,20 @@ def estimate_smpl24_foot_contact(
     if t_len == 0:
         return np.zeros((0, 2), dtype=np.float32)
 
+    foot_heights_4, min_fz = fit_floor_plane_heights(smpl24_zup)
+    local_base = compute_local_floor_baseline(min_fz, fps)
+    l_rel = np.maximum(0.0, np.min(foot_heights_4[:, [0, 2]], axis=1) - local_base)
+    r_rel = np.maximum(0.0, np.min(foot_heights_4[:, [1, 3]], axis=1) - local_base)
+
     contacts = np.zeros((t_len, 2), dtype=np.float32)
     # SMPL-24 left ankle/foot = (7, 10), right ankle/foot = (8, 11)
-    for col, idxs in enumerate(([7, 10], [8, 11])):
-        contacts[:, col] = _compute_side_contact(smpl24_zup[:, idxs, :], fps, cfg)
+    for col, (idxs, rel_h) in enumerate((([7, 10], l_rel), ([8, 11], r_rel))):
+        contacts[:, col] = _compute_side_contact(
+            smpl24_zup[:, idxs, :], fps, cfg, min_z_rel_override=rel_h
+        )
+
+    _, is_air, _ = estimate_smpl24_flight_clearance(smpl24_zup, fps)
+    contacts[is_air] = 0.0
     return contacts
 
 

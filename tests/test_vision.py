@@ -280,3 +280,64 @@ def test_stabilize_smpl24_suppresses_depth_shake_and_preserves_arm_wave():
     assert fc.shape == (t_len, 2)
     assert np.std(root[:, 0]) < 0.008  # >5x reduction of 4 Hz depth shake
     assert np.std(stab[:, 20, 2] - stab[:, 0, 2]) > 0.22  # 0.8 Hz arm wave preserved
+
+
+def test_flight_clearance_separates_jumps_flips_from_single_leg_and_tilt_drift():
+    """Detect true jumps/backflips while keeping single-leg kicks and drifted stance grounded."""
+    from video_to_movement.common.grounding import estimate_smpl24_flight_clearance
+    from video_to_movement.vision.postprocess import estimate_smpl24_foot_contact
+
+    fps = 30.0
+    t_len = 90
+    t = np.arange(t_len, dtype=np.float64) / fps
+    base = np.zeros((t_len, 24, 3), dtype=np.float64)
+    base[:, 0, 2] = 0.90
+    base[:, 16, 2] = 1.40
+    base[:, 17, 2] = 1.40
+    base[:, [7, 8, 10, 11], 2] = 0.02
+
+    # 1) 0.35 m ballistic vertical jump (v0 = 2.62 m/s, free-fall ~0.534 s)
+    kp_jump = base.copy()
+    for k in range(t_len):
+        if 1.0 <= t[k] <= 1.534:
+            tau = t[k] - 1.0
+            h = max(0.0, 2.62 * tau - 0.5 * 9.81 * tau * tau)
+            kp_jump[k, :, 2] += h
+    c_jump, a_jump, _ = estimate_smpl24_flight_clearance(kp_jump, fps)
+    assert int(np.sum(a_jump)) >= 12
+    assert 0.30 <= float(np.max(c_jump)) <= 0.36
+    assert float(c_jump[0]) == 0.0 and float(c_jump[-1]) == 0.0
+
+    # 2) 0.50 m backflip with torso inversion at apex
+    kp_flip = base.copy()
+    for k in range(t_len):
+        if 1.0 <= t[k] <= 1.64:
+            tau = (t[k] - 1.0) / 0.64
+            kp_flip[k, :, 2] += 0.50 * np.sin(np.pi * tau)
+            ang = 2.0 * np.pi * tau
+            kp_flip[k, 16, 2] = kp_flip[k, 0, 2] + 0.50 * np.cos(ang)
+            kp_flip[k, 17, 2] = kp_flip[k, 0, 2] + 0.50 * np.cos(ang)
+    c_flip, a_flip, _ = estimate_smpl24_flight_clearance(kp_flip, fps)
+    assert int(np.sum(a_flip)) >= 14
+    assert float(np.max(c_flip)) > 0.44
+
+    # 3) 0.45 m single-leg high kick (left foot stays planted on ground)
+    kp_kick = base.copy()
+    for k in range(t_len):
+        if 1.0 <= t[k] <= 1.8:
+            kp_kick[k, [8, 11], 2] += 0.45 * np.sin(np.pi * (t[k] - 1.0) / 0.8)
+    c_kick, a_kick, _ = estimate_smpl24_flight_clearance(kp_kick, fps)
+    assert int(np.sum(a_kick)) == 0
+    assert float(np.max(c_kick)) == 0.0
+
+    # 4) Grounded standing with >40 mm monocular pitch-induced Z drift along slow depth shift
+    t_long = np.arange(180, dtype=np.float64) / fps
+    kp_drift = np.repeat(base[:1], 180, axis=0)
+    x_drift = np.linspace(-0.35, 0.35, 180)
+    kp_drift[:, :, 0] = x_drift[:, None]
+    kp_drift[:, :, 2] += 0.06 * x_drift[:, None]  # ~3.4 deg slope -> 42 mm Z drift
+    c_drift, a_drift, _ = estimate_smpl24_flight_clearance(kp_drift, fps)
+    fc_drift = estimate_smpl24_foot_contact(kp_drift, fps)
+    assert int(np.sum(a_drift)) == 0
+    assert float(np.max(c_drift)) == 0.0
+    assert float(np.mean(fc_drift > 0.5)) > 0.90

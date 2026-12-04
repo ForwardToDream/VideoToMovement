@@ -1,5 +1,10 @@
 """Common data schemas shared across vision, retargeting, optimization, and control."""
 
+from .grounding import (
+    compute_local_floor_baseline,
+    estimate_smpl24_flight_clearance,
+    fit_floor_plane_heights,
+)
 from .motion_io import load_human_motion, save_human_motion, validate_human_motion
 from .robot_config import RobotConfig, load_robot_config
 from .schemas import HumanMotionData, RobotTrajectoryData, require_joint_order
@@ -15,6 +20,9 @@ __all__ = [
     "HumanMotionData",
     "RobotConfig",
     "RobotTrajectoryData",
+    "compute_local_floor_baseline",
+    "estimate_smpl24_flight_clearance",
+    "fit_floor_plane_heights",
     "load_human_motion",
     "load_robot_config",
     "load_robot_trajectory",

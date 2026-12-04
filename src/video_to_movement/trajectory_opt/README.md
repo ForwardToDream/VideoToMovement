@@ -5,7 +5,7 @@
 ## 核心接口
 
 - [optimizer.py](optimizer.py)：`optimize_robot_trajectory`、`detect_dance_keyframes`、`resample_trajectory`
-- [constraints.py](constraints.py)：`enforce_physical_constraints`、`project_kinematic_limits`、`audit_physical_constraints`（位置/速度/加速度硬限位、最小膝角、逐帧 FK 地面非穿透及平滑抬升、MuJoCo 自碰撞与上肢无接触逆动力学力矩审计）
+- [constraints.py](constraints.py)：`enforce_physical_constraints`、`project_kinematic_limits`、`audit_physical_constraints`（位置/速度/加速度硬限位、最小膝角、保留腾空净空的双向平滑 FK 贴地与零穿地约束、MuJoCo 自碰撞与上肢无接触逆动力学力矩审计）
 - [runner.py](runner.py)：`optimize_trajectory` 与 CLI 入口
 
 ## 运行方式

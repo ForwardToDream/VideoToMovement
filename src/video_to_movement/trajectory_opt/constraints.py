@@ -21,6 +21,8 @@ class _MujocoInspectContext:
     data: mj.MjData
     floor_id: int
     robot_geoms: List[int]
+    foot_l_geoms: List[int]
+    foot_r_geoms: List[int]
     qpos_idx: List[int]
     dof_idx: List[int]
 
@@ -38,6 +40,18 @@ def _build_mujoco_context(
         if g != floor_id
         and (model.geom_contype[g] > 0 or model.geom_conaffinity[g] > 0)
     ]
+
+    def _body_coll_geoms(bnames: Tuple[str, ...]) -> List[int]:
+        bids = {
+            mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, b)
+            for b in bnames
+        }
+        bids.discard(-1)
+        geoms = [g for g in robot_geoms if int(model.geom_bodyid[g]) in bids]
+        return geoms if geoms else robot_geoms
+
+    foot_l_geoms = _body_coll_geoms(("leg_l6_link", "toe_l6_front"))
+    foot_r_geoms = _body_coll_geoms(("leg_r6_link", "toe_r6_front"))
     qpos_idx: List[int] = []
     dof_idx: List[int] = []
     for name in joint_names:
@@ -51,6 +65,8 @@ def _build_mujoco_context(
         data=data,
         floor_id=floor_id,
         robot_geoms=robot_geoms,
+        foot_l_geoms=foot_l_geoms,
+        foot_r_geoms=foot_r_geoms,
         qpos_idx=qpos_idx,
         dof_idx=dof_idx,
     )
@@ -156,8 +172,11 @@ def enforce_ground_non_penetration(
     joint_names: List[str],
     ground_height_m: float = 0.0,
     smooth_sigma_frames: float = 2.5,
+    target_clearance_m: np.ndarray | None = None,
+    enforce_contact: bool = True,
+    contact_smooth_sigma_frames: float = 1.5,
 ) -> Tuple[np.ndarray, np.ndarray, float, int]:
-    """Lift root Z smoothly where any robot geom penetrates floor and refresh FK CoM."""
+    """Align robot collision sole to ground_height + target_clearance with zero floor penetration."""
     ctx = _build_mujoco_context(mjcf_xml, joint_names)
     t_len = dof_pos.shape[0]
     root_out = root_pos.astype(np.float64, copy=True)
@@ -187,6 +206,27 @@ def enforce_ground_non_penetration(
         )
         com_out[t] = ctx.data.subtree_com[0]
 
+    if enforce_contact:
+        clr = (
+            np.maximum(0.0, np.asarray(target_clearance_m, dtype=np.float64))
+            if target_clearance_m is not None
+            else np.zeros(t_len, dtype=np.float64)
+        )
+        desired = float(ground_height_m) + clr
+        dz_raw = desired - min_floor_dist
+        if t_len >= 5 and contact_smooth_sigma_frames > 0.1:
+            dz_smooth = gaussian_filter1d(
+                dz_raw, sigma=float(contact_smooth_sigma_frames), mode="nearest"
+            )
+        else:
+            dz_smooth = dz_raw
+        dz_final = np.maximum(dz_smooth, float(ground_height_m) - min_floor_dist)
+        root_out[:, 2] += dz_final
+        com_out[:, 2] += dz_final
+        max_lift_m = float(np.max(np.maximum(0.0, dz_final))) if t_len > 0 else 0.0
+        lifted_frames = int(np.sum(dz_final > 1e-4))
+        return root_out, com_out, max_lift_m, lifted_frames
+
     req_lift = np.maximum(0.0, float(ground_height_m) - min_floor_dist)
     lifted_frames = int(np.sum(req_lift > 1e-4))
     max_lift_m = float(np.max(req_lift)) if t_len > 0 else 0.0
@@ -215,8 +255,9 @@ def audit_physical_constraints(
     fps: float,
     limits: RobotLimits,
     cfg: TrajectoryOptConfig,
+    target_clearance_m: np.ndarray | None = None,
 ) -> Dict[str, float]:
-    """Compute kinematic, geometric (self-collision/floor), and upper-body ID feasibility stats."""
+    """Compute kinematic, geometric (self-collision/floor/grounding), and upper-body ID stats."""
     t_len = dof_pos.shape[0]
     pos_viol = (dof_pos < limits.pos_min[None, :] - 1e-4) | (
         dof_pos > limits.pos_max[None, :] + 1e-4
@@ -259,9 +300,10 @@ def audit_physical_constraints(
     worst_sc_m = 0.0
     gnd_pen_frames = 0
     worst_gp_m = 0.0
+    min_foot_dist = np.zeros(t_len, dtype=np.float64)
     upper_tau_ratios: List[np.ndarray] = []
 
-    # Collision check pass with contacts enabled
+    # Collision and floor-clearance check pass with contacts enabled
     for t in range(t_len):
         ctx.data.qpos[:3] = root_pos[t]
         ctx.data.qpos[3:7] = q_wxyz[t]
@@ -289,6 +331,15 @@ def audit_physical_constraints(
             if pen_m > 0.001:
                 gnd_pen_frames += 1
                 worst_gp_m = max(worst_gp_m, pen_m)
+            min_l = min(
+                float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
+                for g in ctx.foot_l_geoms
+            )
+            min_r = min(
+                float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
+                for g in ctx.foot_r_geoms
+            )
+            min_foot_dist[t] = min(min_l, min_r) - float(cfg.ground_height_m)
 
     # Estimate upper-body torque with contacts disabled and a nonrotating base.
     ctx.model.opt.disableflags |= mj.mjtDisableBit.mjDSBL_CONTACT
@@ -316,8 +367,29 @@ def audit_physical_constraints(
         }
     )
     if can_check_ground:
+        grounded = (
+            np.asarray(target_clearance_m, dtype=np.float64) < 1e-3
+            if target_clearance_m is not None
+            else np.ones(t_len, dtype=bool)
+        )
+        grounded_vals = np.maximum(0.0, min_foot_dist[grounded])
         metrics["ground_penetration_frame_rate"] = float(gnd_pen_frames / t_len)
         metrics["worst_ground_penetration_mm"] = float(worst_gp_m * 1000.0)
+        metrics["grounded_foot_float_median_mm"] = (
+            float(np.median(grounded_vals) * 1000.0) if np.any(grounded) else 0.0
+        )
+        metrics["grounded_foot_float_p95_mm"] = (
+            float(np.percentile(grounded_vals, 95.0) * 1000.0) if np.any(grounded) else 0.0
+        )
+        metrics["grounded_foot_float_max_mm"] = (
+            float(np.max(grounded_vals) * 1000.0) if np.any(grounded) else 0.0
+        )
+        metrics["airborne_frame_ratio"] = float(np.mean(~grounded))
+        metrics["max_airborne_clearance_mm"] = (
+            float(np.max(target_clearance_m) * 1000.0)
+            if target_clearance_m is not None and t_len > 0
+            else 0.0
+        )
     return metrics
 
 
@@ -357,6 +429,7 @@ def enforce_physical_constraints(
     fps: float,
     limits: RobotLimits,
     cfg: TrajectoryOptConfig,
+    target_clearance_m: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, Dict[str, float]]:
     """Enforce trajectory-level hard physical limits and run the MuJoCo feasibility audit."""
     dt = 1.0 / max(float(fps), 1e-3)
@@ -401,6 +474,9 @@ def enforce_physical_constraints(
             joint_names=limits.joint_names,
             ground_height_m=cfg.ground_height_m,
             smooth_sigma_frames=cfg.ground_lift_smooth_sigma_frames,
+            target_clearance_m=target_clearance_m,
+            enforce_contact=cfg.enforce_ground_contact,
+            contact_smooth_sigma_frames=cfg.ground_contact_smooth_sigma_frames,
         )
 
     audit = audit_physical_constraints(
@@ -412,6 +488,7 @@ def enforce_physical_constraints(
         fps=fps,
         limits=limits,
         cfg=cfg,
+        target_clearance_m=target_clearance_m,
     )
     audit["kinematic_projection_iters"] = float(proj_iters)
     audit["max_ground_lift_mm"] = float(max_lift_m * 1000.0)

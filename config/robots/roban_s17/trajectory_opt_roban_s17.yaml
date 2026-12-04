@@ -64,8 +64,10 @@ trajectory_opt:
     min_knee_angle_rad: 0.08
     knee_joints: ["leg_l4_joint", "leg_r4_joint"]
     enforce_ground_non_penetration: true
+    enforce_ground_contact: true
     ground_height_m: 0.0
     ground_lift_smooth_sigma_frames: 2.5
+    ground_contact_smooth_sigma_frames: 1.5
     foot_contact_lock:
       enabled: true
       max_horizontal_slip_m: 0.005

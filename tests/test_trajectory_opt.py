@@ -216,3 +216,60 @@ def test_optimization_rejects_mismatched_joint_columns():
         optimize_robot_trajectory(
             replace(traj, joint_names=[], dof_pos=traj.dof_pos[:, :-1]), limits, TrajectoryOptConfig(),
         )
+
+
+def test_bidirectional_fk_grounding_fixes_floating_and_preserves_jumps():
+    """Pull floating stance soles to z=0 without altering joints while preserving jump arcs."""
+    limits = load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml")
+    cfg = load_trajectory_opt_config("config/robots/roban_s17/trajectory_opt_roban_s17.yaml")
+    t_len, fps = 60, 50.0
+    dt = 1.0 / fps
+    dof = np.zeros((t_len, len(limits.joint_names)), dtype=np.float64)
+    dof[:, 4] = 0.25  # knees >= min_knee_angle_rad
+    dof[:, 10] = 0.25
+    dof_vel = np.zeros_like(dof)
+    dof_acc = np.zeros_like(dof)
+    root_rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (t_len, 1))
+
+    # 1) Floating stance (~47 mm above ground): must pull down cleanly with zero dof modification
+    root_float = np.tile(np.array([0.0, 0.0, 0.85]), (t_len, 1))
+    r_st, q_st, _, _, _, audit_st = enforce_physical_constraints(
+        root_pos=root_float,
+        root_rot_xyzw=root_rot,
+        dof_pos=dof,
+        dof_vel=dof_vel,
+        dof_acc=dof_acc,
+        fps=fps,
+        limits=limits,
+        cfg=cfg,
+        target_clearance_m=np.zeros(t_len, dtype=np.float64),
+    )
+    assert np.allclose(q_st, dof)  # 0% joint-freedom restriction
+    assert audit_st["ground_penetration_frame_rate"] == 0.0
+    assert audit_st["grounded_foot_float_median_mm"] < 1.0
+    assert audit_st["grounded_foot_float_max_mm"] < 2.0
+    assert float(np.mean(r_st[:, 2])) < float(np.mean(root_float[:, 2])) - 0.04
+
+    # 2) Jump arc peaking at 0.25 m: apex must stay > 0.22 m while stance ends stay < 2.0 mm
+    t = np.arange(t_len, dtype=np.float64) * dt
+    clr = np.zeros(t_len, dtype=np.float64)
+    air = (t >= 0.30) & (t <= 0.90)
+    clr[air] = 0.25 * np.sin(np.pi * (t[air] - 0.30) / 0.60)
+    root_jump = np.tile(np.array([0.0, 0.0, 0.76]), (t_len, 1))
+    root_jump[:, 2] += clr
+    r_jp, _, _, _, _, audit_jp = enforce_physical_constraints(
+        root_pos=root_jump,
+        root_rot_xyzw=root_rot,
+        dof_pos=dof,
+        dof_vel=dof_vel,
+        dof_acc=dof_acc,
+        fps=fps,
+        limits=limits,
+        cfg=cfg,
+        target_clearance_m=clr,
+    )
+    apex = int(np.argmax(clr))
+    assert float(r_jp[apex, 2] - np.min(r_jp[:, 2])) > 0.22
+    assert audit_jp["ground_penetration_frame_rate"] == 0.0
+    assert audit_jp["grounded_foot_float_max_mm"] < 2.0
+    assert audit_jp["max_airborne_clearance_mm"] > 240.0

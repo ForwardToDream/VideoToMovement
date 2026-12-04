@@ -360,6 +360,15 @@ def optimize_robot_trajectory(
             cutoff_hz=cfg.root_rot_cutoff_hz,
         )
 
+    # Resample retargeted flight-clearance schedule (if present) to output timestamps
+    raw_clr = (traj.metadata or {}).get("target_ground_clearance_m")
+    target_clr_out: np.ndarray | None = None
+    if raw_clr is not None and len(raw_clr) == traj.root_pos.shape[0] and len(raw_clr) > 0:
+        t_in_clr = np.arange(len(raw_clr), dtype=np.float64) / float(traj.fps)
+        target_clr_out = np.maximum(
+            0.0, np.interp(t, t_in_clr, np.asarray(raw_clr, dtype=np.float64))
+        )
+
     # Enforce trajectory-level hard physical constraints & run feasibility audit
     root_opt, dof_opt, dof_vel, dof_acc, com_fk, constraint_audit = enforce_physical_constraints(
         root_pos=root_opt,
@@ -370,6 +379,7 @@ def optimize_robot_trajectory(
         fps=cfg.output_fps,
         limits=limits,
         cfg=cfg,
+        target_clearance_m=target_clr_out,
     )
 
     opt_jerk = np.diff(dof_opt, n=3, axis=0) / (dt ** 3) if t_len > 4 else np.zeros((1, dof_opt.shape[1]))
@@ -384,6 +394,25 @@ def optimize_robot_trajectory(
     )
     keyframe_rmse = float(np.sqrt(np.mean((dof_opt[keyframes] - dof_r[keyframes]) ** 2))) if np.any(keyframes) else 0.0
 
+    out_meta = {
+        **traj.metadata,
+        "trajectory_opt": {
+            "method": cfg.method,
+            "output_fps": float(cfg.output_fps),
+            "num_keyframes": int(keyframes.sum()),
+            "raw_msj": raw_msj,
+            "optimized_msj": opt_msj,
+            "jerk_reduction_ratio": float(raw_msj / max(opt_msj, 1e-12)),
+            "pose_rmse_rad": float(np.sqrt(np.mean((dof_opt - dof_r) ** 2))),
+            "keyframe_rmse_rad": keyframe_rmse,
+            "amplitude_retention_ratio": amp_retention,
+        },
+        "physical_constraints": constraint_audit,
+        "physical_feasibility": summarize_physical_feasibility(constraint_audit, cfg),
+    }
+    if target_clr_out is not None:
+        out_meta["target_ground_clearance_m"] = target_clr_out.tolist()
+
     return RobotTrajectoryData(
         robot_name=traj.robot_name,
         fps=float(cfg.output_fps),
@@ -396,20 +425,5 @@ def optimize_robot_trajectory(
         dof_acc=dof_acc,
         foot_contact=fc_r,
         com_pos=com_fk if com_fk is not None else com_r,
-        metadata={
-            **traj.metadata,
-            "trajectory_opt": {
-                "method": cfg.method,
-                "output_fps": float(cfg.output_fps),
-                "num_keyframes": int(keyframes.sum()),
-                "raw_msj": raw_msj,
-                "optimized_msj": opt_msj,
-                "jerk_reduction_ratio": float(raw_msj / max(opt_msj, 1e-12)),
-                "pose_rmse_rad": float(np.sqrt(np.mean((dof_opt - dof_r) ** 2))),
-                "keyframe_rmse_rad": keyframe_rmse,
-                "amplitude_retention_ratio": amp_retention,
-            },
-            "physical_constraints": constraint_audit,
-            "physical_feasibility": summarize_physical_feasibility(constraint_audit, cfg),
-        },
+        metadata=out_meta,
     )

@@ -7,8 +7,13 @@ from typing import Dict, List, Tuple
 import mink
 import mujoco as mj
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 
-from video_to_movement.common import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import (
+    HumanMotionData,
+    RobotTrajectoryData,
+    estimate_smpl24_flight_clearance,
+)
 
 from .config import RetargetingConfig, RobotSpec
 
@@ -109,6 +114,28 @@ class MinkHumanRetargeter:
         self.robot_foot_len = float(
             self.robot_ref_pos["toe_l6_front"][0] - self.robot_ref_pos["leg_l6_link"][0]
         )
+        self._floor_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
+        self._robot_collision_geoms = [
+            g
+            for g in range(self.model.ngeom)
+            if g != self._floor_id
+            and (self.model.geom_contype[g] > 0 or self.model.geom_conaffinity[g] > 0)
+        ]
+        l_foot_bids = {
+            mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, b)
+            for b in ("leg_l6_link", "toe_l6_front")
+        }
+        l_foot_geoms = [
+            g for g in self._robot_collision_geoms if int(self.model.geom_bodyid[g]) in l_foot_bids
+        ]
+        if self._floor_id >= 0 and l_foot_geoms:
+            neutral_sole_dist = min(
+                float(mj.mj_geomDistance(self.model, self.configuration.data, self._floor_id, g, 2.0, None))
+                for g in l_foot_geoms
+            )
+            self.robot_ankle_above_sole = self.robot_ankle_z - neutral_sole_dist
+        else:
+            self.robot_ankle_above_sole = self.robot_ankle_z
 
         self._init_neutral_pose(apply_knee_flex=True)
         self._setup_tasks()
@@ -251,6 +278,7 @@ class MinkHumanRetargeter:
         leg_scale: float,
         torso_scale: float,
         ground_z: float,
+        target_clearance_m: float = 0.0,
     ) -> Dict[str, mink.SE3]:
         pelvis = pts[_PELVIS]
         hip_left = pts[_L_HIP] - pts[_R_HIP]
@@ -267,10 +295,12 @@ class MinkHumanRetargeter:
             p[2] += z_shift
             return p
 
-        # Align lowest foot target cleanly to robot ankle height above ground
+        # Align lowest foot target to robot sole ground height + verified airborne clearance
         l_ank_raw = _scale_pt(_L_ANKLE, leg_scale)
         r_ank_raw = _scale_pt(_R_ANKLE, leg_scale)
-        z_shift = (ground_z + self.robot_ankle_z) - min(float(l_ank_raw[2]), float(r_ank_raw[2]))
+        z_shift = (
+            ground_z + self.robot_ankle_above_sole + float(target_clearance_m)
+        ) - min(float(l_ank_raw[2]), float(r_ank_raw[2]))
 
         p_pelvis = pelvis * leg_scale
         p_pelvis[2] += z_shift
@@ -372,8 +402,14 @@ class MinkHumanRetargeter:
         # Ground robot feet around z=0 based on first-frame lowest foot pose
         l_foot_bid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "leg_l6_link")
         r_foot_bid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "leg_r6_link")
-        # 0.0418 m is ankle height when sole geom rests at z=0
         ground_z = float(self.cfg.ground_height_m)
+
+        meta_clr = (motion.metadata or {}).get("flight_clearance_m")
+        if meta_clr is not None and len(meta_clr) == t_len:
+            human_clearance = np.asarray(meta_clr, dtype=np.float64)
+        else:
+            human_clearance, _, _ = estimate_smpl24_flight_clearance(k3, motion.fps)
+        target_clearance = np.maximum(0.0, human_clearance * leg_scale)
 
         dt_ik = 1.0 / max(motion.fps, 1.0)
         qpos_seq = np.zeros((t_len, self.model.nq), dtype=np.float64)
@@ -382,7 +418,13 @@ class MinkHumanRetargeter:
 
         for t in range(t_len):
             self.prev_pose_task.set_target_from_configuration(self.configuration)
-            targets = self._build_frame_targets(k3[t], leg_scale, torso_scale, ground_z)
+            targets = self._build_frame_targets(
+                k3[t],
+                leg_scale,
+                torso_scale,
+                ground_z,
+                target_clearance_m=float(target_clearance[t]),
+            )
             for fname, se3 in targets.items():
                 self.frame_tasks[fname].set_target(se3)
 
@@ -413,26 +455,42 @@ class MinkHumanRetargeter:
                     break
                 prev_err = curr_err
 
-            # Subtle vertical snap on frame 0 so lowest ankle is near ground_z + robot_ankle_z
             mj.mj_forward(self.model, self.configuration.data)
             qpos_seq[t] = self.configuration.data.qpos.copy()
             com_seq[t] = self.configuration.data.subtree_com[0].copy()
             ik_errors[t] = prev_err
 
-        # Shift global Z once across clip so 5th percentile of min(ankle_z) sits at robot_ankle_z
-        min_ank_z = []
-        for t in range(t_len):
-            self.configuration.data.qpos[:] = qpos_seq[t]
-            mj.mj_forward(self.model, self.configuration.data)
-            min_ank_z.append(
-                min(
-                    float(self.configuration.data.xpos[l_foot_bid, 2]),
-                    float(self.configuration.data.xpos[r_foot_bid, 2]),
+        # Per-frame FK floor distance alignment preserving airborne arcs with strict non-penetration
+        if self._floor_id >= 0 and self._robot_collision_geoms:
+            min_dist = np.zeros(t_len, dtype=np.float64)
+            for t in range(t_len):
+                self.configuration.data.qpos[:] = qpos_seq[t]
+                mj.mj_kinematics(self.model, self.configuration.data)
+                min_dist[t] = min(
+                    float(mj.mj_geomDistance(self.model, self.configuration.data, self._floor_id, g, 2.0, None))
+                    for g in self._robot_collision_geoms
                 )
+            dz_raw = (ground_z + target_clearance) - min_dist
+            dz_smooth = (
+                gaussian_filter1d(dz_raw, sigma=1.0, mode="nearest") if t_len >= 5 else dz_raw
             )
-        z_offset = (ground_z + self.robot_ankle_z) - float(np.percentile(min_ank_z, 5.0))
-        qpos_seq[:, 2] += z_offset
-        com_seq[:, 2] += z_offset
+            dz = np.maximum(dz_smooth, ground_z - min_dist)
+            qpos_seq[:, 2] += dz
+            com_seq[:, 2] += dz
+        else:
+            min_ank_z = []
+            for t in range(t_len):
+                self.configuration.data.qpos[:] = qpos_seq[t]
+                mj.mj_forward(self.model, self.configuration.data)
+                min_ank_z.append(
+                    min(
+                        float(self.configuration.data.xpos[l_foot_bid, 2]),
+                        float(self.configuration.data.xpos[r_foot_bid, 2]),
+                    )
+                )
+            z_offset = (ground_z + self.robot_ankle_above_sole) - float(np.percentile(min_ank_z, 5.0))
+            qpos_seq[:, 2] += z_offset
+            com_seq[:, 2] += z_offset
 
         root_pos = qpos_seq[:, :3].copy()
         # Convert MuJoCo wxyz -> xyzw (aligned to continuous hemisphere)
@@ -460,6 +518,7 @@ class MinkHumanRetargeter:
                 "leg_scale": leg_scale,
                 "torso_scale": torso_scale,
                 "mean_ik_error": float(np.mean(ik_errors)),
+                "target_ground_clearance_m": target_clearance.astype(np.float64).tolist(),
                 "source_motion_metadata": motion.metadata,
             },
         )

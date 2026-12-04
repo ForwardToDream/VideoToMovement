@@ -33,7 +33,7 @@ retargeting:
     min_knee_angle_rad: 0.08
     knee_joints: ["leg_l4_joint", "leg_r4_joint"]
     human_height_assumption_m: 1.8
-    ground_height_m: -0.01
+    ground_height_m: 0.0
     initial_knee_flexion_fraction: 0.1
     output:
       format: "pkl"
