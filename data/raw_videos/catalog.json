@@ -1,0 +1,74 @@
+{
+  "aist++": [
+    {
+      "file": "aistpp/ballet-jazz.mp4",
+      "id": "gJB_sBM_c01_d07_mJB0_ch01"
+    },
+    {
+      "file": "aistpp/house.mp4",
+      "id": "gHO_sBM_c01_d20_mHO0_ch01"
+    },
+    {
+      "file": "aistpp/la-hiphop.mp4",
+      "id": "gLH_sFM_c01_d16_mLH0_ch01"
+    },
+    {
+      "file": "aistpp/lock.mp4",
+      "id": "gLO_sFM_c01_d13_mLO0_ch01"
+    },
+    {
+      "file": "aistpp/middle-hiphop.mp4",
+      "id": "gMH_sFM_c01_d22_mMH0_ch01"
+    },
+    {
+      "file": "aistpp/pop.mp4",
+      "id": "gPO_sFM_c01_d10_mPO0_ch01"
+    },
+    {
+      "file": "aistpp/street-jazz.mp4",
+      "id": "gJS_sFM_c01_d01_mJS0_ch01"
+    },
+    {
+      "file": "aistpp/waack.mp4",
+      "id": "gWA_sFM_c01_d25_mWA0_ch01"
+    }
+  ],
+  "bilibili": [
+    {
+      "file": "bilibili/BV11wcgzREsV.mp4",
+      "id": "BV11wcgzREsV",
+      "title": "AOA短裙全网合集翻跳！原版+编舞 爽跳到底！",
+      "url": "https://www.bilibili.com/video/BV11wcgzREsV/",
+      "duration_s": 178.666,
+      "resolution": "1920x1080",
+      "fps": 30
+    },
+    {
+      "file": "bilibili/BV1LokCzGEUY.mp4",
+      "id": "BV1LokCzGEUY",
+      "title": "【night dancer】哇去！阴我？！(￣^￣)ゞ",
+      "url": "https://www.bilibili.com/video/BV1LokCzGEUY/",
+      "duration_s": 13.0,
+      "resolution": "1080x1920",
+      "fps": 30
+    },
+    {
+      "file": "bilibili/BV1V1cdeCEXT.mp4",
+      "id": "BV1V1cdeCEXT",
+      "title": "【Lucifer】编舞师！你才是真正的路西法！！",
+      "url": "https://www.bilibili.com/video/BV1V1cdeCEXT/",
+      "duration_s": 16.799,
+      "resolution": "1080x1920",
+      "fps": 30
+    },
+    {
+      "file": "bilibili/BV1zmKv6UENc.mp4",
+      "id": "BV1zmKv6UENc",
+      "title": "【Hearts2Hearts】yet my move wont bug you",
+      "url": "https://www.bilibili.com/video/BV1zmKv6UENc/",
+      "duration_s": 19.067,
+      "resolution": "1080x1920",
+      "fps": 30
+    }
+  ]
+}

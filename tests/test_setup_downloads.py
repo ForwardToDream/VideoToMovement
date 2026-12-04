@@ -11,7 +11,7 @@ import pytest
 
 
 SETUP_DIR = Path(__file__).resolve().parents[1] / "scripts" / "setup"
-CATALOG_PATH = SETUP_DIR.parents[1] / "data" / "raw_videos" / "aist_catalog.json"
+CATALOG_PATH = SETUP_DIR.parents[1] / "data" / "raw_videos" / "catalog.json"
 
 
 @pytest.fixture
@@ -59,9 +59,9 @@ def test_video_group_download_and_reuse(
 ):
     repo, run = run_setup_script
     catalog = json.loads(CATALOG_PATH.read_text())
-    clips = {path: sequence for path, sequence in catalog.items() if path.startswith(f"{folder}/")}
+    clips = {entry["file"]: entry["id"] for entry in catalog["aist++"] if f"_{situation}_" in entry["id"]}
     raw = repo / "data" / "raw_videos"
-    old_short_video = raw / "short" / "pop_gPO_sBM_c01_d10_mPO0_ch01.mp4"
+    old_short_video = raw / "short" / "ballet_jazz_gJB_sBM_c01_d07_mJB0_ch01.mp4"
     if folder == "short":
         old_short_video.parent.mkdir()
         old_short_video.write_bytes(b"a" * 500_000)
@@ -82,13 +82,13 @@ def test_video_group_download_and_reuse(
     run("download_dance_videos.py", "--situation", situation)
     expected_downloads = set(clips.values())
     if folder == "short":
-        expected_downloads.remove("gPO_sBM_c01_d10_mPO0_ch01")
+        expected_downloads.remove("gJB_sBM_c01_d07_mJB0_ch01")
         assert not old_short_video.exists()
-        assert (raw / "short/pop-short.mp4").read_bytes() == b"a" * 500_000
+        assert (raw / "aistpp/ballet-jazz.mp4").read_bytes() == b"a" * 500_000
     assert sorted(requests) == sorted(expected_downloads)
     run("download_dance_videos.py", "--situation", situation)
     assert sorted(requests) == sorted(expected_downloads)
-    assert {p.relative_to(raw).as_posix() for p in (raw / folder).glob("*.mp4")} == set(clips)
+    assert {p.relative_to(raw).as_posix() for p in raw.rglob("*.mp4")} == set(clips)
 
 
 @pytest.mark.parametrize("migrate", [False, True])

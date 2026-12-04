@@ -75,7 +75,7 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
 
 
 def test_probe_real_short_video_if_present():
-    sample = Path("data/raw_videos/short/pop-short.mp4")
+    sample = Path("data/raw_videos/aistpp/ballet-jazz.mp4")
     if not sample.is_file():
         pytest.skip("Sample short video not present")
     meta = probe_video(sample)

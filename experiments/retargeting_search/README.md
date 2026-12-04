@@ -10,11 +10,9 @@
 
 ## 本地复跑
 
-从仓库根目录运行本地实验脚本。已有 `runs/generalized-retargeting/` 基线时可复用。
+从仓库根目录运行本地实验脚本。使用 `runs/generalized-retargeting/` 基线和 `runs/raw-video-migration/vision_motions/sam3dbody/short/` 的历史短片缓存。
 
 ```bash
-MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
-  --motion data/vision_motions/sam3dbody/short --experiment generalized-retargeting
 OPENBLAS_NUM_THREADS=1 .venv/bin/python experiments/retargeting_search/sweep.py \
   --output runs/retargeting-search/replay --jobs 4
 .venv/bin/python experiments/retargeting_search/compare.py runs/retargeting-search/replay

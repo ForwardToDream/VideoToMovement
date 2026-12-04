@@ -12,7 +12,7 @@ bash scripts/setup/bootstrap.sh
 | --- | --- |
 | `python3 scripts/setup/download_papers.py` | `reference/papers/` |
 | `bash scripts/setup/clone_repos.sh` | [reference/third_party/](../../reference/third_party/README.md) |
-| `python3 scripts/setup/download_dance_videos.py --situation sBM` | `data/raw_videos/short/` |
-| `python3 scripts/setup/download_dance_videos.py --situation sFM` | `data/raw_videos/long/` |
+| `python3 scripts/setup/download_dance_videos.py --situation sBM` | `data/raw_videos/aistpp/` 中的短序列 |
+| `python3 scripts/setup/download_dance_videos.py --situation sFM` | `data/raw_videos/aistpp/` 中的长序列 |
 
 重跑时复用已有的有效资源。完整脚本会尝试各项下载，任一项失败时返回非零状态。视频使用条款见[数据说明](../../data/raw_videos/README.md)，模型权重见[数据目录](../../data/README.md)。

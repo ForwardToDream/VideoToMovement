@@ -23,7 +23,7 @@ cmake --build runtime/sam3dbody/build --target offline_sam_3dbody_render
 
 ```bash
 .venv/bin/python -m video_to_movement.vision \
-  --video data/raw_videos/short
+  --video data/raw_videos
 ```
 
 传入目录或省略 `--output-dir` 时，自动按后端写入 `data/vision_motions/<backend>/`（已缓存且 SHA-256 一致自动跳过，加 `--force` 强制重提）；传 `--output-dir` 则按单视频模式导出。`--render-video` 可同时生成诊断视频。

@@ -3,11 +3,11 @@
 ```bash
 # 单视频（自动命中/回写 data/vision_motions 缓存）
 MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
-  --video data/raw_videos/short/pop-short.mp4
+  --video data/raw_videos/aistpp/pop.mp4
 
 # 批量直接复用已缓存的视觉推理结果（支持单个 motion.npz、目录或 --vision-backend 过滤）
 MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
-  --motion data/vision_motions/sam3dbody/short
+  --motion data/vision_motions/sam3dbody
 ```
 
 默认使用[基线实验](../../../experiments/roban_s17_inplace_dance/pipeline.yaml)。[SAM3DBody-cpp](../vision/README.md)是视频姿态推理入口；`--refresh-vision` 强制重跑视觉，`--no-vision-cache` 禁用缓存。批量运行汇总写入 `runs/<方案>/batch-<时间>.json`。

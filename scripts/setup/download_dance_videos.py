@@ -52,18 +52,18 @@ def validate_mp4_with_ffprobe(
     return True, out
 
 
-def prepare_clip(out_path: pathlib.Path, sequence: str, min_duration: float) -> tuple[bool, str]:
+def prepare_clip(out_path: pathlib.Path, sequence: str, min_duration: float, old_group: str) -> tuple[bool, str]:
     valid, info = validate_mp4_with_ffprobe(out_path, min_duration)
     if valid:
         return True, f"SKIP ({info})"
 
-    group = out_path.parent.name
-    legacy_slug = out_path.stem.removesuffix(f"-{group}").replace("-", "_")
-    legacy = out_path.with_name(f"{legacy_slug}_{sequence}.mp4")
-    valid, info = validate_mp4_with_ffprobe(legacy, min_duration)
-    if valid:
-        legacy.replace(out_path)
-        return True, f"RENAMED ({info})"
+    old_dir = OUT_DIR / old_group
+    legacy_slug = out_path.stem.replace("-", "_")
+    for legacy in (old_dir / f"{out_path.stem}-{old_group}.mp4", old_dir / f"{legacy_slug}_{sequence}.mp4"):
+        valid, info = validate_mp4_with_ffprobe(legacy, min_duration)
+        if valid:
+            legacy.replace(out_path)
+            return True, f"RENAMED ({info})"
 
     url = f"{AIST_VIDEO_BASE}/{sequence}.mp4"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -114,21 +114,21 @@ def main() -> int:
         print("Minimum duration must be finite and nonnegative.", file=sys.stderr)
         return 1
 
-    catalog = json.loads((OUT_DIR / "aist_catalog.json").read_text(encoding="utf-8"))
-    clips = [(path, sequence) for path, sequence in catalog.items() if path.startswith(f"{group}/")]
+    catalog = json.loads((OUT_DIR / "catalog.json").read_text(encoding="utf-8"))
+    clips = [entry for entry in catalog["aist++"] if entry["id"].split("_")[1] == args.situation]
     if not clips:
-        print(f"No {group} videos in the AIST catalog.", file=sys.stderr)
+        print(f"No {group} videos in the catalog.", file=sys.stderr)
         return 1
-    (OUT_DIR / group).mkdir(parents=True, exist_ok=True)
     passed = 0
-    for index, (relative, sequence) in enumerate(clips, start=1):
-        out_path = OUT_DIR / relative
-        ok, result = prepare_clip(out_path, sequence, min_duration)
+    for index, entry in enumerate(clips, start=1):
+        out_path = OUT_DIR / entry["file"]
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ok, result = prepare_clip(out_path, entry["id"], min_duration, group)
         tag = "PASS" if ok else "FAIL"
         print(f"[{index}/{len(clips)}] {tag} | {out_path.name} -> {result}")
         passed += int(ok)
 
-    print(f"\nSummary: {passed}/{len(clips)} {group} videos ready in {OUT_DIR / group}")
+    print(f"\nSummary: {passed}/{len(clips)} {group} videos ready")
     return 0 if passed == len(clips) else 1
 
 
