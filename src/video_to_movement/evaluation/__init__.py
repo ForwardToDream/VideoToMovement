@@ -1,5 +1,6 @@
 """Evaluation stage: smoothness, kinematic limits, tracking, and stability metrics."""
 
+from .fidelity import compute_motion_fidelity
 from .metrics import (
     compute_tracking_and_stability_metrics,
     compute_trajectory_metrics,
@@ -8,6 +9,7 @@ from .metrics import (
 )
 
 __all__ = [
+    "compute_motion_fidelity",
     "compute_tracking_and_stability_metrics",
     "compute_trajectory_metrics",
     "compute_vision_metrics",

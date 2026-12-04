@@ -21,6 +21,19 @@ class JointConfig(TypedDict, total=False):
 
 
 @dataclass(frozen=True)
+class PoseLandmarks:
+    """Body names and local wrist offset for comparing motion across morphologies."""
+
+    torso: str
+    head: str
+    shoulders: tuple[str, str]
+    forearms: tuple[str, str]
+    ankles: tuple[str, str]
+    toes: tuple[str, str]
+    wrist_offset_local_m: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class RobotConfig:
     """Robot model paths, joint limits and mapping shared by multiple stages."""
 
@@ -34,6 +47,28 @@ class RobotConfig:
     actuator_order: list[str] | None
     xml_to_actuator_indices: list[int] | None
     default_standing_dof_pos: dict[str, float]
+    pose_landmarks: PoseLandmarks | None = None
+
+
+def _load_pose_landmarks(morphology: dict) -> PoseLandmarks | None:
+    if "wrist_offset_local_m" not in morphology:
+        return None
+    offset = tuple(float(x) for x in morphology["wrist_offset_local_m"])
+    if len(offset) != 3:
+        raise ValueError("wrist_offset_local_m must contain three coordinates")
+    return PoseLandmarks(
+        torso=str(morphology["base_body"]),
+        head=str(morphology["head_links_fixed"][-1]),
+        shoulders=_body_pair(morphology["shoulder_site_bodies"]),
+        forearms=_body_pair(morphology["forearm_bodies"]),
+        ankles=_body_pair(morphology["foot_bodies"]),
+        toes=_body_pair(morphology["toe_bodies"]),
+        wrist_offset_local_m=offset,
+    )
+
+
+def _body_pair(bodies: dict) -> tuple[str, str]:
+    return str(bodies["left"]), str(bodies["right"])
 
 
 def load_robot_config(path: str | Path) -> RobotConfig:
@@ -87,4 +122,5 @@ def load_robot_config(path: str | Path) -> RobotConfig:
             str(name): float(angle)
             for name, angle in (raw.get("default_standing_dof_pos_xml") or {}).items()
         },
+        pose_landmarks=_load_pose_landmarks(morphology),
     )

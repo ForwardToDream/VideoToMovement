@@ -141,6 +141,13 @@ def test_pipeline_reports_artifacts_returned_by_each_stage(tmp_path, monkeypatch
     assert all((run_dir / path).is_file() for path in report["outputs"].values() if path)
     assert report["outputs"]["retargeted_pkl"] == "retargeting/retargeted.pkl"
     assert report["outputs"]["optimized_pkl"] == "trajectory_opt/optimized.pkl"
+    fidelity = report["motion_fidelity"]
+    assert fidelity["status"] == "measured"
+    for name in ("retargeted", "optimized"):
+        arm = fidelity[name]["right"]["wrist_head_vector_error_arm_lengths"]
+        assert arm["sample_count"] == fidelity["sample_count"]
+        assert arm["p95"] >= 0 and 0 <= arm["worst_at_s"] <= 12 / 30
+        assert fidelity[name]["left"]["foot_clearance_mm"]["sample_count"] == arm["sample_count"]
     assert report["physical_feasibility"]["status"] in {"passed", "failed"}
     assert json.loads((run_dir / "run.json").read_text())["status"] == "succeeded"
 

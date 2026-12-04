@@ -16,6 +16,7 @@ import yaml
 
 from video_to_movement.control import JointPDController, load_control_config
 from video_to_movement.evaluation import (
+    compute_motion_fidelity,
     compute_tracking_and_stability_metrics,
     compute_trajectory_metrics,
     compute_vision_metrics,
@@ -368,6 +369,7 @@ def _run_stages(
             for key, path in outputs.items()
         },
         "vision_metrics": vision_metrics,
+        "motion_fidelity": compute_motion_fidelity(human_motion, retargeted_traj, optimized_traj, cfgs["robot"]),
         "retargeting_metrics": retarget_metrics,
         "optimization_metrics": opt_metrics,
         "optimization_summary": optimized_traj.metadata.get("trajectory_opt", {}),

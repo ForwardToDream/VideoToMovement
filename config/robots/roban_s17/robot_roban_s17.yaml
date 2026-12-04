@@ -20,6 +20,10 @@ morphology:
   shoulder_site_bodies:
     left: "site_left_shoulder"
     right: "site_right_shoulder"
+  forearm_bodies:
+    left: "zarm_l4_link"
+    right: "zarm_r4_link"
+  wrist_offset_local_m: [0.0, 0.0, -0.2175]
   foot_bodies:
     left: "leg_l6_link"
     right: "leg_r6_link"

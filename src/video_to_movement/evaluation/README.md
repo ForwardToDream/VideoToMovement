@@ -8,3 +8,5 @@
 - `save_evaluation_report`：输出结构化 JSON 评测报告
 
 支撑指标使用参考触地标签。`support_frame_count` 和 `stance_transition_count` 记录有效支撑帧与单脚连续触地间隔。没有有效样本时，对应指标为 `null`。
+
+`compute_motion_fidelity` 在相同时间戳比较人体骨架、重定向和优化轨迹。报告双侧腕到头的归一化向量误差、前臂方向、脚部俯仰变化、逐脚净空和躯干朝上方向。每项含有效帧数、P95 和最差时间。脚部俯仰去除个体的固定偏置。
