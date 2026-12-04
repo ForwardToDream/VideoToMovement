@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 SAM3DBODY_BACKEND = "sam3dbody"
+SAM3DBODY_INPUT_PADDING = "black_square"
 DEFAULT_SAM_BINARY = "runtime/sam3dbody/build/offline_sam_3dbody_render"
 DEFAULT_SAM_ORT_LIB = "runtime/sam3dbody/onnxruntime-gpu-1.32.0/lib"
 

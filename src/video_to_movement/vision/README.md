@@ -4,7 +4,7 @@
 
 ## 视觉后端
 
-[SAM3DBody-cpp](backends/sam3dbody.py) 调用 `offline_sam_3dbody_render`，输出 LAFAN1 BVH，对齐至 Z-up SMPL-24 后，通过分轴深度平滑与足部支撑锚定（[postprocess.py](postprocess.py)）消除前后呼吸抖动并估计足部接触。RTMW3D 已废弃，历史 `motion.npz` 可继续读取。
+[SAM3DBody-cpp](backends/sam3dbody.py) 的视频输入保留整帧像素，居中补黑成正方形。输出 LAFAN1 BVH 对齐至 Z-up SMPL-24，经[后处理](postprocess.py)稳定深度并估计足部接触。RTMW3D 已废弃，历史 `motion.npz` 可继续读取。
 
 ## 运行方式
 
@@ -26,7 +26,7 @@ cmake --build runtime/sam3dbody/build --target offline_sam_3dbody_render
   --video data/raw_videos
 ```
 
-传入目录或省略 `--output-dir` 时，自动按后端写入 `data/vision_motions/<backend>/`（已缓存且 SHA-256 一致自动跳过，加 `--force` 强制重提）；传 `--output-dir` 则按单视频模式导出。`--render-video` 可同时生成诊断视频。
+传入目录或省略 `--output-dir` 时，写入 [视觉缓存](../../../data/vision_motions/README.md)。传 `--output-dir` 则按单视频模式导出。`--render-video` 同时生成诊断视频。
 
 ## 验证
 

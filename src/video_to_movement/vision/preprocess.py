@@ -96,3 +96,26 @@ def resample_video_to_fps(
             raise RuntimeError(f"ffmpeg resample failed for {src}: {res.stderr.strip()}")
         tmp_dst.replace(dst)
     return dst
+
+
+def pad_video_to_square(
+    src_path: str | Path,
+    dst_path: str | Path,
+    frame_size: tuple[int, int],
+) -> Path:
+    """Keep every source pixel and center the frame on a square black canvas."""
+    src, dst = Path(src_path), Path(dst_path)
+    width, height = frame_size
+    side = (max(width, height) + 1) // 2 * 2
+    if width == height == side:
+        return src
+
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(src),
+        "-vf", f"pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=black",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0", str(dst),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg padding failed for {src}: {res.stderr.strip()}")
+    return dst

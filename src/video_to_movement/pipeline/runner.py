@@ -219,7 +219,8 @@ def _run_stages(
         cached = None
         if vision_store is not None and not refresh_vision:
             cached = load_cached_vision_motion(
-                src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store
+                src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store,
+                require_current_preprocessing=True,
             )
         if cached is not None:
             human_motion, entry_dir = cached

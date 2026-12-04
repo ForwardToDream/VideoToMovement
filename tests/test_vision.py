@@ -11,7 +11,7 @@ import pytest
 from video_to_movement.common.schemas import HumanMotionData
 from video_to_movement.vision.config import load_vision_config
 from video_to_movement.vision.io import load_human_motion, save_human_motion
-from video_to_movement.vision.preprocess import probe_video
+from video_to_movement.vision.preprocess import pad_video_to_square, probe_video
 from video_to_movement.vision.runner import extract_human_motion
 from video_to_movement.vision.visualize import _draw_2d_panel
 
@@ -60,7 +60,7 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
         assert path.read_text() == "temporary BVH"
         return points, 30.0, points[:, 0]
 
-    monkeypatch.setattr(runner, "probe_video", lambda _: SimpleNamespace(fps=30.0))
+    monkeypatch.setattr(runner, "probe_video", lambda _: SimpleNamespace(fps=30.0, width=32, height=32))
     monkeypatch.setattr(runner, "resample_video_to_fps", lambda src, *_args, **_kwargs: src)
     monkeypatch.setattr(runner.SAM3DBodyBackend, "extract_bvh", extract_bvh)
     monkeypatch.setattr(runner, "lafan_bvh_to_smpl24_zup", read_bvh)
@@ -87,6 +87,35 @@ def test_preview_preserves_ratio_with_centered_black_padding(height, width, left
     expected = np.zeros_like(panel)
     expected[top:bottom, left:right] = 100
     np.testing.assert_array_equal(panel[35:], expected[35:])
+
+
+@pytest.mark.parametrize(("width", "height"), [(64, 96), (96, 64)])
+def test_inference_input_pads_full_frame_without_resizing(tmp_path, width, height):
+    import cv2
+
+    raw = tmp_path / "raw.mp4"
+    writer = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (width, height))
+    frame = np.full((height, width, 3), 160, dtype=np.uint8)
+    frame[:4] = (90, 190, 140)
+    frame[:, :4] = (220, 100, 180)
+    writer.write(frame)
+    writer.release()
+    padded = pad_video_to_square(raw, tmp_path / "square.mp4", (width, height))
+
+    def decode(path):
+        capture = cv2.VideoCapture(str(path))
+        try:
+            ok, image = capture.read()
+            assert ok
+            return image
+        finally:
+            capture.release()
+
+    side = max(width, height)
+    expected = np.zeros((side, side, 3), dtype=np.uint8)
+    x, y = (side - width) // 2, (side - height) // 2
+    expected[y : y + height, x : x + width] = decode(raw)
+    np.testing.assert_array_equal(decode(padded), expected)
 
 
 def test_probe_real_short_video_if_present():
@@ -419,7 +448,12 @@ def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch
     assert len(discover_vision_motions(store_dir)) == 2
     assert discover_vision_motions(store_dir, backend="gvhmr") == [ext_dir / "motion.npz"]
 
-    # Reset vid_a cache cleanly and test extract_vision_batch skips valid hit unless force=True
+    # Historical entries remain readable, while raw-video runs refresh obsolete preprocessing.
+    save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
+    assert load_cached_vision_motion(
+        vid_a, store_root=store_dir, raw_videos_root=raw_dir, require_current_preprocessing=True
+    ) is None
+    motion.metadata["inference_padding"] = "black_square"
     save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
     calls = []
 

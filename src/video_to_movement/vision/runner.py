@@ -10,10 +10,10 @@ import numpy as np
 from video_to_movement.common import HumanMotionData, estimate_smpl24_flight_clearance
 
 from .backends.sam3dbody import SAM3DBodyBackend, lafan_bvh_to_smpl24_zup
-from .config import SAM3DBODY_BACKEND, VisionConfig, load_vision_config
+from .config import SAM3DBODY_BACKEND, SAM3DBODY_INPUT_PADDING, VisionConfig, load_vision_config
 from .io import save_human_motion
 from .postprocess import stabilize_smpl24_zup
-from .preprocess import probe_video, resample_video_to_fps
+from .preprocess import pad_video_to_square, probe_video, resample_video_to_fps
 from .skeleton import SMPL_24_JOINT_NAMES, compute_smpl24_orientations
 from .store import (
     DEFAULT_RAW_VIDEOS_DIR,
@@ -60,7 +60,10 @@ def extract_human_motion(
     backend = SAM3DBodyBackend(cfg.sam3dbody)
     with TemporaryDirectory(dir=out_root, prefix=".sam3dbody-") as directory:
         temporary_bvh = Path(directory) / bvh_path.name
-        backend.extract_bvh(proc_video, temporary_bvh)
+        inference_video = pad_video_to_square(
+            proc_video, Path(directory) / "inference_input.mp4", (meta_in.width, meta_in.height),
+        )
+        backend.extract_bvh(inference_video, temporary_bvh)
         smpl24_raw, bvh_fps, _ = lafan_bvh_to_smpl24_zup(temporary_bvh, cfg.postprocess)
         if export_bvh:
             temporary_bvh.replace(bvh_path)
@@ -86,6 +89,7 @@ def extract_human_motion(
             "source_video": str(src_video),
             "source_fps": meta_in.fps,
             "processed_video": processed_video,
+            "inference_padding": SAM3DBODY_INPUT_PADDING,
             "coord_frame": "z_up",
             "keypoint_names": list(SMPL_24_JOINT_NAMES),
             "bvh_file": bvh_path.name if export_bvh else None,
@@ -151,6 +155,7 @@ def extract_vision_batch(
                 backend=SAM3DBODY_BACKEND,
                 store_root=store_root,
                 raw_videos_root=raw_videos_root,
+                require_current_preprocessing=True,
             )
             if cached is not None:
                 results.append(

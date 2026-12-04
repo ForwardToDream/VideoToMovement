@@ -16,7 +16,7 @@ from video_to_movement.common import (
     save_human_motion,
 )
 
-from .config import SAM3DBODY_BACKEND
+from .config import SAM3DBODY_BACKEND, SAM3DBODY_INPUT_PADDING
 
 DEFAULT_VISION_STORE = Path("data/vision_motions")
 DEFAULT_RAW_VIDEOS_DIR = Path("data/raw_videos")
@@ -142,8 +142,9 @@ def load_cached_vision_motion(
     raw_videos_root: str | Path = DEFAULT_RAW_VIDEOS_DIR,
     *,
     verify_sha256: bool = True,
+    require_current_preprocessing: bool = False,
 ) -> tuple[HumanMotionData, Path] | None:
-    """Return cached (HumanMotionData, entry_dir) if present and source SHA-256 matches."""
+    """Load a cache entry with optional checks for the source and current preprocessing."""
     entry_dir = vision_entry_dir(
         video_path=video_path,
         backend=backend,
@@ -162,7 +163,10 @@ def load_cached_vision_motion(
         if meta.get("source_sha256") != file_sha256(src_video):
             return None
 
-    return load_human_motion(motion_file), entry_dir
+    motion = load_human_motion(motion_file)
+    if require_current_preprocessing and motion.metadata.get("inference_padding") != SAM3DBODY_INPUT_PADDING:
+        return None
+    return motion, entry_dir
 
 
 def discover_videos(target: str | Path) -> list[Path]:
