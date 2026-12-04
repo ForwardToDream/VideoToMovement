@@ -4,7 +4,7 @@
 
 ## 视觉后端
 
-[SAM3DBody-cpp](backends/sam3dbody.py) 的视频输入保留整帧像素，居中补黑成正方形。输出 LAFAN1 BVH 对齐至 Z-up SMPL-24，经[后处理](postprocess.py)稳定深度并估计足部接触。RTMW3D 已废弃，历史 `motion.npz` 可继续读取。
+[SAM3DBody-cpp](backends/sam3dbody.py) 的视频输入保留整帧像素，以原帧长边为基准居中补黑成正方形。输出 LAFAN1 BVH 对齐至 Z-up SMPL-24，经[后处理](postprocess.py)稳定深度并估计足部接触。RTMW3D 已废弃，历史 `motion.npz` 可继续读取。
 
 ## 运行方式
 
