@@ -51,8 +51,14 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
     points = np.zeros((3, 24, 3), dtype=np.float32)
     seen_bvh = []
 
-    def extract_bvh(self, video, bvh):
+    def pad_video(video, destination, size):
         assert video == source
+        assert size == (20, 32)
+        destination.write_text("padded input")
+        return destination
+
+    def extract_bvh(self, video, bvh):
+        assert video.read_text() == "padded input"
         bvh.write_text("temporary BVH")
         seen_bvh.append(bvh)
 
@@ -60,14 +66,16 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
         assert path.read_text() == "temporary BVH"
         return points, 30.0, points[:, 0]
 
-    monkeypatch.setattr(runner, "probe_video", lambda _: SimpleNamespace(fps=30.0, width=32, height=32))
+    monkeypatch.setattr(runner, "probe_video", lambda _: SimpleNamespace(fps=30.0, width=20, height=32))
     monkeypatch.setattr(runner, "resample_video_to_fps", lambda src, *_args, **_kwargs: src)
+    monkeypatch.setattr(runner, "pad_video_to_square", pad_video)
     monkeypatch.setattr(runner.SAM3DBodyBackend, "extract_bvh", extract_bvh)
     monkeypatch.setattr(runner, "lafan_bvh_to_smpl24_zup", read_bvh)
     out = tmp_path / "output"
     artifacts = {}
     motion = extract_human_motion(source, None, out, export_bvh=False, render_preview=False, artifacts=artifacts)
     assert motion.metadata["backend"] == "sam3dbody"
+    assert motion.metadata["inference_padding"] == "black_square"
     assert motion.metadata["bvh_file"] is None
     assert (out / "motion.npz").is_file()
     assert artifacts == {"human_motion_npz": out / "motion.npz"}
