@@ -10,7 +10,7 @@ from typing import Iterable, Tuple
 import cv2
 import numpy as np
 
-from video_to_movement.common import HumanMotionData
+from video_to_movement.common import HumanMotionData, fit_frame
 
 # SMPL-24 skeleton bones (parent, child)
 _SMPL24_EDGES: Tuple[Tuple[int, int], ...] = (
@@ -55,7 +55,7 @@ def _draw_2d_panel(
                 color = (80, 255, 120) if k in (15, 17, 19) else ((255, 140, 80) if k in (16, 20, 22) else (0, 180, 255))
                 cv2.circle(canvas, p, 5, color, -1, cv2.LINE_AA)
 
-    panel = cv2.resize(canvas, out_wh, interpolation=cv2.INTER_AREA)
+    panel = fit_frame(canvas, out_wh)
     cv2.putText(
         panel,
         f"t={frame_idx / max(fps, 1e-3):.2f}s (f={frame_idx})",

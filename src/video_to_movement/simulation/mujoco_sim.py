@@ -18,7 +18,7 @@ import mujoco as mj
 import mujoco.viewer
 import numpy as np
 
-from video_to_movement.common import HumanMotionData, RobotTrajectoryData, require_joint_order
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData, fit_frame, require_joint_order
 
 
 @dataclass
@@ -436,6 +436,10 @@ def _resize_to_height(frame: np.ndarray, target_h: int) -> np.ndarray:
     return cv2.resize(frame, (new_w, target_h), interpolation=cv2.INTER_AREA)
 
 
+def _source_panel_size(height: int) -> tuple[int, int]:
+    return max(2, round(height * 16 / 9) // 2 * 2), height
+
+
 def render_side_by_side_comparison(
     source_video: str | Path,
     sim_video: str | Path,
@@ -461,6 +465,7 @@ def render_side_by_side_comparison(
     writer: Optional[cv2.VideoWriter] = None
     src_idx = -1
     src_frame: Optional[np.ndarray] = None
+    source_size = _source_panel_size(target_height)
 
     try:
         sim_idx = 0
@@ -478,7 +483,7 @@ def render_side_by_side_comparison(
                 src_idx += 1
 
             left = src_frame if src_frame is not None else np.zeros_like(sim_bgr)
-            left_rs = _resize_to_height(left, target_height)
+            left_rs = fit_frame(left, source_size)
             right_rs = _resize_to_height(sim_bgr, target_height)
             _draw_hud(left_rs, title_left, origin=(12, 28))
             _draw_hud(right_rs, title_right, origin=(12, 56))
@@ -633,6 +638,7 @@ def render_three_panel_comparison(
     )
     t_human = kpts3d.shape[0]
     mid_wh = (max(2, (target_height * 4 // 3) // 2 * 2), int(target_height))
+    source_size = _source_panel_size(target_height)
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -658,7 +664,7 @@ def render_three_panel_comparison(
 
             h_idx = min(t_human - 1, max(0, int(round(t_s * human_fps))))
             left = src_frame if src_frame is not None else np.zeros_like(sim_bgr)
-            left_rs = _resize_to_height(left, target_height)
+            left_rs = fit_frame(left, source_size)
             mid_rs = _render_human_3d_panel(
                 kpts3d[h_idx],
                 fc_arr[h_idx] if fc_arr is not None else None,

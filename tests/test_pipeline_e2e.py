@@ -240,6 +240,10 @@ def test_mujoco_video_render_and_side_by_side(tmp_path):
     cap = cv2.VideoCapture(str(cmp_mp4))
     assert cap.isOpened()
     assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 10
+    ok, frame = cap.read()
+    assert ok
+    assert np.max(frame[90:110, 4:40]) < 10
+    assert np.mean(frame[90:110, 90:120]) > 60
     cap.release()
 
     kpts = np.zeros((10, 24, 3), dtype=np.float32)
@@ -267,7 +271,10 @@ def test_mujoco_video_render_and_side_by_side(tmp_path):
     cap3 = cv2.VideoCapture(str(cmp3_mp4))
     assert cap3.isOpened()
     assert int(cap3.get(cv2.CAP_PROP_FRAME_COUNT)) == 10
-    assert int(cap3.get(cv2.CAP_PROP_FRAME_WIDTH)) > 300
+    ok, frame = cap3.read()
+    assert ok
+    assert np.max(frame[90:110, 4:40]) < 10
+    assert np.mean(frame[90:110, 90:120]) > 60
     cap3.release()
 
     vm = compute_vision_metrics(human_motion)

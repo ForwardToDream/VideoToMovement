@@ -13,6 +13,7 @@ from video_to_movement.vision.config import load_vision_config
 from video_to_movement.vision.io import load_human_motion, save_human_motion
 from video_to_movement.vision.preprocess import probe_video
 from video_to_movement.vision.runner import extract_human_motion
+from video_to_movement.vision.visualize import _draw_2d_panel
 
 
 def test_historical_human_motion_npz_roundtrip(tmp_path):
@@ -72,6 +73,20 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
     assert artifacts == {"human_motion_npz": out / "motion.npz"}
     assert not seen_bvh[0].exists()
     assert not (out / "motion_lafan1.bvh").exists()
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "left", "right", "top", "bottom"),
+    [(192, 108, 164, 316, 0, 270), (108, 192, 0, 480, 0, 270), (100, 240, 0, 480, 35, 235)],
+)
+def test_preview_preserves_ratio_with_centered_black_padding(height, width, left, right, top, bottom):
+    frame = np.full((height, width, 3), 100, dtype=np.uint8)
+    panel = _draw_2d_panel(frame, None, None, None, 0, 30.0)
+    assert panel.shape == (270, 480, 3)
+    # The timestamp occupies the first few rows.
+    expected = np.zeros_like(panel)
+    expected[top:bottom, left:right] = 100
+    np.testing.assert_array_equal(panel[35:], expected[35:])
 
 
 def test_probe_real_short_video_if_present():

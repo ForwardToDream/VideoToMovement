@@ -1,5 +1,6 @@
 """Common data schemas shared across vision, retargeting, optimization, and control."""
 
+from .frames import fit_frame
 from .grounding import (
     compute_local_floor_baseline,
     estimate_smpl24_flight_clearance,
@@ -24,6 +25,7 @@ __all__ = [
     "compute_local_floor_baseline",
     "estimate_smpl24_flight_clearance",
     "fit_floor_plane_heights",
+    "fit_frame",
     "load_human_motion",
     "load_robot_config",
     "load_robot_trajectory",
