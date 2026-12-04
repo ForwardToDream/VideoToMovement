@@ -1,17 +1,17 @@
 # Python / Build
-__pycache__/
+__pycache__/**
 *.py[cod]
 *$py.class
 *.so
-*.egg-info/
-dist/
-build/
-.eggs/
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
+**/*.egg-info/**
+dist/**
+build/**
+.eggs/**
+.venv/**
+venv/**
+.pytest_cache/**
+.mypy_cache/**
+.ruff_cache/**
 
 # Large media, datasets & checkpoints
 *.mp4
@@ -28,27 +28,24 @@ venv/
 *.bvh
 
 # Downloaded papers & source snapshots
-/reference/*
-!/reference/README.md
-!/reference/papers/
-/reference/papers/*
-!/reference/papers/README.md
-!/reference/third_party/
-/reference/third_party/*
-!/reference/third_party/README.md
+/reference/**
 
 # Local run archives and runtime assets
-/runs/
-/runtime/
-/experiments/logs/
-/data/human_motion/
-/data/retargeted_motion/
-/data/optimized_motion/
-/data/checkpoints/
-/data/vision_motions/*
-!/data/vision_motions/README.md
+/runs/**
+/runtime/**
+/experiments/logs/**
+/data/human_motion/**
+/data/retargeted_motion/**
+/data/optimized_motion/**
+/data/checkpoints/**
+/data/vision_motions/**
 
 # OS / IDE
 .DS_Store
-.vscode/
-.idea/
+.vscode/**
+.idea/**
+
+# Keep project guidance visible inside ignored trees
+!**/
+!README.md
+!AGENTS.md
