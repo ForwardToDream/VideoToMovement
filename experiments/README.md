@@ -1,14 +1,7 @@
-# 实验与指标
+# 实验
 
-[Roban S17 原地舞蹈](roban_s17_inplace_dance/pipeline.yaml) 定义基线配置。新增方案可在独立子目录中维护阶段配置引用、输入清单和评测定义。
+- [Roban S17 原地舞蹈](roban_s17_inplace_dance/pipeline.yaml)是正式流水线基线。
+- [重定向算法探索](retargeting_search/README.md)比较姿态保真度、流畅性与轨迹约束。
+- 本地历史实验位于 `motion_diagnosis/`、`motion_window_probe/` 和 `retarget_fidelity_validation/`。
 
-| 目标 | 指标 |
-| --- | --- |
-| 相似度 | MPJPE、PA-MPJPE、关节方向与末端位置误差 |
-| 流畅性 | Mean Squared Jerk、速度谱平滑度、加速度峰值 |
-| 稳定性 | CoM-ZMP 裕度、足底滑动量、跌倒率、关节与力矩越界率 |
-| 表现力 | 节拍对齐误差、动作幅度保持率、关键帧到位度 |
-
-在 SAM3DBody-cpp 产出的人体动作上，使用 [AIST 视频](../data/raw_videos/README.md) 对重定向、轨迹优化和控制器做消融。
-
-执行与归档见[流水线说明](../src/video_to_movement/pipeline/README.md)。
+实验目录保存方案、脚本和简要结论。完整运行产物归档到 `runs/<实验名>/`，运行依赖和构建缓存放在 `runtime/`。复用 [SAM3DBody-cpp 缓存](../data/vision_motions/README.md)和[评估指标](../src/video_to_movement/evaluation/README.md)。
