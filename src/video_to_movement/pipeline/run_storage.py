@@ -21,7 +21,12 @@ def reserve_run(root: Path, experiment: str, video: Path) -> Path:
         raise ValueError(f"Invalid experiment name: {experiment!r}")
     parent = root / experiment
     parent.mkdir(parents=True, exist_ok=True)
-    clip = re.sub(r"[^a-zA-Z0-9_-]+", "-", video.stem).strip("-")[:40] or "video"
+    raw_name = (
+        video.parent.name
+        if video.name == "motion.npz" and video.parent.name
+        else video.stem
+    )
+    clip = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_name).strip("-")[:40] or "video"
     time = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return Path(mkdtemp(prefix=f"{time}-{clip}-", dir=parent))
 

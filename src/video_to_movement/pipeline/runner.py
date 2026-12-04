@@ -1,4 +1,4 @@
-"""End-to-end orchestrator: RGB Dance Video -> Vision -> Retargeting -> Trajectory Opt -> Control/Sim -> Evaluation."""
+"""End-to-end orchestrator: RGB Dance Video / Cached Vision Motion -> Retargeting -> Trajectory Opt -> Control/Sim -> Evaluation."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import os
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
+from datetime import datetime, timezone
+import json
 from pathlib import Path
+import shutil
 from typing import Any, Dict
 
 import yaml
@@ -25,7 +28,19 @@ from video_to_movement.simulation import (
     run_physics_rollout,
 )
 from video_to_movement.trajectory_opt import load_robot_limits, optimize_trajectory
-from video_to_movement.vision import SAM3DBODY_BACKEND, extract_human_motion
+from video_to_movement.vision import (
+    DEFAULT_VISION_STORE,
+    SAM3DBODY_BACKEND,
+    discover_videos,
+    discover_vision_motions,
+    extract_human_motion,
+    load_cached_vision_motion,
+    load_human_motion,
+    read_vision_meta,
+    resolve_source_video_for_motion,
+    save_vision_cache_entry,
+    vision_entry_dir,
+)
 
 from .run_storage import (
     code_info,
@@ -39,40 +54,115 @@ from .run_storage import (
 DEFAULT_PIPELINE_CONFIG = Path("experiments/roban_s17_inplace_dance/pipeline.yaml")
 
 
+def _materialize_vision_artifacts(
+    src_motion: Path,
+    entry_dir: Path,
+    human_dir: Path,
+    artifacts: dict[str, Path],
+) -> None:
+    """Copy reusable vision entry files into run_dir/vision for self-contained archives."""
+    human_dir.mkdir(parents=True, exist_ok=True)
+    dst_motion = human_dir / "motion.npz"
+    if src_motion.resolve() != dst_motion.resolve():
+        shutil.copyfile(src_motion, dst_motion)
+    artifacts["human_motion_npz"] = dst_motion
+
+    for key, filename in (
+        ("human_motion_bvh", "motion_lafan1.bvh"),
+        ("vision_preview", "preview_2d3d.jpg"),
+    ):
+        src_file = entry_dir / filename
+        if src_file.is_file():
+            dst_file = human_dir / filename
+            if src_file.resolve() != dst_file.resolve():
+                shutil.copyfile(src_file, dst_file)
+            artifacts[key] = dst_file
+
+
+def _resolve_motion_input(motion_path: str | Path) -> Path:
+    src = Path(motion_path)
+    if src.is_dir():
+        candidate = src / "motion.npz"
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"Expected motion.npz inside directory: {src}")
+    if not src.is_file():
+        raise FileNotFoundError(f"Vision motion file not found: {src}")
+    return src
+
+
 def run_pipeline(
-    video_path: str | Path,
+    video_path: str | Path | None = None,
     pipeline_config_path: str | Path = DEFAULT_PIPELINE_CONFIG,
     render_video: bool = False,
     *,
+    motion_path: str | Path | None = None,
     runs_dir: str | Path | None = None,
     experiment: str | None = None,
+    vision_store: str | Path | None = DEFAULT_VISION_STORE,
+    refresh_vision: bool = False,
 ) -> Dict[str, Any]:
-    """Run the full pipeline into a new archive and return its report."""
-    src_video = Path(video_path)
+    """Run the full pipeline from video or cached motion.npz into a new archive."""
+    if (video_path is None) == (motion_path is None):
+        raise ValueError("Provide exactly one of video_path or motion_path.")
+
     config_path = Path(pipeline_config_path)
     config_content = config_path.read_bytes()
     raw_cfg = yaml.safe_load(config_content)["pipeline"]
     experiment_name = experiment if experiment is not None else raw_cfg["name"]
     archive_root = runs_dir if runs_dir is not None else raw_cfg.get("runs_dir", "runs")
-    source = source_info(src_video)
     code = code_info()
-    run_dir = reserve_run(Path(archive_root), experiment_name, src_video)
+
+    if motion_path is not None:
+        src_motion = _resolve_motion_input(motion_path)
+        meta = read_vision_meta(src_motion.parent)
+        backend_name = (
+            str(meta["backend"])
+            if meta and meta.get("backend")
+            else str((load_human_motion(src_motion).metadata or {}).get("backend", "unknown"))
+        )
+        run_dir = reserve_run(Path(archive_root), experiment_name, src_motion)
+        source = source_info(src_motion)
+        input_kind = "vision_motion"
+        src_video: Path | None = None
+    else:
+        assert video_path is not None
+        src_video = Path(video_path)
+        src_motion = None
+        backend_name = SAM3DBODY_BACKEND
+        run_dir = reserve_run(Path(archive_root), experiment_name, src_video)
+        source = source_info(src_video)
+        input_kind = "video"
+
     record = {
         "schema_version": 1,
         "run_id": run_dir.name,
         "experiment": experiment_name,
         "started_at": timestamp(),
         "status": "running",
+        "input_kind": input_kind,
         "input": source,
         "code": code,
         "render_video": render_video,
         "config": "config/pipeline.yaml",
-        "vision_backend": SAM3DBODY_BACKEND,
+        "vision_backend": backend_name,
     }
     save_manifest(run_dir, record)
     try:
         cfgs = snapshot_configs(run_dir, config_content, raw_cfg["configs"])
-        report = _run_stages(src_video, cfgs, run_dir, render_video)
+        store_path = Path(vision_store) if vision_store is not None else None
+        if src_motion is None and store_path == DEFAULT_VISION_STORE and not refresh_vision:
+            report = _run_stages(src_video, cfgs, run_dir, render_video)
+        else:
+            report = _run_stages(
+                src_video,
+                cfgs,
+                run_dir,
+                render_video,
+                motion_path=src_motion,
+                vision_store=store_path,
+                refresh_vision=refresh_vision,
+            )
         report.update(run_id=run_dir.name, experiment=experiment_name)
         save_evaluation_report(report, run_dir / "report.json")
     except BaseException as exc:
@@ -90,7 +180,14 @@ def run_pipeline(
 
 
 def _run_stages(
-    src_video: Path, cfgs: dict[str, Path], run_dir: Path, render_video: bool
+    src_video: Path | None,
+    cfgs: dict[str, Path],
+    run_dir: Path,
+    render_video: bool,
+    *,
+    motion_path: Path | None = None,
+    vision_store: Path | None = DEFAULT_VISION_STORE,
+    refresh_vision: bool = False,
 ) -> Dict[str, Any]:
     human_dir = run_dir / "vision"
     retarget_dir = run_dir / "retargeting"
@@ -99,16 +196,63 @@ def _run_stages(
     sim_dir.mkdir()
     artifacts: dict[str, Path] = {}
 
-    # 1. Vision extraction
-    human_motion = extract_human_motion(
-        video_path=src_video,
-        config_path=cfgs["vision"],
-        output_dir=human_dir,
-        export_bvh=True,
-        render_preview=True,
-        render_video=render_video,
-        artifacts=artifacts,
-    )
+    # 1. Vision extraction, reusable cache lookup, or direct motion.npz load
+    if motion_path is not None:
+        human_motion = load_human_motion(motion_path)
+        _materialize_vision_artifacts(motion_path, motion_path.parent, human_dir, artifacts)
+        resolved_video = resolve_source_video_for_motion(motion_path, human_motion)
+        compare_video_src = resolved_video
+        vision_source = {
+            "mode": "motion",
+            "backend": str((human_motion.metadata or {}).get("backend", "unknown")),
+            "entry_dir": str(motion_path.parent),
+            "motion_path": str(motion_path),
+        }
+    else:
+        assert src_video is not None
+        compare_video_src = src_video
+        cached = None
+        if vision_store is not None and not refresh_vision:
+            cached = load_cached_vision_motion(
+                src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store
+            )
+        if cached is not None:
+            human_motion, entry_dir = cached
+            _materialize_vision_artifacts(entry_dir / "motion.npz", entry_dir, human_dir, artifacts)
+            vision_source = {
+                "mode": "cache",
+                "backend": SAM3DBODY_BACKEND,
+                "entry_dir": str(entry_dir),
+            }
+        else:
+            human_motion = extract_human_motion(
+                video_path=src_video,
+                config_path=cfgs["vision"],
+                output_dir=human_dir,
+                export_bvh=True,
+                render_preview=True,
+                render_video=render_video,
+                artifacts=artifacts,
+            )
+            cache_entry: str | None = None
+            if vision_store is not None and src_video.is_file():
+                entry_dir = vision_entry_dir(
+                    src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store
+                )
+                save_vision_cache_entry(
+                    entry_dir=entry_dir,
+                    video_path=src_video,
+                    motion=human_motion,
+                    bvh_path=artifacts.get("human_motion_bvh"),
+                    preview_path=artifacts.get("vision_preview"),
+                    backend=SAM3DBODY_BACKEND,
+                )
+                cache_entry = str(entry_dir)
+            vision_source = {
+                "mode": "extract",
+                "backend": SAM3DBODY_BACKEND,
+                "entry_dir": cache_entry,
+            }
 
     # 2. Human-to-robot retargeting
     retargeted_traj = retarget_human_motion(
@@ -156,9 +300,9 @@ def _run_stages(
         camera_distance=ctrl_cfg.camera_distance,
     )
     compare_video_path = None
-    if render_video and kin_sim.video_path is not None and src_video.is_file():
+    if render_video and kin_sim.video_path is not None and compare_video_src is not None and compare_video_src.is_file():
         compare_video_path = render_three_panel_comparison(
-            source_video=src_video,
+            source_video=compare_video_src,
             human_motion=human_motion,
             sim_video=kin_sim.video_path,
             out_path=sim_dir / "compare_kinematic.mp4",
@@ -216,7 +360,8 @@ def _run_stages(
     if missing_outputs:
         raise RuntimeError(f"Missing stage outputs: {', '.join(missing_outputs)}")
     return {
-        "video": str(src_video),
+        "video": str(compare_video_src) if compare_video_src is not None else None,
+        "vision_source": vision_source,
         "robot": ctrl_cfg.robot,
         "outputs": {
             key: path.relative_to(run_dir).as_posix() if path is not None else None
@@ -236,3 +381,101 @@ def _run_stages(
             "control_dt_s": ctrl_cfg.control_dt,
         },
     }
+
+
+def run_pipeline_batch(
+    *,
+    video_target: str | Path | None = None,
+    motion_target: str | Path | None = None,
+    vision_backend: str | None = None,
+    pipeline_config_path: str | Path = DEFAULT_PIPELINE_CONFIG,
+    render_video: bool = False,
+    runs_dir: str | Path | None = None,
+    experiment: str | None = None,
+    vision_store: str | Path | None = DEFAULT_VISION_STORE,
+    refresh_vision: bool = False,
+    continue_on_error: bool = True,
+) -> Dict[str, Any]:
+    """Run downstream (or cached full) pipeline over a directory of videos or motion.npz files."""
+    if (video_target is None) == (motion_target is None):
+        raise ValueError("Provide exactly one of video_target or motion_target.")
+
+    config_path = Path(pipeline_config_path)
+    raw_cfg = yaml.safe_load(config_path.read_bytes())["pipeline"]
+    experiment_name = experiment if experiment is not None else raw_cfg["name"]
+    archive_root = Path(runs_dir if runs_dir is not None else raw_cfg.get("runs_dir", "runs"))
+
+    if motion_target is not None:
+        items = discover_vision_motions(motion_target, backend=vision_backend)
+        if not items:
+            raise ValueError(f"No motion.npz files found under {motion_target}")
+        mode = "motion"
+    else:
+        assert video_target is not None
+        items = discover_videos(video_target)
+        if not items:
+            raise ValueError(f"No videos found under {video_target}")
+        mode = "video"
+
+    results: list[dict[str, Any]] = []
+    for item in items:
+        clip = item.parent.name if item.name == "motion.npz" else item.stem
+        try:
+            report = run_pipeline(
+                video_path=item if mode == "video" else None,
+                motion_path=item if mode == "motion" else None,
+                pipeline_config_path=config_path,
+                render_video=render_video,
+                runs_dir=archive_root,
+                experiment=experiment_name,
+                vision_store=vision_store,
+                refresh_vision=refresh_vision,
+            )
+            pc = report.get("physical_constraints", {})
+            om = report.get("optimization_metrics", {})
+            results.append(
+                {
+                    "clip": clip,
+                    "status": "succeeded",
+                    "run_id": report["run_id"],
+                    "run_dir": report["run_dir"],
+                    "vision_source": report.get("vision_source"),
+                    "physical_feasibility": report.get("physical_feasibility"),
+                    "grounded_foot_float_median_mm": pc.get("grounded_foot_float_median_mm"),
+                    "ground_penetration_frame_rate": pc.get("ground_penetration_frame_rate"),
+                    "self_collision_frame_rate": pc.get("self_collision_frame_rate"),
+                    "acc_limit_violation_rate": pc.get("acc_limit_violation_rate"),
+                    "rms_jerk_rad_s3": om.get("rms_jerk_rad_s3"),
+                }
+            )
+        except BaseException as exc:
+            if not continue_on_error:
+                raise
+            results.append(
+                {
+                    "clip": clip,
+                    "status": "failed",
+                    "input": str(item),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+
+    summary = {
+        "schema_version": 1,
+        "experiment": experiment_name,
+        "mode": mode,
+        "vision_backend_filter": vision_backend,
+        "total": len(results),
+        "succeeded": sum(1 for r in results if r["status"] == "succeeded"),
+        "failed": sum(1 for r in results if r["status"] == "failed"),
+        "created_at": timestamp(),
+        "runs": results,
+    }
+    exp_dir = archive_root / experiment_name
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    summary_path = exp_dir / f"batch-{ts}.json"
+    tmp_path = summary_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_path.replace(summary_path)
+    return {**summary, "summary_path": str(summary_path)}

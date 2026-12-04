@@ -341,3 +341,76 @@ def test_flight_clearance_separates_jumps_flips_from_single_leg_and_tilt_drift()
     assert int(np.sum(a_drift)) == 0
     assert float(np.max(c_drift)) == 0.0
     assert float(np.mean(fc_drift > 0.5)) > 0.90
+
+
+def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch):
+    """Verify vision cache layout, SHA-256 invalidation, discovery, and batch skipping."""
+    from video_to_movement.vision import (
+        discover_videos,
+        discover_vision_motions,
+        extract_vision_batch,
+        load_cached_vision_motion,
+        runner,
+        save_vision_cache_entry,
+        vision_entry_dir,
+    )
+
+    raw_dir = tmp_path / "raw_videos"
+    store_dir = tmp_path / "vision_motions"
+    short_dir = raw_dir / "short"
+    short_dir.mkdir(parents=True)
+    vid_a = short_dir / "pop-short.mp4"
+    vid_b = short_dir / "lock-short.mp4"
+    vid_ext = tmp_path / "outside.mp4"
+    vid_a.write_bytes(b"pop-bytes-v1")
+    vid_b.write_bytes(b"lock-bytes-v1")
+    vid_ext.write_bytes(b"ext-bytes")
+
+    mirrored = vision_entry_dir(vid_a, backend="sam3dbody", store_root=store_dir, raw_videos_root=raw_dir)
+    assert mirrored == store_dir / "sam3dbody" / "short" / "pop-short"
+    ext_dir = vision_entry_dir(vid_ext, backend="gvhmr", store_root=store_dir, raw_videos_root=raw_dir)
+    assert ext_dir.parent == store_dir / "gvhmr" / "custom"
+
+    motion = HumanMotionData(
+        fps=30.0,
+        model_type="smpl",
+        root_transl=np.zeros((5, 3), dtype=np.float32),
+        global_orient=np.zeros((5, 3), dtype=np.float32),
+        body_pose=np.zeros((5, 63), dtype=np.float32),
+        foot_contact=np.ones((5, 2), dtype=np.float32),
+        keypoints_3d=np.zeros((5, 24, 3), dtype=np.float32),
+        metadata={"backend": "sam3dbody"},
+    )
+    save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
+    hit = load_cached_vision_motion(vid_a, backend="sam3dbody", store_root=store_dir, raw_videos_root=raw_dir)
+    assert hit is not None and hit[1] == mirrored
+
+    # Modifying source video invalidates SHA-256 cache hit
+    vid_a.write_bytes(b"pop-bytes-v2-modified")
+    assert load_cached_vision_motion(vid_a, backend="sam3dbody", store_root=store_dir, raw_videos_root=raw_dir) is None
+
+    # Save another backend entry to verify backend filtering
+    save_vision_cache_entry(ext_dir, vid_ext, HumanMotionData(**{**motion.__dict__, "metadata": {"backend": "gvhmr"}}), backend="gvhmr")
+    assert len(discover_videos(short_dir)) == 2
+    assert len(discover_vision_motions(store_dir)) == 2
+    assert discover_vision_motions(store_dir, backend="gvhmr") == [ext_dir / "motion.npz"]
+
+    # Reset vid_a cache cleanly and test extract_vision_batch skips valid hit unless force=True
+    save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
+    calls = []
+
+    def fake_extract(video_path, config_path=None, output_dir=None, export_bvh=True, render_preview=True, render_video=False, *, artifacts=None):
+        calls.append(Path(video_path).name)
+        save_vision_cache_entry(output_dir, video_path, motion, backend="sam3dbody")
+        if artifacts is not None:
+            artifacts["human_motion_npz"] = Path(output_dir) / "motion.npz"
+        return motion
+
+    monkeypatch.setattr(runner, "extract_human_motion", fake_extract)
+    res1 = extract_vision_batch(short_dir, store_root=store_dir, raw_videos_root=raw_dir)
+    assert [r["status"] for r in res1] == ["extracted", "cached"]
+    assert calls == ["lock-short.mp4"]
+
+    res2 = extract_vision_batch(short_dir, store_root=store_dir, raw_videos_root=raw_dir, force=True)
+    assert [r["status"] for r in res2] == ["extracted", "extracted"]
+    assert calls == ["lock-short.mp4", "lock-short.mp4", "pop-short.mp4"]

@@ -15,6 +15,14 @@ from .io import save_human_motion
 from .postprocess import stabilize_smpl24_zup
 from .preprocess import probe_video, resample_video_to_fps
 from .skeleton import SMPL_24_JOINT_NAMES, compute_smpl24_orientations
+from .store import (
+    DEFAULT_RAW_VIDEOS_DIR,
+    DEFAULT_VISION_STORE,
+    discover_videos,
+    load_cached_vision_motion,
+    save_vision_cache_entry,
+    vision_entry_dir,
+)
 from .visualize import render_preview_sheet, render_preview_video
 
 DEFAULT_CONFIG_PATH = Path("config/robots/roban_s17/vision.yaml")
@@ -107,3 +115,91 @@ def extract_human_motion(
     if artifacts is not None:
         artifacts.update(written)
     return motion
+
+
+def extract_vision_batch(
+    video_target: str | Path | list[str | Path],
+    config_path: str | Path | None = DEFAULT_CONFIG_PATH,
+    store_root: str | Path = DEFAULT_VISION_STORE,
+    raw_videos_root: str | Path = DEFAULT_RAW_VIDEOS_DIR,
+    *,
+    force: bool = False,
+    export_bvh: bool = True,
+    render_preview: bool = True,
+    render_video: bool = False,
+    continue_on_error: bool = True,
+) -> list[dict[str, str]]:
+    """Batch-extract videos into the reusable vision cache, skipping valid hits unless force=True."""
+    targets = video_target if isinstance(video_target, list) else [video_target]
+    videos: list[Path] = []
+    for target in targets:
+        videos.extend(discover_videos(target))
+    if not videos:
+        raise ValueError("No videos found to extract.")
+
+    results: list[dict[str, str]] = []
+    for video in videos:
+        entry_dir = vision_entry_dir(
+            video_path=video,
+            backend=SAM3DBODY_BACKEND,
+            store_root=store_root,
+            raw_videos_root=raw_videos_root,
+        )
+        if not force:
+            cached = load_cached_vision_motion(
+                video_path=video,
+                backend=SAM3DBODY_BACKEND,
+                store_root=store_root,
+                raw_videos_root=raw_videos_root,
+            )
+            if cached is not None:
+                results.append(
+                    {
+                        "video": str(video),
+                        "entry_dir": str(entry_dir),
+                        "motion_npz": str(entry_dir / "motion.npz"),
+                        "status": "cached",
+                    }
+                )
+                continue
+
+        try:
+            written: dict[str, Path] = {}
+            motion = extract_human_motion(
+                video_path=video,
+                config_path=config_path,
+                output_dir=entry_dir,
+                export_bvh=export_bvh,
+                render_preview=render_preview,
+                render_video=render_video,
+                artifacts=written,
+            )
+            save_vision_cache_entry(
+                entry_dir=entry_dir,
+                video_path=video,
+                motion=motion,
+                bvh_path=written.get("human_motion_bvh"),
+                preview_path=written.get("vision_preview"),
+                backend=SAM3DBODY_BACKEND,
+            )
+            results.append(
+                {
+                    "video": str(video),
+                    "entry_dir": str(entry_dir),
+                    "motion_npz": str(entry_dir / "motion.npz"),
+                    "status": "extracted",
+                }
+            )
+        except BaseException as exc:
+            if not continue_on_error:
+                raise
+            results.append(
+                {
+                    "video": str(video),
+                    "entry_dir": str(entry_dir),
+                    "motion_npz": "",
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    return results
