@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 
 import yaml
 
-from video_to_movement.common import load_robot_config
+from video_to_movement.common import PoseLandmarks, load_robot_config
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ class RobotSpec:
     actuator_order: List[str]
     xml_to_actuator_indices: List[int]
     default_standing_dof_pos: Dict[str, float] = field(default_factory=dict)
+    pose_landmarks: PoseLandmarks | None = None
 
     @property
     def pos_limits_rad(self) -> Tuple[List[float], List[float]]:
@@ -138,6 +139,7 @@ def load_robot_spec(path: str | Path) -> RobotSpec:
         actuator_order=robot.actuator_order,
         xml_to_actuator_indices=robot.xml_to_actuator_indices,
         default_standing_dof_pos=robot.default_standing_dof_pos,
+        pose_landmarks=robot.pose_landmarks,
     )
 
 

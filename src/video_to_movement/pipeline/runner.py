@@ -28,7 +28,11 @@ from video_to_movement.simulation import (
     run_kinematic_playback,
     run_physics_rollout,
 )
-from video_to_movement.trajectory_opt import load_robot_limits, optimize_trajectory
+from video_to_movement.trajectory_opt import (
+    load_robot_limits,
+    load_trajectory_opt_config,
+    optimize_trajectory,
+)
 from video_to_movement.vision import (
     DEFAULT_VISION_STORE,
     SAM3DBODY_BACKEND,
@@ -256,6 +260,7 @@ def _run_stages(
             }
 
     # 2. Human-to-robot retargeting
+    optimize_velocities = load_trajectory_opt_config(cfgs["trajectory_opt"]).enforce_velocity_limits
     retargeted_traj = retarget_human_motion(
         motion=human_motion,
         robot_config_path=cfgs["robot"],
@@ -263,6 +268,7 @@ def _run_stages(
         output_dir=retarget_dir,
         export_csv=True,
         artifacts=artifacts,
+        defer_arm_velocity_limits=optimize_velocities,
     )
 
     # 3. Rhythm-preserving trajectory optimization

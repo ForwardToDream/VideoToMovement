@@ -22,11 +22,14 @@ def retarget_human_motion(
     export_csv: bool = True,
     *,
     artifacts: dict[str, Path] | None = None,
+    defer_arm_velocity_limits: bool = False,
 ) -> RobotTrajectoryData:
-    """Retarget HumanMotionData onto target humanoid robot and optionally save PKL/CSV."""
+    """Retarget and optionally save PKL/CSV. Defer arm speed limits only before constrained optimization."""
     robot_spec = load_robot_spec(robot_config_path)
     cfg = load_retargeting_config(retarget_config_path)
-    retargeter = MinkHumanRetargeter(robot_spec=robot_spec, cfg=cfg)
+    retargeter = MinkHumanRetargeter(
+        robot_spec=robot_spec, cfg=cfg, defer_arm_velocity_limits=defer_arm_velocity_limits,
+    )
     traj = retargeter.retarget(motion)
 
     if output_dir is not None:

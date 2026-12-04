@@ -12,6 +12,7 @@ import yaml
 from video_to_movement.common import load_robot_config, save_human_motion
 from video_to_movement.common.schemas import HumanMotionData
 from video_to_movement.control import load_control_config
+from video_to_movement.evaluation import compute_motion_fidelity
 from video_to_movement.pipeline import runner
 from video_to_movement.retargeting import (
     export_leju_gmr_csv,
@@ -172,6 +173,38 @@ def test_mink_retargeter_arm_extension_through_singularity_is_continuous(tmp_pat
     assert max_step <= cfg.max_joint_vel_rad_s / motion.fps + 0.05
     step_delta = np.max(np.abs(np.diff(traj.dof_pos[:, 13:17], axis=0)))
     assert step_delta < 0.35
+
+
+def test_mink_retargeter_preserves_bilateral_foot_pitch_changes():
+    motion = _make_synthetic_smpl24_motion(t_len=25)
+    points = motion.keypoints_3d
+    for ankle, toe, direction in ((7, 10, 1), (8, 11, -1)):
+        pitch = direction * np.linspace(-0.30, 0.23, len(points))
+        points[:, toe, 0] = points[:, ankle, 0] + 0.15 * np.cos(pitch)
+        points[:, toe, 2] = points[:, ankle, 2] + 0.15 * np.sin(pitch)
+
+    traj = retarget_human_motion(motion)
+    robot_config = Path("config/robots/roban_s17/robot_roban_s17.yaml")
+    scores = compute_motion_fidelity(motion, traj, traj, robot_config)["retargeted"]
+    for side in ("left", "right"):
+        assert scores[side]["foot_pitch_change_error_deg"]["mean"] < 3.0
+
+
+@pytest.mark.parametrize(
+    ("shoulder", "elbow", "wrist", "side", "sign"),
+    ((16, 18, 20, "left", 1), (17, 19, 21, "right", -1)),
+)
+def test_mink_retargeter_starts_with_arm_already_elevated(shoulder, elbow, wrist, side, sign):
+    motion = _make_synthetic_smpl24_motion(t_len=1)
+    y = motion.keypoints_3d[0, shoulder, 1]
+    motion.keypoints_3d[:, elbow] = [0.02, y + sign * 0.18, 1.58]
+    motion.keypoints_3d[:, wrist] = [0.12, y + sign * 0.06, 1.78]
+
+    traj = retarget_human_motion(motion)
+    robot_config = Path("config/robots/roban_s17/robot_roban_s17.yaml")
+    scores = compute_motion_fidelity(motion, traj, traj, robot_config)["retargeted"]
+    assert scores[side]["forearm_direction_error_deg"]["mean"] < 10.0
+    assert scores["torso_up_error_deg"]["mean"] < 5.0
 
 
 def test_mink_retargeter_enforces_min_knee_and_self_collision_avoidance():

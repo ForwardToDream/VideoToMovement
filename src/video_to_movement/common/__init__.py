@@ -6,7 +6,7 @@ from .grounding import (
     fit_floor_plane_heights,
 )
 from .motion_io import load_human_motion, save_human_motion, validate_human_motion
-from .robot_config import RobotConfig, load_robot_config
+from .robot_config import PoseLandmarks, RobotConfig, load_robot_config
 from .schemas import HumanMotionData, RobotTrajectoryData, require_joint_order
 from .trajectory_io import (
     load_robot_trajectory,
@@ -18,6 +18,7 @@ from .trajectory_io import (
 
 __all__ = [
     "HumanMotionData",
+    "PoseLandmarks",
     "RobotConfig",
     "RobotTrajectoryData",
     "compute_local_floor_baseline",

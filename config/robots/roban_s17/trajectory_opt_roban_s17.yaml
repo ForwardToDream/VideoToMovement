@@ -9,7 +9,7 @@ trajectory_opt:
   bspline:
     degree: 5  # C3 continuity (continuous pos, vel, acc, jerk)
     knot_interval_s: 0.06  # ~3 frames at 50Hz
-    dof_cutoff_hz: 3.5
+    dof_cutoff_hz: 3.0
     root_pos_cutoff_hz: 2.5
     root_rot_cutoff_hz: 3.0
     solver: "scipy_slsqp"  # or "casadi_ipopt" for nonlinear CoM/contact constraints
