@@ -15,27 +15,28 @@ control:
   pd_controller:
     enable_gravity_compensation: false
     gains_by_joint:
-      waist_yaw_joint: {kp: 80.0, kd: 3.0}
-      leg_l1_joint: {kp: 150.0, kd: 5.0}
-      leg_l2_joint: {kp: 150.0, kd: 5.0}
-      leg_l3_joint: {kp: 80.0, kd: 3.0}
-      leg_l4_joint: {kp: 150.0, kd: 5.0}
-      leg_l5_joint: {kp: 70.0, kd: 2.5}
-      leg_l6_joint: {kp: 60.0, kd: 2.5}
-      leg_r1_joint: {kp: 150.0, kd: 5.0}
-      leg_r2_joint: {kp: 150.0, kd: 5.0}
-      leg_r3_joint: {kp: 80.0, kd: 3.0}
-      leg_r4_joint: {kp: 150.0, kd: 5.0}
-      leg_r5_joint: {kp: 70.0, kd: 2.5}
-      leg_r6_joint: {kp: 60.0, kd: 2.5}
-      zarm_l1_joint: {kp: 35.0, kd: 1.5}
-      zarm_l2_joint: {kp: 40.0, kd: 1.5}
+      # Explicit-Euler-safe damping (kd * sim_dt / M_jj <= 0.60 at 500 Hz) preventing 250 Hz ankle ringing.
+      waist_yaw_joint: {kp: 80.0, kd: 5.0}
+      leg_l1_joint: {kp: 150.0, kd: 7.0}
+      leg_l2_joint: {kp: 150.0, kd: 7.0}
+      leg_l3_joint: {kp: 80.0, kd: 2.5}
+      leg_l4_joint: {kp: 150.0, kd: 7.0}
+      leg_l5_joint: {kp: 70.0, kd: 1.5}
+      leg_l6_joint: {kp: 60.0, kd: 1.0}
+      leg_r1_joint: {kp: 150.0, kd: 7.0}
+      leg_r2_joint: {kp: 150.0, kd: 7.0}
+      leg_r3_joint: {kp: 80.0, kd: 2.5}
+      leg_r4_joint: {kp: 150.0, kd: 7.0}
+      leg_r5_joint: {kp: 70.0, kd: 1.5}
+      leg_r6_joint: {kp: 60.0, kd: 1.0}
+      zarm_l1_joint: {kp: 35.0, kd: 1.8}
+      zarm_l2_joint: {kp: 40.0, kd: 1.8}
       zarm_l3_joint: {kp: 30.0, kd: 1.2}
-      zarm_l4_joint: {kp: 30.0, kd: 1.2}
-      zarm_r1_joint: {kp: 35.0, kd: 1.5}
-      zarm_r2_joint: {kp: 40.0, kd: 1.5}
+      zarm_l4_joint: {kp: 30.0, kd: 1.4}
+      zarm_r1_joint: {kp: 35.0, kd: 1.8}
+      zarm_r2_joint: {kp: 40.0, kd: 1.8}
       zarm_r3_joint: {kp: 30.0, kd: 1.2}
-      zarm_r4_joint: {kp: 30.0, kd: 1.2}
+      zarm_r4_joint: {kp: 30.0, kd: 1.4}
 
   # Stage 2 model-based control: TSID / Whole-Body Control QP
   wbc_tsid:
@@ -71,6 +72,7 @@ control:
     actor_obs: "proprio"
     history_length: 4
     horizon: 16
+    iterations: 8001
     model_size: "medium"
     num_envs: 512
     solver_iters: 25
@@ -95,16 +97,16 @@ control:
       - "zarm_r2_link"
       - "zarm_r4_link"
       - "hand_r_link"
-    # Differentiable world-model + simulator reward shaping: balance + expressive pose fidelity + smoothness
+    # Differentiable world-model + simulator reward shaping (tuned Pareto optimum: zero-fall + fidelity + smooth)
     reward_terms:
-      motion_global_root_pos: {weight: 1.0, std: 0.22}
-      motion_global_root_ori: {weight: 1.0, std: 0.45}
-      motion_body_pos: {weight: 2.5, std: 0.18}
-      motion_body_ori: {weight: 2.0, std: 0.80}
-      motion_body_lin_vel: {weight: 1.0, std: 1.0}
-      motion_body_ang_vel: {weight: 1.0, std: 3.14}
-      action_rate_l2: {weight: -0.15}
-      joint_limit: {weight: -2.0}
+      motion_global_root_pos: {weight: 1.5, std: 0.18}
+      motion_global_root_ori: {weight: 1.4, std: 0.38}
+      motion_body_pos: {weight: 3.0, std: 0.16}
+      motion_body_ori: {weight: 2.2, std: 0.72}
+      motion_body_lin_vel: {weight: 1.5, std: 0.50}
+      motion_body_ang_vel: {weight: 1.5, std: 1.50}
+      action_rate_l2: {weight: -1.4}
+      joint_limit: {weight: -2.5}
     # Formal physical execution quality gates (fall is hard accident failure; others mark degraded)
     execution_quality:
       max_dof_tracking_rmse_rad: 0.35

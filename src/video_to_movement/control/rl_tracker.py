@@ -161,6 +161,11 @@ class RLMotionTrackingController:
     def control_freq_hz(self) -> float:
         return self.meta.control_freq_hz
 
+    @property
+    def last_action(self) -> np.ndarray:
+        """Return a copy of the most recent raw 50 Hz policy action in XML joint order."""
+        return self._last_action.copy()
+
     def reset(self, traj: RobotTrajectoryData) -> None:
         """Bind a reference RobotTrajectoryData and reset policy state/history."""
         require_joint_order(traj, self.meta.joint_names)

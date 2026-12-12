@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -32,12 +33,19 @@ def main() -> None:
     p_train.add_argument("--out", type=Path, required=True, help="Output run directory.")
     p_train.add_argument("--robot-config", type=Path, default=DEFAULT_ROBOT_CONFIG)
     p_train.add_argument("--control-config", type=Path, default=DEFAULT_CONTROL_CONFIG)
-    p_train.add_argument("--iterations", type=int, default=4001)
+    p_train.add_argument("--iterations", type=int, default=None)
     p_train.add_argument("--num-envs", type=int, default=None)
-    p_train.add_argument("--horizon", type=int, choices=(8, 16, 32), default=None)
+    p_train.add_argument("--horizon", type=int, default=None)
     p_train.add_argument("--actor-obs", choices=("proprio", "rep_state"), default=None)
     p_train.add_argument("--history-length", type=int, default=None)
     p_train.add_argument("--model-size", choices=tuple(MODEL_PRESETS), default=None)
+    p_train.add_argument("--action-rate-weight", type=float, default=None)
+    p_train.add_argument(
+        "--exclude-clips",
+        nargs="*",
+        default=(),
+        help="Optional clip names to exclude from training split.",
+    )
     p_train.add_argument("--log-interval", type=int, default=250)
     p_train.add_argument("--seed", type=int, default=42)
     p_train.add_argument("--holdout-every", type=int, default=4)
@@ -58,9 +66,19 @@ def main() -> None:
     ctrl_cfg = load_control_config(args.control_config, args.robot_config)
 
     if args.command == "train":
+        if args.action_rate_weight is not None:
+            rewards = {k: dict(v) for k, v in ctrl_cfg.rl_tracker.reward_terms.items()}
+            rewards["action_rate_l2"] = {"weight": float(args.action_rate_weight)}
+            ctrl_cfg.rl_tracker = replace(ctrl_cfg.rl_tracker, reward_terms=rewards)
         entries, fingerprint = load_motion_dataset_from_batch(
             args.batch, ctrl_cfg, robot_cfg, holdout_every=args.holdout_every
         )
+        excluded = set(args.exclude_clips)
+        if excluded:
+            entries = [
+                replace(e, split="excluded") if (e.split == "train" and e.name in excluded) else e
+                for e in entries
+            ]
         tcfg = SuperMimicTrainConfig(
             iterations=args.iterations,
             num_envs=args.num_envs,

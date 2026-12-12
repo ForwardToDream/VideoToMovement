@@ -48,7 +48,7 @@ MODEL_PRESETS: Dict[str, Dict[str, Tuple[int, ...]]] = {
 class SuperMimicTrainConfig:
     """Hyperparameters for one SuperMimic GenCoord GPU training run."""
 
-    iterations: int = 4001
+    iterations: int | None = None
     num_envs: int | None = None
     horizon: int | None = None
     actor_obs: str | None = None
@@ -238,6 +238,39 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
     ET.SubElement(sensor, "gyro", name="imu_ang_vel", site="base_imu")
     ET.SubElement(sensor, "velocimeter", name="imu_lin_vel", site="base_imu")
     return mj.MjSpec.from_string(ET.tostring(xml, encoding="unicode"))
+
+
+def check_explicit_pd_stability(
+    ctrl_cfg: ControlConfig,
+    robot_cfg: RobotConfig,
+    *,
+    hard_limit_ratio: float = 1.0,
+) -> Dict[str, float]:
+    """Check 500 Hz explicit-Euler damping stability ratio (kd * sim_dt / M_jj) per joint.
+
+    GPU mjlab uses implicit damping while CPU rollout applies explicit PD torques; ratios
+    above 1.0 trigger 250 Hz Nyquist oscillation on low-inertia joints (e.g. ankles).
+    """
+    model = mj.MjModel.from_xml_path(str(ctrl_cfg.mjcf_xml))
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    mass = np.zeros((model.nv, model.nv), dtype=np.float64)
+    mj.mj_fullM(model, data, mass)
+    ratios: Dict[str, float] = {}
+    unstable: List[str] = []
+    for i, name in enumerate(robot_cfg.xml_order):
+        m_jj = float(mass[6 + i, 6 + i])
+        ratio = float(ctrl_cfg.kd_xml[i] * ctrl_cfg.sim_dt / max(m_jj, 1e-8))
+        ratios[name] = ratio
+        if ratio > hard_limit_ratio:
+            unstable.append(f"{name} (ratio={ratio:.2f}, kd={ctrl_cfg.kd_xml[i]:.2f}, M={m_jj:.4f})")
+    if unstable:
+        raise ValueError(
+            "Explicit PD damping exceeds stability limit kd*sim_dt/M_jj <= "
+            f"{hard_limit_ratio:.2f} (causes GPU->CPU 250 Hz oscillation): "
+            + ", ".join(unstable)
+        )
+    return ratios
 
 
 def compute_rl_action_scale(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) -> Dict[str, float]:
@@ -480,9 +513,11 @@ def train_supermimic_policy(
     from supermimic.scripts.train_utils import create_env, setup_device
 
     tcfg = train_cfg or SuperMimicTrainConfig()
-    if tcfg.iterations < 11:
-        raise ValueError("iterations must be at least 11 for replay warmup and update")
     rl = ctrl_cfg.rl_tracker
+    iterations = int(tcfg.iterations if tcfg.iterations is not None else rl.iterations)
+    if iterations < 11:
+        raise ValueError("iterations must be at least 11 for replay warmup and update")
+    explicit_pd_ratios = check_explicit_pd_stability(ctrl_cfg, robot_cfg)
     actor_obs = tcfg.actor_obs or rl.actor_obs
     history_length = (
         tcfg.history_length
@@ -514,8 +549,8 @@ def train_supermimic_policy(
 
     preset = MODEL_PRESETS[model_size]
     runner_cfg = SuperMimicRunnerCfg(
-        max_iterations=int(tcfg.iterations),
-        save_interval=int(tcfg.iterations) - 1,
+        max_iterations=iterations,
+        save_interval=iterations - 1,
         log_interval=int(tcfg.log_interval),
         actor_obs=actor_obs,
         history_length=int(history_length),
@@ -539,8 +574,17 @@ def train_supermimic_policy(
         "batch": str(batch_path) if batch_path is not None else None,
         "fingerprint": fingerprint,
         "split": {e.name: e.split for e in entries},
+        "train_clips_s": {
+            e.name: round((len(e.trajectory.root_pos) - 1) / float(e.trajectory.fps), 2)
+            for e in entries
+            if e.split == "train"
+        },
         "runner_cfg": asdict(runner_cfg),
         "action_scale": action_scale,
+        "kp_xml": [float(x) for x in ctrl_cfg.kp_xml],
+        "kd_xml": [float(x) for x in ctrl_cfg.kd_xml],
+        "explicit_pd_ratios": {k: round(v, 4) for k, v in explicit_pd_ratios.items()},
+        "reward_terms": {k: dict(v) for k, v in rl.reward_terms.items()},
         "solver_iters": int(rl.solver_iters),
         "solver_ls_iters": int(rl.solver_ls_iters),
         "num_envs": int(num_envs),
@@ -591,8 +635,8 @@ def train_supermimic_policy(
         installed = {"onnx": str(dst_onnx), "meta": str(dst_meta)}
 
     summary: Dict[str, object] = {
-        "iterations": int(tcfg.iterations),
-        "transitions": int(tcfg.iterations) * int(num_envs),
+        "iterations": iterations,
+        "transitions": iterations * int(num_envs),
         "peak_torch_bytes": int(torch.cuda.max_memory_allocated())
         if torch.cuda.is_available()
         else 0,

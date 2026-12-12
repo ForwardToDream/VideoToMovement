@@ -15,6 +15,7 @@ from video_to_movement.control import (
     RLMotionTrackingController,
     RLPolicyMeta,
     build_training_mjcf_spec,
+    check_explicit_pd_stability,
     compute_rl_action_scale,
     export_trajectories_for_supermimic,
     install_rl_checkpoint,
@@ -222,9 +223,23 @@ def test_rl_tracker_config_and_clean_mjcf_spec_and_export(tmp_path):
     assert {"hand_l_link", "hand_r_link", "toe_l6_front", "toe_r6_front"}.issubset(
         set(rl.tracked_body_names)
     )
-    assert rl.reward_terms["motion_body_ori"]["std"] == pytest.approx(0.80)
+    assert rl.reward_terms["motion_body_ori"]["std"] == pytest.approx(0.72)
+    assert rl.reward_terms["action_rate_l2"]["weight"] == pytest.approx(-1.4)
+    assert rl.iterations == 8001
     assert rl.execution_quality.max_dof_tracking_rmse_rad > 0.0
     assert len(rl.foot_capsules) == 3
+
+    pd_ratios = check_explicit_pd_stability(ctrl_cfg, robot_cfg)
+    assert len(pd_ratios) == 21
+    assert max(pd_ratios.values()) <= 0.65
+
+    bad_cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    bad_cfg.kd_xml[6] = 4.0  # leg_l6_joint (low-inertia ankle roll) -> explicit Euler unstable
+    with pytest.raises(ValueError, match="Explicit PD damping exceeds stability limit"):
+        check_explicit_pd_stability(bad_cfg, robot_cfg)
 
     spec = build_training_mjcf_spec(ctrl_cfg, robot_cfg)
     model = spec.compile()
@@ -347,5 +362,74 @@ def test_pipeline_mandatory_rl_endpoint_and_explicit_bypass(tmp_path, monkeypatc
         "comparison.mp4",
         "sim_kinematic_preview.jpg",
     ]
+
+
+def test_collect_rl_runs_ledger_dynamic_clips(tmp_path):
+    import csv
+    from video_to_movement.pipeline import collect_rl_runs_ledger
+
+    run = tmp_path / "run_demo"
+    run.mkdir()
+    (run / "completed.json").write_text(
+        json.dumps({"iterations": 8001, "transitions": 4096512, "peak_torch_bytes": 1024**3}),
+        encoding="utf-8",
+    )
+    (run / "input.json").write_text(
+        json.dumps({
+            "robot": "roban_s17",
+            "num_envs": 512,
+            "runner_cfg": {"policy": {"horizon": 16}, "actor_obs": "proprio", "history_length": 4},
+            "reward_terms": {"action_rate_l2": {"weight": -1.4}, "motion_body_pos": {"weight": 3.0}},
+        }),
+        encoding="utf-8",
+    )
+    (run / "test.json").write_text(
+        json.dumps({"success": 14, "total_windows": 15, "mean_s": 2.92, "mean_joint_rmse_rad": 0.43}),
+        encoding="utf-8",
+    )
+    (run / "cpu_mujoco_test.json").write_text(
+        json.dumps({
+            "success": 14,
+            "total_windows": 15,
+            "mean_s": 2.99,
+            "mean_joint_rmse_rad": 0.434,
+            "mean_upper_body_rmse_rad": 0.446,
+            "mean_rms_jerk_rad_s3": 2427.4,
+            "mean_acc_power_above_6hz_ratio": 0.511,
+            "mean_action_da_rms": 0.1021,
+            "mean_foot_slip_per_step_m": 0.0051,
+            "mean_torque_saturation_rate": 0.0001,
+            "full": [{
+                "clip": "custom-dance",
+                "duration_s": 10.0,
+                "survived_s": 10.0,
+                "completed": True,
+                "episode_survival_ratio": 1.0,
+                "joint_rmse_rad": 0.25,
+                "upper_body_rmse_rad": 0.20,
+                "leg_rmse_rad": 0.28,
+                "root_pos_err_m": 0.08,
+                "rms_jerk_rad_s3": 1100.0,
+                "ref_rms_jerk_rad_s3": 450.0,
+                "leg_rms_jerk_rad_s3": 1400.0,
+                "upper_rms_jerk_rad_s3": 500.0,
+                "acc_power_above_6hz_ratio": 0.38,
+                "action_da_rms": 0.07,
+                "mean_foot_slip_per_step_m": 0.002,
+                "torque_saturation_rate": 0.0,
+                "forearm_err_l_deg": 9.5,
+                "forearm_err_r_deg": 10.2,
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    j_path, c_path, count = collect_rl_runs_ledger(tmp_path)
+    assert count == 1 and j_path.is_file() and c_path.is_file()
+    rows = list(csv.DictReader(c_path.open(encoding="utf-8")))
+    assert len(rows) == 1
+    assert rows[0]["run_name"] == "run_demo"
+    assert rows[0]["custom_dance_ok"] == "True"
+    assert float(rows[0]["custom_dance_fa_l_deg"]) == pytest.approx(9.5)
 
 

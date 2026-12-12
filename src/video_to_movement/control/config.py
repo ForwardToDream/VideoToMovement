@@ -39,6 +39,7 @@ class RLTrackerConfig:
     actor_obs: str = "proprio"
     history_length: int = 4
     horizon: int = 16
+    iterations: int = 8001
     model_size: str = "medium"
     num_envs: int = 512
     solver_iters: int = 25
@@ -153,6 +154,7 @@ def load_control_config(
         actor_obs=str(rl.get("actor_obs", "proprio")),
         history_length=int(rl.get("history_length", 4)),
         horizon=int(rl.get("horizon", 16)),
+        iterations=int(rl.get("iterations", 8001)),
         model_size=str(rl.get("model_size", "medium")),
         num_envs=int(rl.get("num_envs", 512)),
         solver_iters=int(rl.get("solver_iters", 25)),
