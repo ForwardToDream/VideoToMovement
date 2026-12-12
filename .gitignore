@@ -33,7 +33,6 @@ venv/**
 # Local run archives and runtime assets
 /runs/**
 /runtime/**
-/experiments/**
 /data/human_motion/**
 /data/retargeted_motion/**
 /data/optimized_motion/**
@@ -53,3 +52,6 @@ venv/**
 # Third-party and runtime trees are not project documentation
 /reference/third_party/**
 /runtime/**
+
+# Local experiment
+/experiments/**
