@@ -33,7 +33,7 @@ venv/**
 # Local run archives and runtime assets
 /runs/**
 /runtime/**
-/experiments/logs/**
+/experiments/**
 /data/human_motion/**
 /data/retargeted_motion/**
 /data/optimized_motion/**
