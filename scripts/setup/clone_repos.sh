@@ -123,6 +123,8 @@ clone_repo "dynamics_and_opt" "crocoddyl" "https://github.com/loco-3d/crocoddyl.
 clone_repo "dynamics_and_opt" "tsid"      "https://github.com/stack-of-tasks/tsid.git" 0
 
 # control_and_rl
+clone_repo "control_and_rl" "supermimic"          "https://github.com/HybridRobotics/supermimic.git" 0
+clone_repo "control_and_rl" "mjlab_research"     "https://github.com/HybridRobotics/mjlab_research.git" 0
 clone_repo "control_and_rl" "expressive-humanoid" "https://github.com/chengxuxin/expressive-humanoid.git" 0
 clone_repo "control_and_rl" "ASAP"                "https://github.com/LeCAR-Lab/ASAP.git" 0
 clone_repo "control_and_rl" "TWIST"               "https://github.com/YanjieZe/TWIST.git" 0

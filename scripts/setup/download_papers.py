@@ -11,7 +11,6 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import List
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[2]
 PAPERS_DIR = ROOT_DIR / "reference" / "papers"
@@ -27,7 +26,7 @@ class PaperSpec:
     title: str
 
 
-PAPERS: List[PaperSpec] = [
+PAPERS: list[PaperSpec] = [
     # 01_vision_3d_pose
     PaperSpec(
         "01_vision_3d_pose",
@@ -116,6 +115,12 @@ PAPERS: List[PaperSpec] = [
         "Crocoddyl: An Efficient and Versatile Framework for Multi-Contact Optimal Control",
     ),
     # 04_control_and_rl_tracking
+    PaperSpec(
+        "04_control_and_rl_tracking",
+        "2026_SuperMimic_2610.28480.pdf",
+        "https://arxiv.org/pdf/2610.28480",
+        "SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model",
+    ),
     PaperSpec(
         "04_control_and_rl_tracking",
         "2015_TSID_1508.06575.pdf",
@@ -218,8 +223,8 @@ def download_one(spec: PaperSpec) -> tuple[bool, str]:
 
 
 def main() -> int:
-    passed: List[tuple[PaperSpec, str]] = []
-    failed: List[tuple[PaperSpec, str]] = []
+    passed: list[tuple[PaperSpec, str]] = []
+    failed: list[tuple[PaperSpec, str]] = []
 
     for idx, spec in enumerate(PAPERS, start=1):
         ok, status = download_one(spec)
