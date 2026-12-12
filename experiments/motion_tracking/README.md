@@ -1,30 +1,34 @@
 # S17 物理跟踪
 
-原生 MuJoCo，CPU 单线程。策略读取当前状态、20/200 ms 后的参考和上次动作，50 Hz 修正 21 个目标关节，500 Hz PD 执行。使用仿真基座状态，限仿真实验。
+## SuperMimic
 
-- [环境](tracking.py)按来源和片名排序，每组从末尾每四条留一条测试，单条组只训练。离线检查未通过的动作单独审计。
-- [训练](train.py)比较 PPO、TD3 和[可微世界模型](world.py)。后者在线学状态增量，策略通过 5 步预测反传，借鉴 [SuperMimic](https://supermimic.github.io/)。
-- [评估](evaluate.py)统一用参考姿态与速度初始化。整片从头测到首次失败，另在每条测试视频均匀取 5 个 3 秒窗口。统计完成率、失败前时长、前 200 ms 关节误差与覆盖数，失败后回报计零。
+[机型与动作适配](s17.py)使用[官方训练器](https://github.com/HybridRobotics/supermimic)及其配套 mjlab_research。GenCoord、世界模型、策略、价值网络和奖励均来自上游。[论文](https://arxiv.org/abs/2610.28480)与源码通过[首次下载](../../scripts/setup/README.md)获取。
 
-## 复现
+S17 采用 XML 顺序的 21 个关节、wxyz、世界系根速度、50 Hz 动作和 500 Hz 仿真。单卡缩减至 256 个环境，模型与策略批量为 128/256。保留 8 步模型窗口和每步 0.4 次更新。策略预测长度取论文图 4 的 16 步。8、16、32 步均出现过 NaN，当前仅验证短跑。
 
-根目录使用已有项目环境和[批量运行](../../src/video_to_movement/pipeline/README.md)生成的可信本地数据。不同预算分目录。
+从根目录使用可信的[批量运行结果](../../src/video_to_movement/pipeline/README.md)。首次准备独立环境。
 
 ```bash
-uv pip install --target runtime/tracking-deps --index https://download.pytorch.org/whl/cpu \
-  torch==2.8.0+cpu stable-baselines3==2.7.0 gymnasium==1.2.0
-export PYTHONPATH=runtime/tracking-deps OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-batch=$(ls -t runs/roban_s17_inplace_dance/batch-*.json | head -1)
-out=runs/motion_tracking/trial
-for method in ppo td3 world; do
-  for seed in 0 1 2; do
-    .venv/bin/python -m experiments.motion_tracking.train "$batch" "$method" \
-      --steps 65536 --seed "$seed" --out "$out/$method-$seed" || exit 1
-  done
-done
-.venv/bin/python -m experiments.motion_tracking.evaluate "$batch" "$out"
+up=reference/third_party/control_and_rl
+py=runtime/tracking-gpu/bin/python
+uv venv --python 3.13 runtime/tracking-gpu
+uv pip install --python "$py" --index https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130
+uv pip install --python "$py" -e "$up/mjlab_research" -e "$up/supermimic" gymnasium==1.2.0 pyyaml warp-lang==1.19.0
 ```
 
-`summary.json` 汇总样本预算、耗时、内存与留出结果。每次训练保存 `policy.pt`、`evaluation.json`，每条视频保存倒地前的 `executed.npz` 与 `physics.npz`（50 Hz 采样，左右脚法向力 N、XML 顺序关节力矩 N·m）。
+训练和[留出评估](s17_eval.py)仅写本地。短跑验证链路，使用新目录。
 
-首轮每种方法 3 个种子 × 65,536 步。世界模型降低了前 200 ms 关节误差，所有方法均未完成留出集的 3 秒窗口。
+```bash
+export PYTHONPATH=src TORCH_COMPILE_DISABLE=1 XDG_CACHE_HOME="$PWD/runtime/sm-cache"
+py=runtime/tracking-gpu/bin/python
+batch=$(ls -t runs/roban_s17_inplace_dance/batch-*.json | head -1)
+out=runs/supermimic/trial
+"$py" -m experiments.motion_tracking.s17 "$batch" --out "$out" --iterations 61 --horizon 16
+"$py" -m experiments.motion_tracking.s17_eval "$out"
+```
+
+`input.json` 记录版本、配置与整片划分。权重通过有限值检查后写 `completed.json`。`test.json` 记录每条留出视频 5 个 3 秒窗口，按上游高度与朝向终止条件统计。
+
+## 对照
+
+[环境与数据划分](tracking.py) · [PPO / TD3 训练](train.py) · [原生 MuJoCo 评估](evaluate.py)。使用 stable-baselines3 2.7.0。控制接口和失败判据与 SuperMimic 不同，结果分开报告。

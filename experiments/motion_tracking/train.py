@@ -12,12 +12,9 @@ from stable_baselines3 import PPO, TD3
 from stable_baselines3.common.noise import NormalActionNoise
 
 from .tracking import N, Tracking
-from .world import train_world
 
 
 def train(method, env, steps, seed, out):
-    if method == "world":
-        return train_world(env, steps, seed, out)
     kwargs = {"env": env, "seed": seed, "device": "cpu", "batch_size": 64}
     if method == "ppo":
         model = PPO(
@@ -54,7 +51,7 @@ def train(method, env, steps, seed, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("batch", type=Path)
-    parser.add_argument("method", choices=["ppo", "td3", "world"])
+    parser.add_argument("method", choices=["ppo", "td3"])
     parser.add_argument("--steps", type=int, default=16384)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, required=True)
