@@ -218,12 +218,19 @@ def test_rl_tracker_config_and_clean_mjcf_spec_and_export(tmp_path):
     assert rl.require_for_pipeline is True
     assert rl.actor_obs == "proprio"
     assert rl.history_length == 4
-    assert len(rl.tracked_body_names) == 12
+    assert len(rl.tracked_body_names) == 16
+    assert {"hand_l_link", "hand_r_link", "toe_l6_front", "toe_r6_front"}.issubset(
+        set(rl.tracked_body_names)
+    )
+    assert rl.reward_terms["motion_body_ori"]["std"] == pytest.approx(0.80)
+    assert rl.execution_quality.max_dof_tracking_rmse_rad > 0.0
     assert len(rl.foot_capsules) == 3
 
     spec = build_training_mjcf_spec(ctrl_cfg, robot_cfg)
     model = spec.compile()
     assert model.njnt == 1 + 21
+    body_names = {mj.mj_id2name(model, mj.mjtObj.mjOBJ_BODY, i) for i in range(model.nbody)}
+    assert {"hand_l_link", "hand_r_link", "toe_l6_front", "toe_r6_front"}.issubset(body_names)
     geom_types = [model.geom_type[i] for i in range(model.ngeom)]
     assert int(mj.mjtGeom.mjGEOM_CYLINDER) not in geom_types
     foot_geoms = [
@@ -308,7 +315,11 @@ def test_pipeline_mandatory_rl_endpoint_and_explicit_bypass(tmp_path, monkeypatc
     )
     run_dir = Path(ok["run_dir"])
     assert ok["physical_execution"]["controller"] == "rl_tracker"
-    assert ok["physical_execution"]["status"] in {"passed", "fell"}
+    assert ok["physical_execution"]["status"] in {"passed", "degraded", "failed_fall"}
+    assert "upper_body_dof_rmse_rad" in ok["physical_execution"]
+    assert "rms_jerk_rad_s3" in ok["physical_execution"]
+    assert "acc_power_above_6hz_ratio" in ok["physical_execution"]
+    assert isinstance(ok["physical_execution"]["quality_violations"], list)
     assert (run_dir / ok["outputs"]["final_motion_npz"]).is_file()
     assert (run_dir / ok["outputs"]["final_motion_pkl"]).is_file()
     assert (run_dir / ok["outputs"]["sim_preview"]).is_file()

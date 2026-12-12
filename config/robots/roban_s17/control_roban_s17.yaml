@@ -64,14 +64,14 @@ control:
       - "reference/third_party/control_and_rl/mjlab_research"
     control_freq_hz: 50.0
     action_scale: 0.25
-    action_scale_mult: 0.5
-    action_scale_min: 0.25
-    action_scale_max: 0.55
+    action_scale_mult: 0.55
+    action_scale_min: 0.35
+    action_scale_max: 0.60
     policy_checkpoint: "data/checkpoints/rl_tracker_roban_s17.onnx"
     actor_obs: "proprio"
     history_length: 4
     horizon: 16
-    model_size: "compact"
+    model_size: "medium"
     num_envs: 512
     solver_iters: 25
     solver_ls_iters: 40
@@ -83,14 +83,36 @@ control:
       - "leg_l2_link"
       - "leg_l4_link"
       - "leg_l6_link"
+      - "toe_l6_front"
       - "leg_r2_link"
       - "leg_r4_link"
       - "leg_r6_link"
+      - "toe_r6_front"
       - "waist_yaw_link"
       - "zarm_l2_link"
       - "zarm_l4_link"
+      - "hand_l_link"
       - "zarm_r2_link"
       - "zarm_r4_link"
+      - "hand_r_link"
+    # Differentiable world-model + simulator reward shaping: balance + expressive pose fidelity + smoothness
+    reward_terms:
+      motion_global_root_pos: {weight: 1.0, std: 0.22}
+      motion_global_root_ori: {weight: 1.0, std: 0.45}
+      motion_body_pos: {weight: 2.5, std: 0.18}
+      motion_body_ori: {weight: 2.0, std: 0.80}
+      motion_body_lin_vel: {weight: 1.0, std: 1.0}
+      motion_body_ang_vel: {weight: 1.0, std: 3.14}
+      action_rate_l2: {weight: -0.15}
+      joint_limit: {weight: -2.0}
+    # Formal physical execution quality gates (fall is hard accident failure; others mark degraded)
+    execution_quality:
+      max_dof_tracking_rmse_rad: 0.35
+      max_upper_body_rmse_rad: 0.40
+      max_rms_jerk_rad_s3: 350.0
+      max_acc_power_above_6hz_ratio: 0.30
+      max_foot_slip_per_step_m: 0.025
+      max_torque_saturation_rate: 0.05
     # Clean analytical foot sole capsules matching biped_s17.xml footprint (bottom z=-0.040)
     foot_capsules:
       - {fromto: "-0.048 -0.0365 -0.035 0.146 -0.0365 -0.035", radius: 0.005}

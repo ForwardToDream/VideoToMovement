@@ -1,6 +1,6 @@
 """Control stage: PD baseline, universal ONNX RL motion tracker, and SuperMimic training."""
 
-from .config import ControlConfig, RLTrackerConfig, load_control_config
+from .config import ControlConfig, ExecutionQualityThresholds, RLTrackerConfig, load_control_config
 from .pd import JointPDController
 from .rl_tracker import RLMotionTrackingController, RLPolicyMeta
 from .supermimic_trainer import (
@@ -19,6 +19,7 @@ from .supermimic_trainer import (
 
 __all__ = [
     "ControlConfig",
+    "ExecutionQualityThresholds",
     "JointPDController",
     "MODEL_PRESETS",
     "MotionDatasetEntry",

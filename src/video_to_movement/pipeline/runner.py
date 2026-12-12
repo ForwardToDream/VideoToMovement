@@ -13,10 +13,12 @@ import shutil
 import tempfile
 from typing import Any, Dict
 
+import numpy as np
 import yaml
 
 from video_to_movement.common import (
     RobotTrajectoryData,
+    load_robot_config,
     save_robot_trajectory,
     save_trajectory_pkl,
 )
@@ -429,8 +431,64 @@ def _run_stages(
             rl_fidelity = compute_motion_fidelity(
                 human_motion, optimized_traj, rl_exec_traj, cfgs["robot"]
             )
+            rl_traj_metrics = compute_trajectory_metrics(
+                rl_exec_traj,
+                pos_min=limits.pos_min,
+                pos_max=limits.pos_max,
+                vel_max=limits.vel_max,
+                acc_max=limits.acc_max,
+            )
+            robot_cfg = load_robot_config(cfgs["robot"])
+            upper_idx = [
+                i
+                for i, j in enumerate(robot_cfg.joints)
+                if j.get("group") in {"waist", "left_arm", "right_arm"}
+            ]
+            n_cmp = min(len(optimized_traj.dof_pos), len(rl_sim.sim_dof_pos))
+            upper_rmse = (
+                float(
+                    np.sqrt(
+                        np.mean(
+                            (
+                                rl_sim.sim_dof_pos[:n_cmp, upper_idx]
+                                - optimized_traj.dof_pos[:n_cmp, upper_idx]
+                            )
+                            ** 2
+                        )
+                    )
+                )
+                if upper_idx and n_cmp > 0
+                else float(rl_metrics["dof_tracking_rmse_rad"])
+            )
+            eq = ctrl_cfg.rl_tracker.execution_quality
+            quality_violations: list[str] = []
+            if float(rl_metrics["dof_tracking_rmse_rad"]) > eq.max_dof_tracking_rmse_rad:
+                quality_violations.append("dof_tracking_rmse_rad")
+            if upper_rmse > eq.max_upper_body_rmse_rad:
+                quality_violations.append("upper_body_dof_rmse_rad")
+            if float(rl_traj_metrics["rms_jerk_rad_s3"]) > eq.max_rms_jerk_rad_s3:
+                quality_violations.append("rms_jerk_rad_s3")
+            if float(rl_traj_metrics["acc_power_above_6hz_ratio"]) > eq.max_acc_power_above_6hz_ratio:
+                quality_violations.append("acc_power_above_6hz_ratio")
+            slip_val = rl_metrics.get("mean_foot_slip_per_step_m")
+            if slip_val is not None and float(slip_val) > eq.max_foot_slip_per_step_m:
+                quality_violations.append("mean_foot_slip_per_step_m")
+            if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
+                quality_violations.append("torque_saturation_rate")
+
+            exec_status = (
+                "failed_fall"
+                if rl_sim.fell_at_step is not None
+                else ("passed" if not quality_violations else "degraded")
+            )
+            human_rl_fid = (
+                rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
+            )
             rl_metrics_report = {
                 **rl_metrics,
+                "upper_body_dof_rmse_rad": upper_rmse,
+                "rms_jerk_rad_s3": float(rl_traj_metrics["rms_jerk_rad_s3"]),
+                "acc_power_above_6hz_ratio": float(rl_traj_metrics["acc_power_above_6hz_ratio"]),
                 "fell_at_step": rl_sim.fell_at_step,
                 "sim_dt_s": ctrl_cfg.sim_dt,
                 "control_dt_s": ctrl_cfg.control_dt,
@@ -438,19 +496,23 @@ def _run_stages(
                 "policy_checkpoint": str(resolved_rl_policy),
                 "actor_obs": rl_ctrl.meta.actor_obs,
                 "history_length": rl_ctrl.meta.history_length,
-                "human_to_rl_execution": (
-                    rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
-                ),
+                "human_to_rl_execution": human_rl_fid,
             }
             physical_execution = {
                 "controller": "rl_tracker",
-                "status": "passed" if rl_sim.fell_at_step is None else "fell",
+                "status": exec_status,
+                "fell": rl_sim.fell_at_step is not None,
+                "fell_at_step": rl_sim.fell_at_step,
                 "survived_steps": int(rl_sim.survived_steps),
                 "total_steps": int(rl_sim.total_steps),
                 "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
-                "fell_at_step": rl_sim.fell_at_step,
                 "dof_tracking_rmse_rad": float(rl_metrics["dof_tracking_rmse_rad"]),
+                "upper_body_dof_rmse_rad": upper_rmse,
+                "rms_jerk_rad_s3": float(rl_traj_metrics["rms_jerk_rad_s3"]),
+                "acc_power_above_6hz_ratio": float(rl_traj_metrics["acc_power_above_6hz_ratio"]),
+                "mean_foot_slip_per_step_m": slip_val,
                 "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
+                "quality_violations": quality_violations,
                 "policy_checkpoint": str(resolved_rl_policy),
             }
 

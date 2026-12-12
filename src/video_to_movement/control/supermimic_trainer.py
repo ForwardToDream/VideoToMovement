@@ -162,6 +162,19 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
 
     feet = robot_cfg.pose_landmarks
     capsules = ctrl_cfg.rl_tracker.foot_capsules
+    forearm_to_hand = (
+        {
+            feet.forearms[0]: "hand_l_link",
+            feet.forearms[1]: "hand_r_link",
+        }
+        if feet is not None and len(feet.forearms) == 2 and len(feet.wrist_offset_local_m) == 3
+        else {}
+    )
+    hand_pos_str = (
+        " ".join(f"{float(v):.6f}" for v in feet.wrist_offset_local_m)
+        if forearm_to_hand
+        else ""
+    )
     for body in world.iter("body"):
         bname = body.get("name")
         for geom in list(body.findall("geom")):
@@ -206,6 +219,16 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
                     priority="1",
                     friction="0.6",
                 )
+        if bname in forearm_to_hand and body.find(f"body[@name='{forearm_to_hand[bname]}']") is None:
+            # Fixed massless virtual hand body at wrist offset so body_pos rewards observe elbow/arm-yaw.
+            hand = ET.SubElement(body, "body", name=forearm_to_hand[bname], pos=hand_pos_str)
+            ET.SubElement(
+                hand,
+                "inertial",
+                pos="0 0 0",
+                mass="1e-4",
+                diaginertia="1e-7 1e-7 1e-7",
+            )
 
     base = world.find("body")
     if base is None:
@@ -334,6 +357,13 @@ def configure_supermimic_env(
     cfg.viewer.body_name = cmd.anchor_body_name
     cfg.events["foot_friction"].params["asset_cfg"].geom_names = r"foot_.*"
     cfg.events["base_com"].params["asset_cfg"].body_names = (cmd.anchor_body_name,)
+    for term_name, params in rl.reward_terms.items():
+        if term_name not in cfg.rewards:
+            continue
+        if "weight" in params:
+            cfg.rewards[term_name].weight = float(params["weight"])
+        if "std" in params and "std" in cfg.rewards[term_name].params:
+            cfg.rewards[term_name].params["std"] = float(params["std"])
     return cfg
 
 

@@ -4,12 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import yaml
 
 from video_to_movement.common import load_robot_config
+
+
+@dataclass(frozen=True)
+class ExecutionQualityThresholds:
+    """Quality thresholds evaluated after zero-fall physical RL execution."""
+
+    max_dof_tracking_rmse_rad: float = 0.35
+    max_upper_body_rmse_rad: float = 0.40
+    max_rms_jerk_rad_s3: float = 350.0
+    max_acc_power_above_6hz_ratio: float = 0.30
+    max_foot_slip_per_step_m: float = 0.025
+    max_torque_saturation_rate: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -21,13 +33,13 @@ class RLTrackerConfig:
     policy_checkpoint: Path | None = None
     control_freq_hz: float = 50.0
     action_scale: float = 0.25
-    action_scale_mult: float = 0.5
-    action_scale_min: float = 0.25
-    action_scale_max: float = 0.55
+    action_scale_mult: float = 0.55
+    action_scale_min: float = 0.35
+    action_scale_max: float = 0.60
     actor_obs: str = "proprio"
     history_length: int = 4
     horizon: int = 16
-    model_size: str = "compact"
+    model_size: str = "medium"
     num_envs: int = 512
     solver_iters: int = 25
     solver_ls_iters: int = 40
@@ -36,6 +48,10 @@ class RLTrackerConfig:
     anchor_body_name: str = "base_link"
     tracked_body_names: Tuple[str, ...] = ()
     foot_capsules: Tuple[Tuple[str, float], ...] = ()
+    reward_terms: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    execution_quality: ExecutionQualityThresholds = field(
+        default_factory=ExecutionQualityThresholds
+    )
 
 
 @dataclass
@@ -112,19 +128,32 @@ def load_control_config(
         for item in (rl.get("foot_capsules") or ())
     )
     tracked_bodies = tuple(str(b) for b in (rl.get("tracked_body_names") or ()))
+    reward_terms = {
+        str(k): {str(pk): float(pv) for pk, pv in (v or {}).items()}
+        for k, v in (rl.get("reward_terms") or {}).items()
+    }
+    eq = rl.get("execution_quality") or {}
+    execution_quality = ExecutionQualityThresholds(
+        max_dof_tracking_rmse_rad=float(eq.get("max_dof_tracking_rmse_rad", 0.35)),
+        max_upper_body_rmse_rad=float(eq.get("max_upper_body_rmse_rad", 0.40)),
+        max_rms_jerk_rad_s3=float(eq.get("max_rms_jerk_rad_s3", 350.0)),
+        max_acc_power_above_6hz_ratio=float(eq.get("max_acc_power_above_6hz_ratio", 0.30)),
+        max_foot_slip_per_step_m=float(eq.get("max_foot_slip_per_step_m", 0.025)),
+        max_torque_saturation_rate=float(eq.get("max_torque_saturation_rate", 0.05)),
+    )
     rl_tracker = RLTrackerConfig(
         backend=str(rl.get("backend", "supermimic_gencoord")),
         require_for_pipeline=bool(rl.get("require_for_pipeline", True)),
         policy_checkpoint=rl_ckpt,
         control_freq_hz=float(rl.get("control_freq_hz", 50.0)),
         action_scale=float(rl.get("action_scale", 0.25)),
-        action_scale_mult=float(rl.get("action_scale_mult", 0.5)),
-        action_scale_min=float(rl.get("action_scale_min", 0.25)),
-        action_scale_max=float(rl.get("action_scale_max", 0.55)),
+        action_scale_mult=float(rl.get("action_scale_mult", 0.55)),
+        action_scale_min=float(rl.get("action_scale_min", 0.35)),
+        action_scale_max=float(rl.get("action_scale_max", 0.60)),
         actor_obs=str(rl.get("actor_obs", "proprio")),
         history_length=int(rl.get("history_length", 4)),
         horizon=int(rl.get("horizon", 16)),
-        model_size=str(rl.get("model_size", "compact")),
+        model_size=str(rl.get("model_size", "medium")),
         num_envs=int(rl.get("num_envs", 512)),
         solver_iters=int(rl.get("solver_iters", 25)),
         solver_ls_iters=int(rl.get("solver_ls_iters", 40)),
@@ -138,6 +167,8 @@ def load_control_config(
         ),
         tracked_body_names=tracked_bodies,
         foot_capsules=foot_capsules,
+        reward_terms=reward_terms,
+        execution_quality=execution_quality,
     )
 
     return ControlConfig(

@@ -14,4 +14,4 @@ MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
 
 - 默认使用[基线实验](../../../experiments/roban_s17_inplace_dance/pipeline.yaml)。`--refresh-vision` 重跑视觉，`--no-vision-cache` 禁用缓存。
 - 若缺少默认 RL 权重（`data/checkpoints/rl_tracker_roban_s17.onnx`），流水线显式报错并提示通过 [control](../control/README.md) 训练安装；仅在诊断或首次生成运动学训练集时用 `--allow-kinematic-only` 跳过 RL。
-- 每次运行归档至 `runs/<方案>/<运行 ID>/`（含 `run.json`、`config/`、阶段产物与 `report.json`），批量汇总写入 `runs/<方案>/batch-<时间>.json`。
+- 每次运行归档至 `runs/<方案>/<运行 ID>/`（含 `run.json`、`config/`、阶段产物与 `report.json`），`physical_execution.status` 区分 `passed`（零倒地且相似度/流畅度/自然度全达标）、`degraded`（零倒地但动作质量超标）与 `failed_fall`（倒地事故）；批量汇总写入 `runs/<方案>/batch-<时间>.json`。
