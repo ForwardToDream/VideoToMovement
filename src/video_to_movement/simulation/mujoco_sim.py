@@ -86,22 +86,19 @@ def _draw_hud(
     bgr: np.ndarray, text: str, origin: Tuple[int, int] = (12, 28)
 ) -> np.ndarray:
     """Draw a readable dark-backed HUD label on a BGR video frame."""
+    (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
+    x, y = int(origin[0]), int(origin[1])
+    x0, y0 = max(0, x - 6), max(0, y - th - 6)
+    x1, y1 = min(bgr.shape[1], x + tw + 6), min(bgr.shape[0], y + baseline + 4)
+    if x1 > x0 and y1 > y0:
+        roi = bgr[y0:y1, x0:x1]
+        roi[:] = (roi.astype(np.float32) * 0.35 + 14.0).astype(np.uint8)
     cv2.putText(
         bgr,
         text,
         origin,
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (20, 20, 20),
-        4,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        bgr,
-        text,
-        origin,
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
+        0.62,
         (255, 255, 255),
         2,
         cv2.LINE_AA,
@@ -164,6 +161,8 @@ def run_kinematic_playback(
     render_video: bool = False,
     camera_distance: float = 2.0,
     render_size: Tuple[int, int] = (640, 480),
+    *,
+    hud_label: str = "Kinematic",
 ) -> SimulationResult:
     """Replay RobotTrajectoryData kinematically in MuJoCo to extract CoM, feet, and renders."""
     model = _load_playback_model(mjcf_xml, traj)
@@ -217,7 +216,7 @@ def run_kinematic_playback(
                     sampled_frames.append((t, t / traj.fps, rgb.copy()))
                 if writer is not None:
                     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    _draw_hud(bgr, f"Kinematic t={t / traj.fps:.2f}s")
+                    _draw_hud(bgr, f"{hud_label} t={t / traj.fps:.2f}s")
                     writer.write(bgr)
     finally:
         if renderer is not None:
@@ -233,7 +232,7 @@ def run_kinematic_playback(
         preview_path = _render_contact_sheet(
             sampled_frames,
             Path(output_dir) / "sim_kinematic_preview.jpg",
-            "Kinematic",
+            hud_label,
         )
 
     return SimulationResult(
@@ -728,6 +727,158 @@ def render_three_panel_comparison(
     finally:
         src_cap.release()
         sim_cap.release()
+        if writer is not None:
+            writer.release()
+
+    if out.is_file():
+        _transcode_h264(out)
+    return out
+
+
+def _make_placeholder_panel(panel_wh: Tuple[int, int], title: str, message: str) -> np.ndarray:
+    w, h = int(panel_wh[0]), int(panel_wh[1])
+    panel = np.full((h, w, 3), 28, dtype=np.uint8)
+    _draw_hud(panel, title, origin=(12, 28))
+    _draw_hud(panel, message, origin=(max(12, w // 2 - 120), h // 2))
+    return panel
+
+
+def render_four_panel_comparison(
+    *,
+    kinematic_video: str | Path,
+    out_path: str | Path,
+    rl_video: str | Path | None = None,
+    source_video: str | Path | None = None,
+    human_motion: HumanMotionData | None = None,
+    panel_size: Tuple[int, int] = (640, 480),
+    titles: Tuple[str, str, str, str] = (
+        "1. Human Video",
+        "2. Vision 3D Pose",
+        "3. Kinematic Ref",
+        "4. RL Physics",
+    ),
+) -> Path:
+    """Compose a single 2x2 H.264 video: Human Video | Vision 3D Pose / Kinematic Ref | RL Physics."""
+    kin_cap = cv2.VideoCapture(str(kinematic_video))
+    if not kin_cap.isOpened():
+        raise FileNotFoundError(f"Cannot open kinematic simulation video: {kinematic_video}")
+
+    rl_cap = cv2.VideoCapture(str(rl_video)) if rl_video is not None else None
+    if rl_cap is not None and not rl_cap.isOpened():
+        kin_cap.release()
+        rl_cap.release()
+        raise FileNotFoundError(f"Cannot open RL simulation video: {rl_video}")
+
+    src_cap = (
+        cv2.VideoCapture(str(source_video))
+        if source_video is not None and Path(source_video).is_file()
+        else None
+    )
+    if src_cap is not None and not src_cap.isOpened():
+        src_cap.release()
+        src_cap = None
+
+    sim_fps = float(kin_cap.get(cv2.CAP_PROP_FPS) or 50.0)
+    src_fps = float(src_cap.get(cv2.CAP_PROP_FPS) or sim_fps) if src_cap is not None else sim_fps
+    kpts3d = (
+        np.asarray(human_motion.keypoints_3d, dtype=np.float64)
+        if human_motion is not None and human_motion.keypoints_3d is not None
+        else None
+    )
+    fc_arr = (
+        np.asarray(human_motion.foot_contact, dtype=np.float32)
+        if human_motion is not None and human_motion.foot_contact is not None
+        else None
+    )
+    human_fps = float(human_motion.fps) if human_motion is not None else sim_fps
+
+    pw = max(2, int(panel_size[0]) // 2 * 2)
+    ph = max(2, int(panel_size[1]) // 2 * 2)
+    p_wh = (pw, ph)
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    writer: Optional[cv2.VideoWriter] = None
+    src_idx = -1
+    src_frame: Optional[np.ndarray] = None
+    last_rl_frame: Optional[np.ndarray] = None
+
+    try:
+        frame_idx = 0
+        while True:
+            ok_kin, kin_bgr = kin_cap.read()
+            if not ok_kin:
+                break
+            t_s = frame_idx / max(sim_fps, 1e-6)
+
+            # Top-left: source human RGB video
+            if src_cap is not None:
+                target_src_idx = max(0, int(round(t_s * src_fps)))
+                while src_idx < target_src_idx:
+                    ok_src, next_src = src_cap.read()
+                    if not ok_src:
+                        break
+                    src_frame = next_src
+                    src_idx += 1
+                if src_frame is not None:
+                    tl = fit_frame(src_frame, p_wh)
+                    _draw_hud(tl, f"{titles[0]} t={t_s:.2f}s", origin=(12, 28))
+                else:
+                    tl = _make_placeholder_panel(p_wh, titles[0], "No frame")
+            else:
+                tl = _make_placeholder_panel(p_wh, titles[0], "No source video")
+
+            # Top-right: extracted 3D human skeleton
+            if kpts3d is not None and len(kpts3d) > 0:
+                h_idx = min(len(kpts3d) - 1, max(0, int(round(t_s * human_fps))))
+                tr = _render_human_3d_panel(
+                    kpts3d[h_idx],
+                    fc_arr[h_idx] if fc_arr is not None else None,
+                    p_wh,
+                    titles[1],
+                    t_s,
+                )
+            else:
+                tr = _make_placeholder_panel(p_wh, titles[1], "No 3D keypoints")
+
+            # Bottom-left: kinematic robot reference
+            bl = fit_frame(kin_bgr, p_wh)
+
+            # Bottom-right: closed-loop RL physics rollout
+            if rl_cap is not None:
+                ok_rl, rl_bgr = rl_cap.read()
+                if ok_rl:
+                    last_rl_frame = rl_bgr
+                if last_rl_frame is not None:
+                    br = fit_frame(last_rl_frame, p_wh)
+                else:
+                    br = _make_placeholder_panel(p_wh, titles[3], "No RL frame")
+            else:
+                br = _make_placeholder_panel(p_wh, titles[3], "RL Skipped")
+
+            top = np.hstack([tl, tr])
+            bottom = np.hstack([bl, br])
+            grid = np.vstack([top, bottom])
+            # Clean 2px divider crosshair separating the four panels
+            grid[ph - 1 : ph + 1, :] = (70, 70, 70)
+            grid[:, pw - 1 : pw + 1] = (70, 70, 70)
+
+            if writer is None:
+                gh, gw = grid.shape[:2]
+                writer = cv2.VideoWriter(
+                    str(out),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    sim_fps,
+                    (gw, gh),
+                )
+            writer.write(grid)
+            frame_idx += 1
+    finally:
+        kin_cap.release()
+        if rl_cap is not None:
+            rl_cap.release()
+        if src_cap is not None:
+            src_cap.release()
         if writer is not None:
             writer.release()
 

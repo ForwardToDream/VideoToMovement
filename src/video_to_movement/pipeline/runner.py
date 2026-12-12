@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Dict
 
 import yaml
@@ -33,7 +34,7 @@ from video_to_movement.evaluation import (
 )
 from video_to_movement.retargeting import retarget_human_motion
 from video_to_movement.simulation import (
-    render_three_panel_comparison,
+    render_four_panel_comparison,
     run_kinematic_playback,
     run_physics_rollout,
 )
@@ -313,42 +314,11 @@ def _run_stages(
         artifacts=artifacts,
     )
 
-    # 4. Control & MuJoCo simulation (kinematic playback and physics PD rollout)
+    # 4. Control & MuJoCo simulation (resolve mandatory RL policy first so missing checkpoint fails fast)
     limits = load_robot_limits(cfgs["robot"])
     ctrl_cfg = load_control_config(cfgs["control"], cfgs["robot"])
     pd_ctrl = JointPDController.from_config(ctrl_cfg)
 
-    kin_sim = run_kinematic_playback(
-        traj=optimized_traj,
-        mjcf_xml=ctrl_cfg.mjcf_xml,
-        output_dir=sim_dir,
-        render_preview=True,
-        render_video=render_video,
-        camera_distance=ctrl_cfg.camera_distance,
-    )
-    phys_sim = run_physics_rollout(
-        traj=optimized_traj,
-        mjcf_xml=ctrl_cfg.mjcf_xml,
-        compute_ctrl_fn=pd_ctrl.compute_torques,
-        sim_dt=ctrl_cfg.sim_dt,
-        control_dt=ctrl_cfg.control_dt,
-        fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
-        fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
-        output_dir=sim_dir,
-        render_preview=True,
-        render_video=render_video,
-        camera_distance=ctrl_cfg.camera_distance,
-    )
-    compare_video_path = None
-    if render_video and kin_sim.video_path is not None and compare_video_src is not None and compare_video_src.is_file():
-        compare_video_path = render_three_panel_comparison(
-            source_video=compare_video_src,
-            human_motion=human_motion,
-            sim_video=kin_sim.video_path,
-            out_path=sim_dir / "compare_kinematic.mp4",
-        )
-
-    # 4b. Closed-loop RL whole-body physical execution (official pipeline endpoint)
     resolved_rl_policy: Path | None = None
     if enable_rl_policy:
         candidate = rl_policy if rl_policy is not None else ctrl_cfg.rl_policy_checkpoint
@@ -367,96 +337,131 @@ def _run_stages(
     rl_sim = None
     final_motion_npz: Path | None = None
     final_motion_pkl: Path | None = None
-    compare_physical_video_path: Path | None = None
+    comparison_video_path: Path | None = None
     rl_metrics_report: Dict[str, Any] | None = None
     physical_execution: Dict[str, Any] = {"controller": "none", "status": "skipped"}
-    if resolved_rl_policy is not None:
-        rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
-        rl_ctrl.reset(optimized_traj)
-        policy_dt = 1.0 / rl_ctrl.control_freq_hz
-        rl_sim = run_physics_rollout(
+
+    # Open-loop PD baseline runs headless for quantitative comparison only (no redundant media files).
+    phys_sim = run_physics_rollout(
+        traj=optimized_traj,
+        mjcf_xml=ctrl_cfg.mjcf_xml,
+        compute_ctrl_fn=pd_ctrl.compute_torques,
+        sim_dt=ctrl_cfg.sim_dt,
+        control_dt=ctrl_cfg.control_dt,
+        fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
+        fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
+        output_dir=None,
+        render_preview=False,
+        render_video=False,
+        camera_distance=ctrl_cfg.camera_distance,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vtm_render_") as tmp_render_str:
+        tmp_render_dir = Path(tmp_render_str)
+        kin_out_dir = tmp_render_dir if render_video else sim_dir
+        kin_sim = run_kinematic_playback(
             traj=optimized_traj,
             mjcf_xml=ctrl_cfg.mjcf_xml,
-            state_ctrl_fn=rl_ctrl.compute_torques_from_state,
-            sim_dt=ctrl_cfg.sim_dt,
-            control_dt=ctrl_cfg.control_dt,
-            policy_dt=policy_dt,
-            fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
-            fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
-            output_dir=sim_dir,
-            render_preview=True,
+            output_dir=kin_out_dir if (render_video or resolved_rl_policy is None) else None,
+            render_preview=(resolved_rl_policy is None),
             render_video=render_video,
             camera_distance=ctrl_cfg.camera_distance,
-            mode="physics_rl",
-            artifact_prefix="sim_physics_rl",
-            hud_label="Physics RL",
-            init_qvel_from_traj=True,
+            hud_label="3. Kinematic Ref",
         )
-        rl_exec_traj = RobotTrajectoryData(
-            robot_name=ctrl_cfg.robot,
-            fps=float(rl_sim.fps),
-            root_pos=rl_sim.sim_root_pos,
-            root_rot=rl_sim.sim_root_rot_xyzw,
-            dof_pos=rl_sim.sim_dof_pos,
-            joint_names=list(optimized_traj.joint_names),
-            quat_order="xyzw",
-            dof_vel=rl_sim.sim_dof_vel,
-            foot_contact=optimized_traj.foot_contact,
-            metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
-        )
-        final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
-        final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
-        if (
-            render_video
-            and rl_sim.video_path is not None
-            and compare_video_src is not None
-            and compare_video_src.is_file()
-        ):
-            compare_physical_video_path = render_three_panel_comparison(
+        if resolved_rl_policy is None and render_video and kin_sim.preview_image_path is not None:
+            dst_prev = sim_dir / "sim_kinematic_preview.jpg"
+            shutil.copyfile(kin_sim.preview_image_path, dst_prev)
+            kin_sim.preview_image_path = dst_prev
+
+        if resolved_rl_policy is not None:
+            rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
+            rl_ctrl.reset(optimized_traj)
+            policy_dt = 1.0 / rl_ctrl.control_freq_hz
+            rl_out_dir = tmp_render_dir if render_video else sim_dir
+            rl_sim = run_physics_rollout(
+                traj=optimized_traj,
+                mjcf_xml=ctrl_cfg.mjcf_xml,
+                state_ctrl_fn=rl_ctrl.compute_torques_from_state,
+                sim_dt=ctrl_cfg.sim_dt,
+                control_dt=ctrl_cfg.control_dt,
+                policy_dt=policy_dt,
+                fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
+                fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
+                output_dir=rl_out_dir,
+                render_preview=True,
+                render_video=render_video,
+                camera_distance=ctrl_cfg.camera_distance,
+                mode="physics_rl",
+                artifact_prefix="sim_physics_rl",
+                hud_label="4. RL Physics",
+                init_qvel_from_traj=True,
+            )
+            if render_video and rl_sim.preview_image_path is not None:
+                dst_prev = sim_dir / "sim_physics_rl_preview.jpg"
+                shutil.copyfile(rl_sim.preview_image_path, dst_prev)
+                rl_sim.preview_image_path = dst_prev
+
+            rl_exec_traj = RobotTrajectoryData(
+                robot_name=ctrl_cfg.robot,
+                fps=float(rl_sim.fps),
+                root_pos=rl_sim.sim_root_pos,
+                root_rot=rl_sim.sim_root_rot_xyzw,
+                dof_pos=rl_sim.sim_dof_pos,
+                joint_names=list(optimized_traj.joint_names),
+                quat_order="xyzw",
+                dof_vel=rl_sim.sim_dof_vel,
+                foot_contact=optimized_traj.foot_contact,
+                metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
+            )
+            final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
+            final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
+            rl_metrics = compute_tracking_and_stability_metrics(
+                ref_traj=optimized_traj,
+                sim_root_pos=rl_sim.sim_root_pos,
+                sim_dof_pos=rl_sim.sim_dof_pos,
+                sim_com_pos=rl_sim.sim_com_pos,
+                foot_pos_l=rl_sim.foot_pos_l,
+                foot_pos_r=rl_sim.foot_pos_r,
+                torque_saturation_rate=rl_sim.torque_saturation_rate,
+                survived_steps=rl_sim.survived_steps,
+                total_steps=rl_sim.total_steps,
+            )
+            rl_fidelity = compute_motion_fidelity(
+                human_motion, optimized_traj, rl_exec_traj, cfgs["robot"]
+            )
+            rl_metrics_report = {
+                **rl_metrics,
+                "fell_at_step": rl_sim.fell_at_step,
+                "sim_dt_s": ctrl_cfg.sim_dt,
+                "control_dt_s": ctrl_cfg.control_dt,
+                "policy_dt_s": policy_dt,
+                "policy_checkpoint": str(resolved_rl_policy),
+                "actor_obs": rl_ctrl.meta.actor_obs,
+                "history_length": rl_ctrl.meta.history_length,
+                "human_to_rl_execution": (
+                    rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
+                ),
+            }
+            physical_execution = {
+                "controller": "rl_tracker",
+                "status": "passed" if rl_sim.fell_at_step is None else "fell",
+                "survived_steps": int(rl_sim.survived_steps),
+                "total_steps": int(rl_sim.total_steps),
+                "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
+                "fell_at_step": rl_sim.fell_at_step,
+                "dof_tracking_rmse_rad": float(rl_metrics["dof_tracking_rmse_rad"]),
+                "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
+                "policy_checkpoint": str(resolved_rl_policy),
+            }
+
+        if render_video and kin_sim.video_path is not None:
+            comparison_video_path = render_four_panel_comparison(
+                kinematic_video=kin_sim.video_path,
+                rl_video=rl_sim.video_path if rl_sim is not None else None,
                 source_video=compare_video_src,
                 human_motion=human_motion,
-                sim_video=rl_sim.video_path,
-                out_path=sim_dir / "compare_physical.mp4",
-                title_right="Roban S17 (Physics RL)",
+                out_path=sim_dir / "comparison.mp4",
             )
-        rl_metrics = compute_tracking_and_stability_metrics(
-            ref_traj=optimized_traj,
-            sim_root_pos=rl_sim.sim_root_pos,
-            sim_dof_pos=rl_sim.sim_dof_pos,
-            sim_com_pos=rl_sim.sim_com_pos,
-            foot_pos_l=rl_sim.foot_pos_l,
-            foot_pos_r=rl_sim.foot_pos_r,
-            torque_saturation_rate=rl_sim.torque_saturation_rate,
-            survived_steps=rl_sim.survived_steps,
-            total_steps=rl_sim.total_steps,
-        )
-        rl_fidelity = compute_motion_fidelity(
-            human_motion, optimized_traj, rl_exec_traj, cfgs["robot"]
-        )
-        rl_metrics_report = {
-            **rl_metrics,
-            "fell_at_step": rl_sim.fell_at_step,
-            "sim_dt_s": ctrl_cfg.sim_dt,
-            "control_dt_s": ctrl_cfg.control_dt,
-            "policy_dt_s": policy_dt,
-            "policy_checkpoint": str(resolved_rl_policy),
-            "actor_obs": rl_ctrl.meta.actor_obs,
-            "history_length": rl_ctrl.meta.history_length,
-            "human_to_rl_execution": (
-                rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
-            ),
-        }
-        physical_execution = {
-            "controller": "rl_tracker",
-            "status": "passed" if rl_sim.fell_at_step is None else "fell",
-            "survived_steps": int(rl_sim.survived_steps),
-            "total_steps": int(rl_sim.total_steps),
-            "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
-            "fell_at_step": rl_sim.fell_at_step,
-            "dof_tracking_rmse_rad": float(rl_metrics["dof_tracking_rmse_rad"]),
-            "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
-            "policy_checkpoint": str(resolved_rl_policy),
-        }
 
     # 5. Quantitative evaluation
     vision_metrics = compute_vision_metrics(human_motion)
@@ -497,19 +502,16 @@ def _run_stages(
         total_steps=phys_sim.total_steps,
     )
 
+    sim_preview_path = (
+        rl_sim.preview_image_path if rl_sim is not None else kin_sim.preview_image_path
+    )
     outputs = {
         "vision_video": None,
         **artifacts,
-        "sim_kinematic_preview": kin_sim.preview_image_path,
-        "sim_physics_preview": phys_sim.preview_image_path,
-        "sim_kinematic_video": kin_sim.video_path,
-        "sim_physics_video": phys_sim.video_path,
-        "compare_kinematic_video": compare_video_path,
-        "sim_physics_rl_preview": rl_sim.preview_image_path if rl_sim is not None else None,
-        "sim_physics_rl_video": rl_sim.video_path if rl_sim is not None else None,
+        "sim_preview": sim_preview_path,
+        "comparison_video": comparison_video_path,
         "final_motion_npz": final_motion_npz,
         "final_motion_pkl": final_motion_pkl,
-        "compare_physical_video": compare_physical_video_path,
     }
     missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]
     if missing_outputs:

@@ -303,6 +303,7 @@ def test_pipeline_mandatory_rl_endpoint_and_explicit_bypass(tmp_path, monkeypatc
         motion_path=m_path,
         runs_dir=tmp_path / "runs",
         experiment="rl_ok",
+        render_video=True,
         rl_policy=tmp_path / "ckpt" / "policy.onnx",
     )
     run_dir = Path(ok["run_dir"])
@@ -310,16 +311,30 @@ def test_pipeline_mandatory_rl_endpoint_and_explicit_bypass(tmp_path, monkeypatc
     assert ok["physical_execution"]["status"] in {"passed", "fell"}
     assert (run_dir / ok["outputs"]["final_motion_npz"]).is_file()
     assert (run_dir / ok["outputs"]["final_motion_pkl"]).is_file()
-    assert (run_dir / ok["outputs"]["sim_physics_rl_preview"]).is_file()
+    assert (run_dir / ok["outputs"]["sim_preview"]).is_file()
+    assert (run_dir / ok["outputs"]["comparison_video"]).is_file()
+    sim_files = sorted(p.name for p in (run_dir / "simulation").iterdir())
+    assert sim_files == [
+        "comparison.mp4",
+        "physical_motion.npz",
+        "physical_motion.pkl",
+        "sim_physics_rl_preview.jpg",
+    ]
 
     # 3) Explicit bypass (--allow-kinematic-only / enable_rl_policy=False) marks skipped
     skipped = runner.run_pipeline(
         motion_path=m_path,
         runs_dir=tmp_path / "runs",
         experiment="rl_skip",
+        render_video=True,
         enable_rl_policy=False,
     )
     assert skipped["physical_execution"] == {"controller": "none", "status": "skipped"}
     assert skipped["outputs"]["final_motion_npz"] is None
+    assert (Path(skipped["run_dir"]) / skipped["outputs"]["comparison_video"]).is_file()
+    assert sorted(p.name for p in (Path(skipped["run_dir"]) / "simulation").iterdir()) == [
+        "comparison.mp4",
+        "sim_kinematic_preview.jpg",
+    ]
 
 
