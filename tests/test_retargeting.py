@@ -253,3 +253,43 @@ def test_mink_retargeter_enforces_min_knee_and_self_collision_avoidance():
                 continue
             worst_sc = max(worst_sc, float(-c.dist))
     assert worst_sc < 0.004
+
+
+def test_mink_retargeter_recovers_from_inverted_shoulder_roll_trap():
+    """An arm trapped in an inverted shoulder-roll branch (r2=-3.3, r1=+2.09) must recover."""
+    from video_to_movement.retargeting import MinkHumanRetargeter
+
+    spec = load_robot_spec("config/robots/roban_s17/robot_roban_s17.yaml")
+    cfg = load_retargeting_config("config/robots/roban_s17/retargeting_roban_s17.yaml")
+    retargeter = MinkHumanRetargeter(spec, cfg, defer_arm_velocity_limits=True)
+
+    motion = _make_synthetic_smpl24_motion(t_len=2)
+    # Put right hand cleanly bent in front of chest
+    pts = motion.keypoints_3d[0].copy()
+    pts[19] = [0.05, -0.22, 1.15]  # R_ELB down-forward
+    pts[21] = [0.24, -0.06, 1.25]  # R_WRI in front of chest
+    targets = retargeter._build_frame_targets(pts, leg_scale=0.8, torso_scale=0.8, ground_z=0.0)
+
+    # Deliberately trap right arm in the inverted gimbal branch seen on overhead dances
+    q = retargeter.configuration.data.qpos.copy()
+    for name, val in (
+        ("zarm_r1_joint", 2.09),
+        ("zarm_r2_joint", -3.30),
+        ("zarm_r3_joint", 1.57),
+        ("zarm_r4_joint", 0.05),
+    ):
+        jid = retargeter.model.joint(name).id
+        q[retargeter.model.jnt_qposadr[jid]] = val
+    retargeter.configuration.update(q)
+
+    err_before = retargeter._arm_direction_error_rad(retargeter.configuration.data, "r", targets)
+    assert err_before > np.deg2rad(45.0)
+    assert retargeter._recover_arm_branches(targets) is True
+    err_after = retargeter._arm_direction_error_rad(retargeter.configuration.data, "r", targets)
+    r2_after = float(
+        retargeter.configuration.data.qpos[
+            retargeter.model.jnt_qposadr[retargeter.model.joint("zarm_r2_joint").id]
+        ]
+    )
+    assert err_after < np.deg2rad(15.0)
+    assert abs(r2_after) < 2.0

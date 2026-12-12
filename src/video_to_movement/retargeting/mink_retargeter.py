@@ -297,46 +297,147 @@ class MinkHumanRetargeter:
         torso_scale = float(np.clip(self.robot_torso_h / max(human_torso_h, 0.2), 0.4, 1.3))
         return leg_scale, torso_scale
 
+    def _arm_direction_error_rad(
+        self,
+        data: mj.MjData,
+        side: str,
+        targets: Dict[str, mink.SE3],
+    ) -> float:
+        """Max angular error (rad) of upper-arm and forearm +Z axes in torso frame."""
+        base = self.model.body("base_link").id
+        torso = data.xmat[base].reshape(3, 3)
+        errs = []
+        for number in (3, 4):
+            name = f"zarm_{side}{number}_link"
+            bid = self.model.body(name).id
+            cur_z = torso.T @ data.xmat[bid].reshape(3, 3)[:, 2]
+            tgt_z = targets[name].rotation().as_matrix()[:, 2]
+            errs.append(float(np.arccos(np.clip(np.dot(cur_z, tgt_z), -1.0, 1.0))))
+        return max(errs)
+
+    def _solve_arm_branch(
+        self,
+        data: mj.MjData,
+        side: str,
+        targets: Dict[str, mink.SE3],
+        *,
+        continuity_weight: float = 0.01,
+    ) -> Tuple[np.ndarray, float, bool]:
+        """Solve 4-DoF arm IK from bounded multi-start seeds in the anatomical branch."""
+        model = self.model
+        base = model.body("base_link").id
+        ids = [model.joint(f"zarm_{side}{number}_joint").id for number in range(1, 5)]
+        indices = model.jnt_qposadr[ids]
+        lower, upper = model.jnt_range[ids].T
+        arms = [f"zarm_{side}{number}_link" for number in (3, 4)]
+        bodies = [model.body(name).id for name in arms]
+        tgt_rot = np.stack([targets[name].rotation().as_matrix() for name in arms])
+        tgt_z = tgt_rot[:, :, 2]
+        tgt_y = tgt_rot[:, :, 1]
+        start = data.qpos[indices].copy()
+        bend = -np.arccos(np.clip(tgt_z[0] @ tgt_z[1], -1.0, 1.0))
+        roll_sign = 1.0 if side == "l" else -1.0
+
+        def residual(q: np.ndarray) -> np.ndarray:
+            data.qpos[indices] = q
+            mj.mj_kinematics(model, data)
+            torso = data.xmat[base].reshape(3, 3)
+            mats = data.xmat[bodies].reshape(-1, 3, 3)
+            z_err = (mats[:, :, 2] @ torso - tgt_z).ravel()
+            # Weakly align elbow hinge +Y so shoulder doesn't flip into inverted-elbow branch.
+            y_err = 0.25 * (mats[:, :, 1] @ torso - tgt_y).ravel()
+            # Prefer natural shoulder-roll hemisphere (|roll| <= 2.0 rad) over >180 deg wrap.
+            roll_excess = max(0.0, abs(float(q[1])) - 2.0)
+            return np.concatenate((z_err, y_err, np.array([0.4 * roll_excess])))
+
+        best = start.copy()
+        best_score = float(np.linalg.norm(residual(start)))
+        changed = False
+        seeds = (
+            (start[0], start[1], start[2], start[3]),
+            (0.0, 0.0, 0.0, bend),
+            (-1.5, 0.2 * roll_sign, 0.0, bend),
+            (-2.4, 0.3 * roll_sign, 0.0, bend),
+            (-2.4, 0.3 * roll_sign, 1.0 * roll_sign, bend),
+            (-2.4, 0.3 * roll_sign, -1.0 * roll_sign, bend),
+            (-0.8, 1.2 * roll_sign, 0.0, bend),
+            (0.0, 1.4 * roll_sign, 0.0, bend),
+            (-1.2, 0.0, 1.1 * roll_sign, bend),
+            (-1.2, 0.0, -1.1 * roll_sign, bend),
+            (1.2, 0.2 * roll_sign, 0.0, bend),
+        )
+        for seed in seeds:
+            initial = np.clip(seed, lower, upper)
+            fit = least_squares(residual, initial, bounds=(lower, upper), max_nfev=45)
+            score = float(np.linalg.norm(fit.fun)) + continuity_weight * float(
+                np.linalg.norm(fit.x - start)
+            )
+            if score >= best_score:
+                continue
+            data.qpos[indices] = fit.x
+            mj.mj_forward(model, data)
+            if any(
+                c.dist < -0.002 and self._floor_id not in (c.geom1, c.geom2)
+                for c in data.contact
+            ):
+                continue
+            best, best_score, changed = fit.x.copy(), score, True
+        data.qpos[indices] = best
+        mj.mj_kinematics(model, data)
+        return best, self._arm_direction_error_rad(data, side, targets), changed
+
     def _seed_arms(self, targets: Dict[str, mink.SE3]) -> None:
         """Find each first-frame arm direction from several bounded initial poses."""
-        model = self.model
-        data = mj.MjData(model)
+        data = mj.MjData(self.model)
         data.qpos[:] = self.configuration.data.qpos
-        base = model.body("base_link").id
         for side, *_ in _ARM_SIDES:
-            ids = [model.joint(f"zarm_{side}{number}_joint").id for number in range(1, 5)]
-            indices = model.jnt_qposadr[ids]
-            lower, upper = model.jnt_range[ids].T
-            arms = [f"zarm_{side}{number}_link" for number in (3, 4)]
-            bodies = [model.body(name).id for name in arms]
-            target = np.stack([targets[name].rotation().as_matrix()[:, 2] for name in arms])
-            start = data.qpos[indices].copy()
-            bend = -np.arccos(np.clip(target[0] @ target[1], -1.0, 1.0))
-
-            def residual(q: np.ndarray) -> np.ndarray:
-                data.qpos[indices] = q
-                mj.mj_kinematics(model, data)
-                torso = data.xmat[base].reshape(3, 3)
-                z = data.xmat[bodies].reshape(-1, 3, 3)[:, :, 2]
-                return (z @ torso - target).ravel()
-
-            best = start
-            best_error = np.linalg.norm(residual(start))
-            # Explore shoulder pitch and axial rotation branches on both sides.
-            seeds = ((0, 0), (-1.6, 0), (1.6, 0), (0, -1.2), (0, 1.2), (-2.4, 1.2), (-2.4, -1.2))
-            for pitch, yaw in seeds:
-                initial = np.clip([pitch, 0.0, yaw, bend], lower, upper)
-                fit = least_squares(residual, initial, bounds=(lower, upper), max_nfev=45)
-                score = np.linalg.norm(fit.fun) + 0.01 * np.linalg.norm(fit.x - start)
-                if score >= best_error:
-                    continue
-                data.qpos[indices] = fit.x
-                mj.mj_forward(model, data)
-                if any(c.dist < -0.002 and self._floor_id not in (c.geom1, c.geom2) for c in data.contact):
-                    continue
-                best, best_error = fit.x, score
-            data.qpos[indices] = best
+            self._solve_arm_branch(data, side, targets, continuity_weight=0.01)
         self.configuration.update(data.qpos)
+
+    def _recover_arm_branches(
+        self,
+        targets: Dict[str, mink.SE3],
+        *,
+        prev_frame_q: np.ndarray | None = None,
+        dt_ik: float = 0.0,
+    ) -> bool:
+        """Escape shoulder gimbal-lock / inverted-roll local minima when arm error spikes."""
+        data = mj.MjData(self.model)
+        data.qpos[:] = self.configuration.data.qpos
+        mj.mj_kinematics(self.model, data)
+        recovered = False
+        enforce_arm_vlim = (
+            self.cfg.use_velocity_limit
+            and not self.defer_arm_velocity_limits
+            and prev_frame_q is not None
+            and dt_ik > 0.0
+        )
+        for side, *_ in _ARM_SIDES:
+            curr_err = self._arm_direction_error_rad(data, side, targets)
+            roll_jid = self.model.joint(f"zarm_{side}2_joint").id
+            roll_val = float(data.qpos[self.model.jnt_qposadr[roll_jid]])
+            in_inverted_roll = abs(roll_val) > 2.0
+            if curr_err < np.deg2rad(45.0) and not (in_inverted_roll and curr_err > np.deg2rad(18.0)):
+                continue
+            prev_q = data.qpos.copy()
+            best_arm, new_err, changed = self._solve_arm_branch(
+                data, side, targets, continuity_weight=0.03
+            )
+            if changed and new_err < min(curr_err * 0.65, curr_err - np.deg2rad(12.0)):
+                if enforce_arm_vlim:
+                    ids = [self.model.joint(f"zarm_{side}{n}_joint").id for n in range(1, 5)]
+                    indices = self.model.jnt_qposadr[ids]
+                    max_step = self.cfg.max_joint_vel_rad_s * dt_ik
+                    delta = np.clip(best_arm - prev_frame_q[indices], -max_step, max_step)
+                    data.qpos[indices] = prev_frame_q[indices] + delta
+                    mj.mj_kinematics(self.model, data)
+                recovered = True
+            else:
+                data.qpos[:] = prev_q
+                mj.mj_kinematics(self.model, data)
+        if recovered:
+            self.configuration.update(data.qpos)
+        return recovered
 
     @staticmethod
     def _foot_pitch(points: np.ndarray) -> np.ndarray:
@@ -547,6 +648,32 @@ class MinkHumanRetargeter:
                 if prev_err - curr_err < 1e-5:
                     break
                 prev_err = curr_err
+
+            if t > 0 and self._recover_arm_branches(
+                targets, prev_frame_q=qpos_seq[t - 1], dt_ik=dt_ik
+            ):
+                if not (self.cfg.use_velocity_limit and not self.defer_arm_velocity_limits):
+                    self.prev_pose_task.set_target_from_configuration(self.configuration)
+                    for _ in range(3):
+                        try:
+                            vel = mink.solve_ik(
+                                self.configuration,
+                                self.tasks,
+                                dt_step,
+                                solver=self.cfg.solver,
+                                damping=self.cfg.damping,
+                                limits=self.limits,
+                            )
+                        except mink.exceptions.NoSolutionFound:
+                            vel = mink.solve_ik(
+                                self.configuration,
+                                self.tasks,
+                                dt_step,
+                                solver=self.cfg.solver,
+                                damping=self.cfg.damping,
+                                limits=self._base_limits,
+                            )
+                        self.configuration.integrate_inplace(vel, dt_step)
 
             mj.mj_forward(self.model, self.configuration.data)
             qpos_seq[t] = self.configuration.data.qpos.copy()
