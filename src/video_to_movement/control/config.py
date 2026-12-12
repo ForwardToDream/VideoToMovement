@@ -14,7 +14,7 @@ from video_to_movement.common import load_robot_config
 
 @dataclass
 class ControlConfig:
-    """Simulation, PD control, safety, and fall termination parameters."""
+    """Simulation, PD control, safety, RL tracker, and fall termination parameters."""
 
     robot: str
     mjcf_xml: Path
@@ -33,6 +33,10 @@ class ControlConfig:
     emergency_damping_kd: float
     fall_min_base_height_m: float
     fall_max_roll_pitch_rad: float
+    default_standing_dof_pos_xml: np.ndarray | None = None
+    rl_policy_checkpoint: Path | None = None
+    rl_control_freq_hz: float = 50.0
+    rl_action_scale: float = 0.25
 
 
 def load_control_config(
@@ -67,6 +71,16 @@ def load_control_config(
         dtype=np.float64,
     )
 
+    default_standing = (
+        np.array(
+            [float(robot.default_standing_dof_pos.get(j["name"], 0.0)) for j in joints],
+            dtype=np.float64,
+        )
+        if robot.default_standing_dof_pos
+        else None
+    )
+    rl_ckpt_raw = rl.get("policy_checkpoint")
+
     return ControlConfig(
         robot=str(robot_name),
         mjcf_xml=Path(mjcf_xml),
@@ -85,4 +99,8 @@ def load_control_config(
         emergency_damping_kd=float(safety.get("emergency_damping_kd", 5.0)),
         fall_min_base_height_m=float(fall.get("min_base_height_m", 0.45)),
         fall_max_roll_pitch_rad=float(fall.get("max_roll_pitch_rad", 0.70)),
+        default_standing_dof_pos_xml=default_standing,
+        rl_policy_checkpoint=Path(rl_ckpt_raw) if rl_ckpt_raw else None,
+        rl_control_freq_hz=float(rl.get("control_freq_hz", 50.0)),
+        rl_action_scale=float(rl.get("action_scale", 0.25)),
     )

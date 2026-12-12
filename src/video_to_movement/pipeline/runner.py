@@ -14,7 +14,12 @@ from typing import Any, Dict
 
 import yaml
 
-from video_to_movement.control import JointPDController, load_control_config
+from video_to_movement.common import RobotTrajectoryData, save_robot_trajectory
+from video_to_movement.control import (
+    JointPDController,
+    RLMotionTrackingController,
+    load_control_config,
+)
 from video_to_movement.evaluation import (
     compute_motion_fidelity,
     compute_tracking_and_stability_metrics,
@@ -106,6 +111,8 @@ def run_pipeline(
     experiment: str | None = None,
     vision_store: str | Path | None = DEFAULT_VISION_STORE,
     refresh_vision: bool = False,
+    rl_policy: str | Path | None = None,
+    enable_rl_policy: bool = True,
 ) -> Dict[str, Any]:
     """Run the full pipeline from video or cached motion.npz into a new archive."""
     if (video_path is None) == (motion_path is None):
@@ -156,8 +163,25 @@ def run_pipeline(
     try:
         cfgs = snapshot_configs(run_dir, config_content, raw_cfg["configs"])
         store_path = Path(vision_store) if vision_store is not None else None
-        if src_motion is None and store_path == DEFAULT_VISION_STORE and not refresh_vision:
+        rl_policy_path = Path(rl_policy) if rl_policy is not None else None
+        if (
+            src_motion is None
+            and store_path == DEFAULT_VISION_STORE
+            and not refresh_vision
+            and rl_policy_path is None
+            and enable_rl_policy
+        ):
             report = _run_stages(src_video, cfgs, run_dir, render_video)
+        elif rl_policy_path is None and enable_rl_policy:
+            report = _run_stages(
+                src_video,
+                cfgs,
+                run_dir,
+                render_video,
+                motion_path=src_motion,
+                vision_store=store_path,
+                refresh_vision=refresh_vision,
+            )
         else:
             report = _run_stages(
                 src_video,
@@ -167,6 +191,8 @@ def run_pipeline(
                 motion_path=src_motion,
                 vision_store=store_path,
                 refresh_vision=refresh_vision,
+                rl_policy=rl_policy_path,
+                enable_rl_policy=enable_rl_policy,
             )
         report.update(run_id=run_dir.name, experiment=experiment_name)
         save_evaluation_report(report, run_dir / "report.json")
@@ -193,6 +219,8 @@ def _run_stages(
     motion_path: Path | None = None,
     vision_store: Path | None = DEFAULT_VISION_STORE,
     refresh_vision: bool = False,
+    rl_policy: Path | None = None,
+    enable_rl_policy: bool = True,
 ) -> Dict[str, Any]:
     human_dir = run_dir / "vision"
     retarget_dir = run_dir / "retargeting"
@@ -316,6 +344,96 @@ def _run_stages(
             out_path=sim_dir / "compare_kinematic.mp4",
         )
 
+    # Optional Stage 4b: Closed-loop RL whole-body physical tracking
+    resolved_rl_policy: Path | None = None
+    if enable_rl_policy:
+        if rl_policy is not None:
+            if not rl_policy.is_file():
+                raise FileNotFoundError(f"RL policy checkpoint not found: {rl_policy}")
+            resolved_rl_policy = rl_policy
+        elif ctrl_cfg.rl_policy_checkpoint is not None and ctrl_cfg.rl_policy_checkpoint.is_file():
+            resolved_rl_policy = ctrl_cfg.rl_policy_checkpoint
+
+    rl_sim = None
+    rl_exec_path: Path | None = None
+    compare_rl_video_path: Path | None = None
+    rl_metrics_report: Dict[str, Any] | None = None
+    if resolved_rl_policy is not None:
+        rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
+        rl_ctrl.reset(optimized_traj)
+        policy_dt = 1.0 / rl_ctrl.control_freq_hz
+        rl_sim = run_physics_rollout(
+            traj=optimized_traj,
+            mjcf_xml=ctrl_cfg.mjcf_xml,
+            state_ctrl_fn=rl_ctrl.compute_torques_from_state,
+            sim_dt=ctrl_cfg.sim_dt,
+            control_dt=ctrl_cfg.control_dt,
+            policy_dt=policy_dt,
+            fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
+            fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
+            output_dir=sim_dir,
+            render_preview=True,
+            render_video=render_video,
+            camera_distance=ctrl_cfg.camera_distance,
+            mode="physics_rl",
+            artifact_prefix="sim_physics_rl",
+            hud_label="Physics RL",
+            init_qvel_from_traj=True,
+        )
+        rl_exec_traj = RobotTrajectoryData(
+            robot_name=ctrl_cfg.robot,
+            fps=float(rl_sim.fps),
+            root_pos=rl_sim.sim_root_pos,
+            root_rot=rl_sim.sim_root_rot_xyzw,
+            dof_pos=rl_sim.sim_dof_pos,
+            joint_names=list(optimized_traj.joint_names),
+            quat_order="xyzw",
+            dof_vel=rl_sim.sim_dof_vel,
+            foot_contact=optimized_traj.foot_contact,
+            metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
+        )
+        rl_exec_path = save_robot_trajectory(rl_exec_traj, sim_dir / "rl_executed.npz")
+        if (
+            render_video
+            and rl_sim.video_path is not None
+            and compare_video_src is not None
+            and compare_video_src.is_file()
+        ):
+            compare_rl_video_path = render_three_panel_comparison(
+                source_video=compare_video_src,
+                human_motion=human_motion,
+                sim_video=rl_sim.video_path,
+                out_path=sim_dir / "compare_physics_rl.mp4",
+                title_right="Roban S17 (Physics RL)",
+            )
+        rl_metrics = compute_tracking_and_stability_metrics(
+            ref_traj=optimized_traj,
+            sim_root_pos=rl_sim.sim_root_pos,
+            sim_dof_pos=rl_sim.sim_dof_pos,
+            sim_com_pos=rl_sim.sim_com_pos,
+            foot_pos_l=rl_sim.foot_pos_l,
+            foot_pos_r=rl_sim.foot_pos_r,
+            torque_saturation_rate=rl_sim.torque_saturation_rate,
+            survived_steps=rl_sim.survived_steps,
+            total_steps=rl_sim.total_steps,
+        )
+        rl_fidelity = compute_motion_fidelity(
+            human_motion, optimized_traj, rl_exec_traj, cfgs["robot"]
+        )
+        rl_metrics_report = {
+            **rl_metrics,
+            "fell_at_step": rl_sim.fell_at_step,
+            "sim_dt_s": ctrl_cfg.sim_dt,
+            "control_dt_s": ctrl_cfg.control_dt,
+            "policy_dt_s": policy_dt,
+            "policy_checkpoint": str(resolved_rl_policy),
+            "actor_obs": rl_ctrl.meta.actor_obs,
+            "history_length": rl_ctrl.meta.history_length,
+            "human_to_rl_execution": (
+                rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
+            ),
+        }
+
     # 5. Quantitative evaluation
     vision_metrics = compute_vision_metrics(human_motion)
     retarget_metrics = compute_trajectory_metrics(
@@ -363,11 +481,15 @@ def _run_stages(
         "sim_kinematic_video": kin_sim.video_path,
         "sim_physics_video": phys_sim.video_path,
         "compare_kinematic_video": compare_video_path,
+        "sim_physics_rl_preview": rl_sim.preview_image_path if rl_sim is not None else None,
+        "sim_physics_rl_video": rl_sim.video_path if rl_sim is not None else None,
+        "sim_physics_rl_trajectory": rl_exec_path,
+        "compare_physics_rl_video": compare_rl_video_path,
     }
     missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]
     if missing_outputs:
         raise RuntimeError(f"Missing stage outputs: {', '.join(missing_outputs)}")
-    return {
+    report: Dict[str, Any] = {
         "video": str(compare_video_src) if compare_video_src is not None else None,
         "vision_source": vision_source,
         "robot": ctrl_cfg.robot,
@@ -390,6 +512,9 @@ def _run_stages(
             "control_dt_s": ctrl_cfg.control_dt,
         },
     }
+    if rl_metrics_report is not None:
+        report["physics_rl_sim_metrics"] = rl_metrics_report
+    return report
 
 
 def run_pipeline_batch(
@@ -404,6 +529,8 @@ def run_pipeline_batch(
     vision_store: str | Path | None = DEFAULT_VISION_STORE,
     refresh_vision: bool = False,
     continue_on_error: bool = True,
+    rl_policy: str | Path | None = None,
+    enable_rl_policy: bool = True,
 ) -> Dict[str, Any]:
     """Run downstream (or cached full) pipeline over a directory of videos or motion.npz files."""
     if (video_target is None) == (motion_target is None):
@@ -439,24 +566,29 @@ def run_pipeline_batch(
                 experiment=experiment_name,
                 vision_store=vision_store,
                 refresh_vision=refresh_vision,
+                rl_policy=rl_policy,
+                enable_rl_policy=enable_rl_policy,
             )
             pc = report.get("physical_constraints", {})
             om = report.get("optimization_metrics", {})
-            results.append(
-                {
-                    "clip": clip,
-                    "status": "succeeded",
-                    "run_id": report["run_id"],
-                    "run_dir": report["run_dir"],
-                    "vision_source": report.get("vision_source"),
-                    "physical_feasibility": report.get("physical_feasibility"),
-                    "grounded_foot_float_median_mm": pc.get("grounded_foot_float_median_mm"),
-                    "ground_penetration_frame_rate": pc.get("ground_penetration_frame_rate"),
-                    "self_collision_frame_rate": pc.get("self_collision_frame_rate"),
-                    "acc_limit_violation_rate": pc.get("acc_limit_violation_rate"),
-                    "rms_jerk_rad_s3": om.get("rms_jerk_rad_s3"),
-                }
-            )
+            rlm = report.get("physics_rl_sim_metrics") or {}
+            row = {
+                "clip": clip,
+                "status": "succeeded",
+                "run_id": report["run_id"],
+                "run_dir": report["run_dir"],
+                "vision_source": report.get("vision_source"),
+                "physical_feasibility": report.get("physical_feasibility"),
+                "grounded_foot_float_median_mm": pc.get("grounded_foot_float_median_mm"),
+                "ground_penetration_frame_rate": pc.get("ground_penetration_frame_rate"),
+                "self_collision_frame_rate": pc.get("self_collision_frame_rate"),
+                "acc_limit_violation_rate": pc.get("acc_limit_violation_rate"),
+                "rms_jerk_rad_s3": om.get("rms_jerk_rad_s3"),
+            }
+            if rlm:
+                row["rl_episode_survival_ratio"] = rlm.get("episode_survival_ratio")
+                row["rl_joint_tracking_rmse_rad"] = rlm.get("joint_tracking_rmse_rad")
+            results.append(row)
         except BaseException as exc:
             if not continue_on_error:
                 raise

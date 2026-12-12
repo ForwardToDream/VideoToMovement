@@ -44,9 +44,22 @@ def main() -> None:
     parser.add_argument("--runs-dir", help="Root directory for run archives (default: runs).")
     parser.add_argument("--experiment", help="Archive group (defaults to the pipeline name).")
     parser.add_argument("--render-video", action="store_true", help="Also export MP4 renders.")
+    parser.add_argument(
+        "--rl-policy",
+        help="Optional universal ONNX RL motion-tracking policy (overrides control.rl_tracker.policy_checkpoint).",
+    )
+    parser.add_argument(
+        "--no-rl-policy",
+        action="store_true",
+        help="Disable automatic RL tracking rollout even when a checkpoint exists.",
+    )
     args = parser.parse_args()
 
     store = None if args.no_vision_cache else args.vision_store
+    rl_kwargs = {
+        "rl_policy": args.rl_policy,
+        "enable_rl_policy": not args.no_rl_policy,
+    }
 
     if args.motion is not None:
         m_path = Path(args.motion)
@@ -59,6 +72,7 @@ def main() -> None:
                 runs_dir=args.runs_dir,
                 experiment=args.experiment,
                 vision_store=store,
+                **rl_kwargs,
             )
         else:
             result = run_pipeline_batch(
@@ -69,6 +83,7 @@ def main() -> None:
                 runs_dir=args.runs_dir,
                 experiment=args.experiment,
                 vision_store=store,
+                **rl_kwargs,
             )
     else:
         v_path = Path(args.video)
@@ -81,6 +96,7 @@ def main() -> None:
                 experiment=args.experiment,
                 vision_store=store,
                 refresh_vision=args.refresh_vision,
+                **rl_kwargs,
             )
         else:
             result = run_pipeline(
@@ -91,6 +107,7 @@ def main() -> None:
                 experiment=args.experiment,
                 vision_store=store,
                 refresh_vision=args.refresh_vision,
+                **rl_kwargs,
             )
 
     print(json.dumps(result, indent=2, ensure_ascii=False))

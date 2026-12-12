@@ -266,7 +266,9 @@ def run_kinematic_playback(
 def run_physics_rollout(
     traj: RobotTrajectoryData,
     mjcf_xml: str | Path,
-    compute_ctrl_fn: Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]],
+    compute_ctrl_fn: Optional[
+        Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]
+    ] = None,
     sim_dt: float = 0.002,
     fall_min_base_height_m: float = 0.45,
     fall_max_roll_pitch_rad: float = 0.70,
@@ -277,8 +279,18 @@ def run_physics_rollout(
     render_size: Tuple[int, int] = (640, 480),
     *,
     control_dt: float | None = None,
+    state_ctrl_fn: Optional[
+        Callable[[np.ndarray, np.ndarray, int, bool], Tuple[np.ndarray, np.ndarray]]
+    ] = None,
+    policy_dt: float | None = None,
+    mode: str = "physics_pd",
+    artifact_prefix: str = "sim_physics",
+    hud_label: str | None = None,
+    init_qvel_from_traj: bool = False,
 ) -> SimulationResult:
-    """Track trajectory samples with periodic PD updates and held controls between updates."""
+    """Track trajectory samples with periodic PD or closed-loop whole-body RL control."""
+    if compute_ctrl_fn is None and state_ctrl_fn is None:
+        raise ValueError("Provide either compute_ctrl_fn or state_ctrl_fn")
     control_dt = sim_dt if control_dt is None else control_dt
     if not np.isfinite(sim_dt) or sim_dt <= 0.0:
         raise ValueError("sim_dt must be finite and positive")
@@ -286,6 +298,8 @@ def run_physics_rollout(
         raise ValueError("control_dt must be finite and at least sim_dt")
     if not np.isfinite(traj.fps) or traj.fps <= 0.0:
         raise ValueError("trajectory fps must be finite and positive")
+    if policy_dt is not None and (not np.isfinite(policy_dt) or policy_dt < control_dt):
+        raise ValueError("policy_dt must be finite and at least control_dt")
 
     model = _load_playback_model(mjcf_xml, traj)
     model.opt.timestep = float(sim_dt)
@@ -299,6 +313,8 @@ def run_physics_rollout(
     ref_dt = 1.0 / float(traj.fps)
     sim_steps_per_ref = ref_dt / sim_dt
     sim_steps_per_control = control_dt / sim_dt
+    eff_policy_dt = ref_dt if policy_dt is None else float(policy_dt)
+    sim_steps_per_policy = eff_policy_dt / sim_dt
 
     rr_wxyz = (
         traj.root_rot[:, [3, 0, 1, 2]] if traj.quat_order == "xyzw" else traj.root_rot
@@ -307,11 +323,17 @@ def run_physics_rollout(
     if qd_ref is None:
         qd_ref = np.gradient(traj.dof_pos, ref_dt, axis=0) if t_len > 1 else np.zeros_like(traj.dof_pos)
 
-    # Initialize robot cleanly at frame 0 pose
+    # Initialize robot cleanly at frame 0 pose (and optional reference velocity)
     data.qpos[:3] = traj.root_pos[0]
     data.qpos[3:7] = rr_wxyz[0]
     data.qpos[7 : 7 + n_dof] = traj.dof_pos[0]
     data.qvel[:] = 0.0
+    if init_qvel_from_traj and t_len > 1:
+        q0 = np.concatenate((traj.root_pos[0], rr_wxyz[0], traj.dof_pos[0]))
+        q1 = np.concatenate((traj.root_pos[1], rr_wxyz[1], traj.dof_pos[1]))
+        mj.mj_differentiatePos(model, data.qvel, ref_dt, q0, q1)
+        if traj.dof_vel is not None:
+            data.qvel[6 : 6 + n_dof] = traj.dof_vel[0]
     mj.mj_forward(model, data)
 
     sim_root_pos = np.zeros((t_len, 3), dtype=np.float64)
@@ -333,8 +355,9 @@ def run_physics_rollout(
         renderer = mj.Renderer(model, height=vid_h, width=vid_w)
     writer = None
     vid_path: Optional[Path] = None
+    label = hud_label or ("Physics RL" if mode == "physics_rl" else "Physics PD")
     if render_video and output_dir is not None:
-        vid_path = Path(output_dir) / "sim_physics.mp4"
+        vid_path = Path(output_dir) / f"{artifact_prefix}.mp4"
         vid_path.parent.mkdir(parents=True, exist_ok=True)
         writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), traj.fps, (vid_w, vid_h))
 
@@ -345,6 +368,8 @@ def run_physics_rollout(
     physics_step = 0
     control_updates = 0
     next_control_step = 0
+    policy_updates = 0
+    next_policy_step = 0
 
     try:
         for t in range(t_len):
@@ -354,12 +379,25 @@ def run_physics_rollout(
             frame_end_step = round((t + 1) * sim_steps_per_ref)
             while physics_step < frame_end_step:
                 if physics_step == next_control_step:
-                    ctrl, sat = compute_ctrl_fn(
-                        data.qpos[7 : 7 + n_dof],
-                        data.qvel[6 : 6 + n_dof],
-                        q_des,
-                        qd_des,
-                    )
+                    if state_ctrl_fn is not None:
+                        update_policy = physics_step >= next_policy_step
+                        ctrl, sat = state_ctrl_fn(
+                            data.qpos,
+                            data.qvel,
+                            t,
+                            update_policy,
+                        )
+                        if update_policy:
+                            policy_updates += 1
+                            next_policy_step = round(policy_updates * sim_steps_per_policy)
+                    else:
+                        assert compute_ctrl_fn is not None
+                        ctrl, sat = compute_ctrl_fn(
+                            data.qpos[7 : 7 + n_dof],
+                            data.qvel[6 : 6 + n_dof],
+                            q_des,
+                            qd_des,
+                        )
                     data.ctrl[:] = ctrl
                     sat_count += int(np.sum(sat))
                     total_ctrl_elements += int(sat.size)
@@ -391,7 +429,7 @@ def run_physics_rollout(
                     sampled_frames.append((t, t / traj.fps, rgb.copy()))
                 if writer is not None:
                     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                    _draw_hud(bgr, f"Physics PD t={t / traj.fps:.2f}s")
+                    _draw_hud(bgr, f"{label} t={t / traj.fps:.2f}s")
                     writer.write(bgr)
     finally:
         if renderer is not None:
@@ -406,12 +444,12 @@ def run_physics_rollout(
     if render_preview and sampled_frames and output_dir is not None:
         preview_path = _render_contact_sheet(
             sampled_frames,
-            Path(output_dir) / "sim_physics_preview.jpg",
-            "Physics PD",
+            Path(output_dir) / f"{artifact_prefix}_preview.jpg",
+            label,
         )
 
     return SimulationResult(
-        mode="physics_pd",
+        mode=mode,
         fps=float(traj.fps),
         sim_root_pos=sim_root_pos,
         sim_root_rot_xyzw=sim_root_rot,
