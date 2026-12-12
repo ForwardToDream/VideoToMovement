@@ -1,13 +1,38 @@
-"""Control stage: PD tracking baseline and universal ONNX RL motion tracker."""
+"""Control stage: PD baseline, universal ONNX RL motion tracker, and SuperMimic training."""
 
-from .config import ControlConfig, load_control_config
+from .config import ControlConfig, RLTrackerConfig, load_control_config
 from .pd import JointPDController
 from .rl_tracker import RLMotionTrackingController, RLPolicyMeta
+from .supermimic_trainer import (
+    MODEL_PRESETS,
+    MotionDatasetEntry,
+    SuperMimicTrainConfig,
+    build_training_mjcf_spec,
+    compute_rl_action_scale,
+    evaluate_supermimic_policy_gpu,
+    export_trajectories_for_supermimic,
+    export_universal_onnx,
+    install_rl_checkpoint,
+    load_motion_dataset_from_batch,
+    train_supermimic_policy,
+)
 
 __all__ = [
     "ControlConfig",
     "JointPDController",
+    "MODEL_PRESETS",
+    "MotionDatasetEntry",
     "RLMotionTrackingController",
     "RLPolicyMeta",
+    "RLTrackerConfig",
+    "SuperMimicTrainConfig",
+    "build_training_mjcf_spec",
+    "compute_rl_action_scale",
+    "evaluate_supermimic_policy_gpu",
+    "export_trajectories_for_supermimic",
+    "export_universal_onnx",
+    "install_rl_checkpoint",
     "load_control_config",
+    "load_motion_dataset_from_batch",
+    "train_supermimic_policy",
 ]

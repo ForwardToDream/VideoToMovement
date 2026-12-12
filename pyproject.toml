@@ -31,6 +31,9 @@ retargeting = [
     "qpsolvers[daqp]>=4.3",
     "daqp>=0.5",
 ]
+control-rl = [
+    "onnxruntime>=1.20",
+]
 dev = [
     "pytest>=7.4",
     "ruff>=0.4",

@@ -55,15 +55,47 @@ control:
       lower_body_posture: 1.0
       torque_reg: 1.0e-4
 
-  # Stage 3 RL motion tracking interface (Isaac Lab / MuJoCo deployment)
+  # Stage 3 RL physical motion tracking (formal pipeline endpoint: SuperMimic GenCoord -> ONNX)
   rl_tracker:
+    backend: "supermimic_gencoord"
+    require_for_pipeline: true
     reference_repos:
-      - "reference/third_party/control_and_rl/TWIST"
-      - "reference/third_party/control_and_rl/PBHC"
-      - "reference/third_party/control_and_rl/ASAP"
+      - "reference/third_party/control_and_rl/supermimic"
+      - "reference/third_party/control_and_rl/mjlab_research"
     control_freq_hz: 50.0
     action_scale: 0.25
+    action_scale_mult: 0.5
+    action_scale_min: 0.25
+    action_scale_max: 0.55
     policy_checkpoint: "data/checkpoints/rl_tracker_roban_s17.onnx"
+    actor_obs: "proprio"
+    history_length: 4
+    horizon: 16
+    model_size: "compact"
+    num_envs: 512
+    solver_iters: 25
+    solver_ls_iters: 40
+    nconmax: 48
+    njmax: 256
+    anchor_body_name: "base_link"
+    tracked_body_names:
+      - "base_link"
+      - "leg_l2_link"
+      - "leg_l4_link"
+      - "leg_l6_link"
+      - "leg_r2_link"
+      - "leg_r4_link"
+      - "leg_r6_link"
+      - "waist_yaw_link"
+      - "zarm_l2_link"
+      - "zarm_l4_link"
+      - "zarm_r2_link"
+      - "zarm_r4_link"
+    # Clean analytical foot sole capsules matching biped_s17.xml footprint (bottom z=-0.040)
+    foot_capsules:
+      - {fromto: "-0.048 -0.0365 -0.035 0.146 -0.0365 -0.035", radius: 0.005}
+      - {fromto: "-0.048 0.0 -0.035 0.146 0.0 -0.035", radius: 0.005}
+      - {fromto: "-0.048 0.0365 -0.035 0.146 0.0365 -0.035", radius: 0.005}
     fall_termination:
       min_base_height_m: 0.45
       max_roll_pitch_rad: 0.70

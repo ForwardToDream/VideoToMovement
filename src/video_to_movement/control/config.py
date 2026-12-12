@@ -1,15 +1,41 @@
-"""Configuration dataclasses and YAML loaders for robot control & simulation."""
+"""Configuration dataclasses and YAML loaders for robot control, RL tracking, and simulation."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 import numpy as np
 import yaml
 
 from video_to_movement.common import load_robot_config
+
+
+@dataclass(frozen=True)
+class RLTrackerConfig:
+    """Formal RL whole-body tracking training & deployment parameters."""
+
+    backend: str = "supermimic_gencoord"
+    require_for_pipeline: bool = True
+    policy_checkpoint: Path | None = None
+    control_freq_hz: float = 50.0
+    action_scale: float = 0.25
+    action_scale_mult: float = 0.5
+    action_scale_min: float = 0.25
+    action_scale_max: float = 0.55
+    actor_obs: str = "proprio"
+    history_length: int = 4
+    horizon: int = 16
+    model_size: str = "compact"
+    num_envs: int = 512
+    solver_iters: int = 25
+    solver_ls_iters: int = 40
+    nconmax: int = 48
+    njmax: int = 256
+    anchor_body_name: str = "base_link"
+    tracked_body_names: Tuple[str, ...] = ()
+    foot_capsules: Tuple[Tuple[str, float], ...] = ()
 
 
 @dataclass
@@ -37,6 +63,7 @@ class ControlConfig:
     rl_policy_checkpoint: Path | None = None
     rl_control_freq_hz: float = 50.0
     rl_action_scale: float = 0.25
+    rl_tracker: RLTrackerConfig = field(default_factory=RLTrackerConfig)
 
 
 def load_control_config(
@@ -70,7 +97,6 @@ def load_control_config(
         [float(gains_map.get(j["name"], {}).get("kd", 2.0)) for j in joints],
         dtype=np.float64,
     )
-
     default_standing = (
         np.array(
             [float(robot.default_standing_dof_pos.get(j["name"], 0.0)) for j in joints],
@@ -80,6 +106,39 @@ def load_control_config(
         else None
     )
     rl_ckpt_raw = rl.get("policy_checkpoint")
+    rl_ckpt = Path(rl_ckpt_raw) if rl_ckpt_raw else None
+    foot_capsules = tuple(
+        (str(item["fromto"]), float(item["radius"]))
+        for item in (rl.get("foot_capsules") or ())
+    )
+    tracked_bodies = tuple(str(b) for b in (rl.get("tracked_body_names") or ()))
+    rl_tracker = RLTrackerConfig(
+        backend=str(rl.get("backend", "supermimic_gencoord")),
+        require_for_pipeline=bool(rl.get("require_for_pipeline", True)),
+        policy_checkpoint=rl_ckpt,
+        control_freq_hz=float(rl.get("control_freq_hz", 50.0)),
+        action_scale=float(rl.get("action_scale", 0.25)),
+        action_scale_mult=float(rl.get("action_scale_mult", 0.5)),
+        action_scale_min=float(rl.get("action_scale_min", 0.25)),
+        action_scale_max=float(rl.get("action_scale_max", 0.55)),
+        actor_obs=str(rl.get("actor_obs", "proprio")),
+        history_length=int(rl.get("history_length", 4)),
+        horizon=int(rl.get("horizon", 16)),
+        model_size=str(rl.get("model_size", "compact")),
+        num_envs=int(rl.get("num_envs", 512)),
+        solver_iters=int(rl.get("solver_iters", 25)),
+        solver_ls_iters=int(rl.get("solver_ls_iters", 40)),
+        nconmax=int(rl.get("nconmax", 48)),
+        njmax=int(rl.get("njmax", 256)),
+        anchor_body_name=str(
+            rl.get(
+                "anchor_body_name",
+                robot.pose_landmarks.torso if robot.pose_landmarks is not None else "base_link",
+            )
+        ),
+        tracked_body_names=tracked_bodies,
+        foot_capsules=foot_capsules,
+    )
 
     return ControlConfig(
         robot=str(robot_name),
@@ -100,7 +159,8 @@ def load_control_config(
         fall_min_base_height_m=float(fall.get("min_base_height_m", 0.45)),
         fall_max_roll_pitch_rad=float(fall.get("max_roll_pitch_rad", 0.70)),
         default_standing_dof_pos_xml=default_standing,
-        rl_policy_checkpoint=Path(rl_ckpt_raw) if rl_ckpt_raw else None,
-        rl_control_freq_hz=float(rl.get("control_freq_hz", 50.0)),
-        rl_action_scale=float(rl.get("action_scale", 0.25)),
+        rl_policy_checkpoint=rl_ckpt,
+        rl_control_freq_hz=rl_tracker.control_freq_hz,
+        rl_action_scale=rl_tracker.action_scale,
+        rl_tracker=rl_tracker,
     )

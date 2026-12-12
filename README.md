@@ -1,6 +1,6 @@
 # VideoToMovement
 
-从单目 RGB 舞蹈视频生成 Roban S17 原地舞蹈轨迹，并用 MuJoCo 回放和评估。
+从单目 RGB 舞蹈视频生成 Roban S17 **物理世界可执行**的全身舞蹈动作（视觉提取 → 重定向 → 轨迹优化 → RL 闭环物理跟踪与 MuJoCo 仿真验证）。
 
 ## 项目导航
 

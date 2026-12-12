@@ -14,7 +14,11 @@ from typing import Any, Dict
 
 import yaml
 
-from video_to_movement.common import RobotTrajectoryData, save_robot_trajectory
+from video_to_movement.common import (
+    RobotTrajectoryData,
+    save_robot_trajectory,
+    save_trajectory_pkl,
+)
 from video_to_movement.control import (
     JointPDController,
     RLMotionTrackingController,
@@ -344,20 +348,28 @@ def _run_stages(
             out_path=sim_dir / "compare_kinematic.mp4",
         )
 
-    # Optional Stage 4b: Closed-loop RL whole-body physical tracking
+    # 4b. Closed-loop RL whole-body physical execution (official pipeline endpoint)
     resolved_rl_policy: Path | None = None
     if enable_rl_policy:
-        if rl_policy is not None:
-            if not rl_policy.is_file():
-                raise FileNotFoundError(f"RL policy checkpoint not found: {rl_policy}")
-            resolved_rl_policy = rl_policy
-        elif ctrl_cfg.rl_policy_checkpoint is not None and ctrl_cfg.rl_policy_checkpoint.is_file():
-            resolved_rl_policy = ctrl_cfg.rl_policy_checkpoint
+        candidate = rl_policy if rl_policy is not None else ctrl_cfg.rl_policy_checkpoint
+        if candidate is not None and candidate.is_file():
+            resolved_rl_policy = candidate
+        elif rl_policy is not None or ctrl_cfg.rl_tracker.require_for_pipeline:
+            hint = (
+                "Train and install one via: "
+                "runtime/tracking-gpu/bin/python -m video_to_movement.control train <batch.json> --out <dir> --install "
+                "(or pass --allow-kinematic-only for diagnostic/bootstrap kinematic runs)."
+            )
+            raise FileNotFoundError(
+                f"RL policy checkpoint required for physical execution was not found: {candidate}. {hint}"
+            )
 
     rl_sim = None
-    rl_exec_path: Path | None = None
-    compare_rl_video_path: Path | None = None
+    final_motion_npz: Path | None = None
+    final_motion_pkl: Path | None = None
+    compare_physical_video_path: Path | None = None
     rl_metrics_report: Dict[str, Any] | None = None
+    physical_execution: Dict[str, Any] = {"controller": "none", "status": "skipped"}
     if resolved_rl_policy is not None:
         rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
         rl_ctrl.reset(optimized_traj)
@@ -392,18 +404,19 @@ def _run_stages(
             foot_contact=optimized_traj.foot_contact,
             metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
         )
-        rl_exec_path = save_robot_trajectory(rl_exec_traj, sim_dir / "rl_executed.npz")
+        final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
+        final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
         if (
             render_video
             and rl_sim.video_path is not None
             and compare_video_src is not None
             and compare_video_src.is_file()
         ):
-            compare_rl_video_path = render_three_panel_comparison(
+            compare_physical_video_path = render_three_panel_comparison(
                 source_video=compare_video_src,
                 human_motion=human_motion,
                 sim_video=rl_sim.video_path,
-                out_path=sim_dir / "compare_physics_rl.mp4",
+                out_path=sim_dir / "compare_physical.mp4",
                 title_right="Roban S17 (Physics RL)",
             )
         rl_metrics = compute_tracking_and_stability_metrics(
@@ -432,6 +445,17 @@ def _run_stages(
             "human_to_rl_execution": (
                 rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
             ),
+        }
+        physical_execution = {
+            "controller": "rl_tracker",
+            "status": "passed" if rl_sim.fell_at_step is None else "fell",
+            "survived_steps": int(rl_sim.survived_steps),
+            "total_steps": int(rl_sim.total_steps),
+            "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
+            "fell_at_step": rl_sim.fell_at_step,
+            "dof_tracking_rmse_rad": float(rl_metrics["dof_tracking_rmse_rad"]),
+            "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
+            "policy_checkpoint": str(resolved_rl_policy),
         }
 
     # 5. Quantitative evaluation
@@ -483,8 +507,9 @@ def _run_stages(
         "compare_kinematic_video": compare_video_path,
         "sim_physics_rl_preview": rl_sim.preview_image_path if rl_sim is not None else None,
         "sim_physics_rl_video": rl_sim.video_path if rl_sim is not None else None,
-        "sim_physics_rl_trajectory": rl_exec_path,
-        "compare_physics_rl_video": compare_rl_video_path,
+        "final_motion_npz": final_motion_npz,
+        "final_motion_pkl": final_motion_pkl,
+        "compare_physical_video": compare_physical_video_path,
     }
     missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]
     if missing_outputs:
@@ -504,6 +529,7 @@ def _run_stages(
         "optimization_summary": optimized_traj.metadata.get("trajectory_opt", {}),
         "physical_constraints": optimized_traj.metadata.get("physical_constraints", {}),
         "physical_feasibility": optimized_traj.metadata["physical_feasibility"],
+        "physical_execution": physical_execution,
         "kinematic_sim_metrics": kin_metrics,
         "physics_pd_sim_metrics": {
             **phys_metrics,
@@ -571,7 +597,7 @@ def run_pipeline_batch(
             )
             pc = report.get("physical_constraints", {})
             om = report.get("optimization_metrics", {})
-            rlm = report.get("physics_rl_sim_metrics") or {}
+            pe = report.get("physical_execution") or {}
             row = {
                 "clip": clip,
                 "status": "succeeded",
@@ -579,15 +605,16 @@ def run_pipeline_batch(
                 "run_dir": report["run_dir"],
                 "vision_source": report.get("vision_source"),
                 "physical_feasibility": report.get("physical_feasibility"),
+                "physical_execution": pe,
                 "grounded_foot_float_median_mm": pc.get("grounded_foot_float_median_mm"),
                 "ground_penetration_frame_rate": pc.get("ground_penetration_frame_rate"),
                 "self_collision_frame_rate": pc.get("self_collision_frame_rate"),
                 "acc_limit_violation_rate": pc.get("acc_limit_violation_rate"),
                 "rms_jerk_rad_s3": om.get("rms_jerk_rad_s3"),
             }
-            if rlm:
-                row["rl_episode_survival_ratio"] = rlm.get("episode_survival_ratio")
-                row["rl_joint_tracking_rmse_rad"] = rlm.get("joint_tracking_rmse_rad")
+            if pe.get("controller") == "rl_tracker":
+                row["rl_episode_survival_ratio"] = pe.get("episode_survival_ratio")
+                row["rl_joint_tracking_rmse_rad"] = pe.get("dof_tracking_rmse_rad")
             results.append(row)
         except BaseException as exc:
             if not continue_on_error:

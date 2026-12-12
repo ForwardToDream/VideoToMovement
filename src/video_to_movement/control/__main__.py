@@ -1,0 +1,98 @@
+"""CLI for formal SuperMimic RL policy training, ONNX export, and GPU evaluation."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from video_to_movement.common import load_robot_config
+
+from .config import load_control_config
+from .supermimic_trainer import (
+    MODEL_PRESETS,
+    SuperMimicTrainConfig,
+    evaluate_supermimic_policy_gpu,
+    load_motion_dataset_from_batch,
+    train_supermimic_policy,
+)
+
+DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
+DEFAULT_CONTROL_CONFIG = Path("config/robots/roban_s17/control_roban_s17.yaml")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Train or evaluate the formal SuperMimic GenCoord RL tracking controller."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_train = sub.add_parser("train", help="Train a universal ONNX RL tracker on GPU.")
+    p_train.add_argument("batch", type=Path, help="Pipeline batch-*.json containing optimized clips.")
+    p_train.add_argument("--out", type=Path, required=True, help="Output run directory.")
+    p_train.add_argument("--robot-config", type=Path, default=DEFAULT_ROBOT_CONFIG)
+    p_train.add_argument("--control-config", type=Path, default=DEFAULT_CONTROL_CONFIG)
+    p_train.add_argument("--iterations", type=int, default=4001)
+    p_train.add_argument("--num-envs", type=int, default=None)
+    p_train.add_argument("--horizon", type=int, choices=(8, 16, 32), default=None)
+    p_train.add_argument("--actor-obs", choices=("proprio", "rep_state"), default=None)
+    p_train.add_argument("--history-length", type=int, default=None)
+    p_train.add_argument("--model-size", choices=tuple(MODEL_PRESETS), default=None)
+    p_train.add_argument("--log-interval", type=int, default=250)
+    p_train.add_argument("--seed", type=int, default=42)
+    p_train.add_argument("--holdout-every", type=int, default=4)
+    p_train.add_argument(
+        "--install",
+        action="store_true",
+        help="Install exported policy.onnx + policy_meta.json to control.rl_tracker.policy_checkpoint.",
+    )
+
+    p_eval = sub.add_parser("eval-gpu", help="Evaluate a trained run on held-out clips in mjlab GPU.")
+    p_eval.add_argument("run", type=Path, help="Completed training run directory.")
+    p_eval.add_argument("--robot-config", type=Path, default=DEFAULT_ROBOT_CONFIG)
+    p_eval.add_argument("--control-config", type=Path, default=DEFAULT_CONTROL_CONFIG)
+    p_eval.add_argument("--holdout-every", type=int, default=4)
+
+    args = parser.parse_args()
+    robot_cfg = load_robot_config(args.robot_config)
+    ctrl_cfg = load_control_config(args.control_config, args.robot_config)
+
+    if args.command == "train":
+        entries, fingerprint = load_motion_dataset_from_batch(
+            args.batch, ctrl_cfg, robot_cfg, holdout_every=args.holdout_every
+        )
+        tcfg = SuperMimicTrainConfig(
+            iterations=args.iterations,
+            num_envs=args.num_envs,
+            horizon=args.horizon,
+            actor_obs=args.actor_obs,
+            history_length=args.history_length,
+            model_size=args.model_size,
+            log_interval=args.log_interval,
+            seed=args.seed,
+        )
+        install_target = ctrl_cfg.rl_policy_checkpoint if args.install else None
+        result = train_supermimic_policy(
+            entries,
+            ctrl_cfg,
+            robot_cfg,
+            args.out,
+            tcfg,
+            batch_path=args.batch,
+            fingerprint=fingerprint,
+            install_target=install_target,
+        )
+    else:
+        meta = json.loads((args.run / "input.json").read_text(encoding="utf-8"))
+        entries, fingerprint = load_motion_dataset_from_batch(
+            Path(meta["batch"]), ctrl_cfg, robot_cfg, holdout_every=args.holdout_every
+        )
+        if meta.get("fingerprint") and meta["fingerprint"] != fingerprint:
+            raise ValueError("Reference batch or MJCF changed since training")
+        result = evaluate_supermimic_policy_gpu(args.run, entries, ctrl_cfg, robot_cfg)
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

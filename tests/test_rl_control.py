@@ -10,10 +10,14 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from video_to_movement.common import RobotTrajectoryData
+from video_to_movement.common import RobotTrajectoryData, load_robot_config
 from video_to_movement.control import (
     RLMotionTrackingController,
     RLPolicyMeta,
+    build_training_mjcf_spec,
+    compute_rl_action_scale,
+    export_trajectories_for_supermimic,
+    install_rl_checkpoint,
     load_control_config,
 )
 from video_to_movement.simulation import run_physics_rollout
@@ -202,7 +206,63 @@ def test_rl_policy_meta_rejects_unknown_format(tmp_path):
         RLPolicyMeta.from_json(bad)
 
 
-def test_pipeline_rl_policy_missing_file_raises(tmp_path, monkeypatch):
+def test_rl_tracker_config_and_clean_mjcf_spec_and_export(tmp_path):
+    import mujoco as mj
+
+    robot_cfg = load_robot_config("config/robots/roban_s17/robot_roban_s17.yaml")
+    ctrl_cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    rl = ctrl_cfg.rl_tracker
+    assert rl.require_for_pipeline is True
+    assert rl.actor_obs == "proprio"
+    assert rl.history_length == 4
+    assert len(rl.tracked_body_names) == 12
+    assert len(rl.foot_capsules) == 3
+
+    spec = build_training_mjcf_spec(ctrl_cfg, robot_cfg)
+    model = spec.compile()
+    assert model.njnt == 1 + 21
+    geom_types = [model.geom_type[i] for i in range(model.ngeom)]
+    assert int(mj.mjtGeom.mjGEOM_CYLINDER) not in geom_types
+    foot_geoms = [
+        mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i)
+        for i in range(model.ngeom)
+        if (mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or "").startswith("foot_")
+    ]
+    assert len(foot_geoms) == 6
+    for i in range(model.ngeom):
+        gname = mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or ""
+        if gname.startswith("foot_"):
+            assert model.geom_condim[i] == 3
+        else:
+            assert model.geom_condim[i] == 1
+
+    scales = compute_rl_action_scale(ctrl_cfg, robot_cfg)
+    assert list(scales.keys()) == list(robot_cfg.xml_order)
+    assert all(rl.action_scale_min <= v <= rl.action_scale_max for v in scales.values())
+
+    traj = _standing_traj(t_len=8, fps=50.0)
+    files = export_trajectories_for_supermimic([("demo", traj)], ctrl_cfg, robot_cfg, tmp_path / "npz")
+    assert len(files) == 1
+    with np.load(files[0]) as data:
+        assert data["root_quat_w"].shape == (8, 4)
+        assert data["joint_pos"].shape == (8, 21)
+        assert data["root_ang_vel_w"].shape == (8, 3)
+        assert data["joint_names"].tolist() == list(robot_cfg.xml_order)
+
+    src_onnx = tmp_path / "src.onnx"
+    src_meta = tmp_path / "src_meta.json"
+    src_onnx.write_bytes(b"onnx")
+    src_meta.write_text("{}", encoding="utf-8")
+    dst_onnx, dst_meta = install_rl_checkpoint(src_onnx, src_meta, tmp_path / "installed" / "tracker.onnx")
+    assert dst_onnx.read_bytes() == b"onnx"
+    assert dst_meta.name == "tracker_meta.json" and dst_meta.read_text(encoding="utf-8") == "{}"
+
+
+def test_pipeline_mandatory_rl_endpoint_and_explicit_bypass(tmp_path, monkeypatch):
+    import onnxruntime as ort
     from video_to_movement.common import HumanMotionData, save_human_motion
     from video_to_movement.pipeline import runner
 
@@ -223,11 +283,43 @@ def test_pipeline_rl_policy_missing_file_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "retarget_human_motion", lambda **kw: traj)
     monkeypatch.setattr(runner, "optimize_trajectory", lambda **kw: traj)
 
-    with pytest.raises(FileNotFoundError, match="RL policy checkpoint not found"):
+    # 1) Missing explicit policy fails loudly
+    with pytest.raises(FileNotFoundError, match="RL policy checkpoint required"):
         runner.run_pipeline(
             motion_path=m_path,
             runs_dir=tmp_path / "runs",
             experiment="rl_missing",
             rl_policy=tmp_path / "missing.onnx",
         )
+
+    # 2) Valid RL policy executes and writes final physical_motion.npz/.pkl + physical_execution
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    _write_meta(tmp_path / "ckpt", cfg) if (tmp_path / "ckpt").mkdir() is None else None
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _RecordingOrtSession(0.0))
+    ok = runner.run_pipeline(
+        motion_path=m_path,
+        runs_dir=tmp_path / "runs",
+        experiment="rl_ok",
+        rl_policy=tmp_path / "ckpt" / "policy.onnx",
+    )
+    run_dir = Path(ok["run_dir"])
+    assert ok["physical_execution"]["controller"] == "rl_tracker"
+    assert ok["physical_execution"]["status"] in {"passed", "fell"}
+    assert (run_dir / ok["outputs"]["final_motion_npz"]).is_file()
+    assert (run_dir / ok["outputs"]["final_motion_pkl"]).is_file()
+    assert (run_dir / ok["outputs"]["sim_physics_rl_preview"]).is_file()
+
+    # 3) Explicit bypass (--allow-kinematic-only / enable_rl_policy=False) marks skipped
+    skipped = runner.run_pipeline(
+        motion_path=m_path,
+        runs_dir=tmp_path / "runs",
+        experiment="rl_skip",
+        enable_rl_policy=False,
+    )
+    assert skipped["physical_execution"] == {"controller": "none", "status": "skipped"}
+    assert skipped["outputs"]["final_motion_npz"] is None
+
 

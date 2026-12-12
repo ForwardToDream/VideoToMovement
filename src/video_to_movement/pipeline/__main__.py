@@ -46,19 +46,21 @@ def main() -> None:
     parser.add_argument("--render-video", action="store_true", help="Also export MP4 renders.")
     parser.add_argument(
         "--rl-policy",
-        help="Optional universal ONNX RL motion-tracking policy (overrides control.rl_tracker.policy_checkpoint).",
+        help="Universal ONNX RL tracking policy (defaults to control.rl_tracker.policy_checkpoint).",
     )
     parser.add_argument(
+        "--allow-kinematic-only",
         "--no-rl-policy",
+        dest="allow_kinematic_only",
         action="store_true",
-        help="Disable automatic RL tracking rollout even when a checkpoint exists.",
+        help="Bypass mandatory RL physical execution (diagnostic or initial RL bootstrap batch only).",
     )
     args = parser.parse_args()
 
     store = None if args.no_vision_cache else args.vision_store
     rl_kwargs = {
         "rl_policy": args.rl_policy,
-        "enable_rl_policy": not args.no_rl_policy,
+        "enable_rl_policy": not args.allow_kinematic_only,
     }
 
     if args.motion is not None:
