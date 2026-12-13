@@ -43,6 +43,18 @@ def _slice_traj(traj: RobotTrajectoryData, start: int, length: int) -> RobotTraj
     )
 
 
+def _mean_finite(values: Sequence[float | None]) -> float | None:
+    valid = [float(v) for v in values if v is not None and np.isfinite(v)]
+    return float(np.mean(valid)) if valid else None
+
+
+def _round_opt(value: Any, ndigits: int, scale: float = 1.0) -> float | None:
+    if value is None:
+        return None
+    val = float(value)
+    return round(val * scale, ndigits) if np.isfinite(val) else None
+
+
 def _rollout_eval(
     ctrl: RLMotionTrackingController,
     ctrl_cfg,
@@ -63,6 +75,11 @@ def _rollout_eval(
             actions.append(ctrl.last_action)
         return tau, sat
 
+    foot_bodies = (
+        robot_cfg.pose_landmarks.ankles
+        if robot_cfg.pose_landmarks is not None
+        else ("leg_l6_link", "leg_r6_link")
+    )
     res = run_physics_rollout(
         traj,
         ctrl_cfg.mjcf_xml,
@@ -78,15 +95,14 @@ def _rollout_eval(
         mode="physics_rl",
         artifact_prefix="sim_physics_rl",
         init_qvel_from_traj=True,
+        foot_bodies=foot_bodies,
     )
     survived_s = (
         (res.survived_steps - 1) / traj.fps
         if res.fell_at_step is not None
         else (res.total_steps - 1) / traj.fps
     )
-    n_ok = max(res.survived_steps, 1)
-    q_err = res.sim_dof_pos[:n_ok] - traj.dof_pos[:n_ok]
-    root_err = np.linalg.norm(res.sim_root_pos[:n_ok] - traj.root_pos[:n_ok], axis=-1)
+    n_ok = min(max(int(res.survived_steps), 0), len(traj.dof_pos), len(res.sim_dof_pos))
     upper_idx = [
         i
         for i, j in enumerate(robot_cfg.joints)
@@ -97,17 +113,6 @@ def _rollout_eval(
         for i, j in enumerate(robot_cfg.joints)
         if j.get("group") in {"left_leg", "right_leg"}
     ]
-    upper_rmse = (
-        float(np.sqrt(np.mean(q_err[:, upper_idx] ** 2)))
-        if upper_idx
-        else float(np.sqrt(np.mean(q_err**2)))
-    )
-    leg_rmse = (
-        float(np.sqrt(np.mean(q_err[:, leg_idx] ** 2)))
-        if leg_idx
-        else float(np.sqrt(np.mean(q_err**2)))
-    )
-
     metrics = compute_tracking_and_stability_metrics(
         ref_traj=traj,
         sim_root_pos=res.sim_root_pos,
@@ -119,18 +124,38 @@ def _rollout_eval(
         survived_steps=res.survived_steps,
         total_steps=res.total_steps,
     )
-    exec_traj = RobotTrajectoryData(
-        robot_name=ctrl_cfg.robot,
-        fps=float(res.fps),
-        root_pos=res.sim_root_pos[:n_ok],
-        root_rot=res.sim_root_rot_xyzw[:n_ok],
-        dof_pos=res.sim_dof_pos[:n_ok],
-        joint_names=list(traj.joint_names),
-        quat_order="xyzw",
-        dof_vel=res.sim_dof_vel[:n_ok],
-    )
-    smooth = compute_trajectory_metrics(exec_traj)
-    ref_smooth = compute_trajectory_metrics(_slice_traj(traj, 0, n_ok))
+
+    if n_ok > 0:
+        q_err = res.sim_dof_pos[:n_ok] - traj.dof_pos[:n_ok]
+        root_err = np.linalg.norm(res.sim_root_pos[:n_ok] - traj.root_pos[:n_ok], axis=-1)
+        joint_rmse: float | None = float(np.sqrt(np.mean(q_err**2)))
+        upper_rmse: float | None = (
+            float(np.sqrt(np.mean(q_err[:, upper_idx] ** 2))) if upper_idx else joint_rmse
+        )
+        leg_rmse: float | None = (
+            float(np.sqrt(np.mean(q_err[:, leg_idx] ** 2))) if leg_idx else joint_rmse
+        )
+        root_pos_err: float | None = float(np.mean(root_err))
+        exec_traj = RobotTrajectoryData(
+            robot_name=ctrl_cfg.robot,
+            fps=float(res.fps),
+            root_pos=res.sim_root_pos[:n_ok],
+            root_rot=res.sim_root_rot_xyzw[:n_ok],
+            dof_pos=res.sim_dof_pos[:n_ok],
+            joint_names=list(traj.joint_names),
+            quat_order="xyzw",
+            dof_vel=res.sim_dof_vel[:n_ok],
+        )
+        smooth = compute_trajectory_metrics(exec_traj)
+        ref_smooth = compute_trajectory_metrics(_slice_traj(traj, 0, n_ok))
+        rms_jerk: float | None = float(smooth["rms_jerk_rad_s3"])
+        ref_rms_jerk: float | None = float(ref_smooth["rms_jerk_rad_s3"])
+        acc_gt6: float | None = float(smooth["acc_power_above_6hz_ratio"])
+        ref_acc_gt6: float | None = float(ref_smooth["acc_power_above_6hz_ratio"])
+    else:
+        joint_rmse = upper_rmse = leg_rmse = root_pos_err = None
+        rms_jerk = ref_rms_jerk = acc_gt6 = ref_acc_gt6 = None
+
     act_arr = np.asarray(actions, dtype=np.float64)
     action_da_rms = (
         float(np.sqrt(np.mean(np.diff(act_arr, axis=0) ** 2)))
@@ -146,22 +171,23 @@ def _rollout_eval(
     else:
         leg_jerk, upper_jerk = 0.0, 0.0
 
+    slip_val = metrics.get("mean_foot_slip_per_step_m")
     return res, {
         "survived_s": float(max(survived_s, 0.0)),
         "completed": res.fell_at_step is None,
         "episode_survival_ratio": float(metrics["episode_survival_ratio"]),
-        "joint_rmse_rad": float(np.sqrt(np.mean(q_err**2))),
+        "joint_rmse_rad": joint_rmse,
         "upper_body_rmse_rad": upper_rmse,
         "leg_rmse_rad": leg_rmse,
-        "root_pos_err_m": float(np.mean(root_err)),
-        "rms_jerk_rad_s3": float(smooth["rms_jerk_rad_s3"]),
-        "ref_rms_jerk_rad_s3": float(ref_smooth["rms_jerk_rad_s3"]),
+        "root_pos_err_m": root_pos_err,
+        "rms_jerk_rad_s3": rms_jerk,
+        "ref_rms_jerk_rad_s3": ref_rms_jerk,
         "leg_rms_jerk_rad_s3": leg_jerk,
         "upper_rms_jerk_rad_s3": upper_jerk,
-        "acc_power_above_6hz_ratio": float(smooth["acc_power_above_6hz_ratio"]),
-        "ref_acc_power_above_6hz_ratio": float(ref_smooth["acc_power_above_6hz_ratio"]),
+        "acc_power_above_6hz_ratio": acc_gt6,
+        "ref_acc_power_above_6hz_ratio": ref_acc_gt6,
         "action_da_rms": action_da_rms,
-        "mean_foot_slip_per_step_m": float(metrics["mean_foot_slip_per_step_m"] or 0.0),
+        "mean_foot_slip_per_step_m": float(slip_val) if slip_val is not None else None,
         "torque_saturation_rate": float(res.torque_saturation_rate),
     }
 
@@ -193,11 +219,13 @@ def _evaluate_clip_full(
     vision_path = clip_dir / "vision/motion.npz"
     if vision_path.is_file():
         human = load_human_motion(vision_path)
-        fid = compute_motion_fidelity(human, traj, executed, robot_cfg_path)
+        fid = compute_motion_fidelity(human, None, executed, robot_cfg_path)
         if fid.get("status") == "measured":
             opt = fid["optimized"]
-            stats["forearm_err_l_deg"] = float(opt["left"]["forearm_direction_error_deg"]["mean"])
-            stats["forearm_err_r_deg"] = float(opt["right"]["forearm_direction_error_deg"]["mean"])
+            fl = ((opt.get("left") or {}).get("forearm_direction_error_deg") or {}).get("mean")
+            fr = ((opt.get("right") or {}).get("forearm_direction_error_deg") or {}).get("mean")
+            stats["forearm_err_l_deg"] = float(fl) if fl is not None else None
+            stats["forearm_err_r_deg"] = float(fr) if fr is not None else None
             stats["human_to_rl_execution"] = opt
     return {"clip": row["clip"], "duration_s": (t_len - 1) / traj.fps, **stats}
 
@@ -222,7 +250,8 @@ def evaluate_rl_run_cpu(
     ctrl_cfg = load_control_config(control_cfg_path, robot_path)
     ctrl = RLMotionTrackingController.from_checkpoint(run / "policy.onnx", ctrl_cfg)
 
-    test_runs = [r for r in batch["runs"] if meta["split"].get(r["clip"]) == "test"]
+    succeeded_runs = [r for r in batch["runs"] if r.get("status") == "succeeded"]
+    test_runs = [r for r in succeeded_runs if meta["split"].get(r["clip"]) == "test"]
     windows: list[dict[str, Any]] = []
     full: list[dict[str, Any]] = []
     for row in test_runs:
@@ -241,7 +270,7 @@ def evaluate_rl_run_cpu(
     train_full: list[dict[str, Any]] = []
     if include_train:
         wanted = set(include_train)
-        for row in batch["runs"]:
+        for row in succeeded_runs:
             if row["clip"] in wanted:
                 out_clip = run / "cpu_mujoco_train" / row["clip"]
                 train_full.append(
@@ -252,31 +281,23 @@ def evaluate_rl_run_cpu(
         "policy": str(run / "policy.onnx"),
         "actor_obs": ctrl.meta.actor_obs,
         "history_length": ctrl.meta.history_length,
-        "mean_s": float(np.mean([w["survived_s"] for w in windows])) if windows else 0.0,
+        "mean_s": _mean_finite([w["survived_s"] for w in windows]) or 0.0,
         "success": sum(1 for w in windows if w["completed"]),
         "total_windows": len(windows),
-        "mean_joint_rmse_rad": float(np.mean([w["joint_rmse_rad"] for w in windows])) if windows else 0.0,
-        "mean_upper_body_rmse_rad": float(np.mean([w["upper_body_rmse_rad"] for w in windows]))
-        if windows
-        else 0.0,
-        "mean_root_pos_err_m": float(np.mean([w["root_pos_err_m"] for w in windows])) if windows else 0.0,
-        "mean_rms_jerk_rad_s3": float(np.mean([w["rms_jerk_rad_s3"] for w in windows])) if windows else 0.0,
-        "mean_acc_power_above_6hz_ratio": float(
-            np.mean([w["acc_power_above_6hz_ratio"] for w in windows])
-        )
-        if windows
-        else 0.0,
-        "mean_action_da_rms": float(np.mean([w["action_da_rms"] for w in windows])) if windows else 0.0,
-        "mean_foot_slip_per_step_m": float(
-            np.mean([w["mean_foot_slip_per_step_m"] for w in windows])
-        )
-        if windows
-        else 0.0,
-        "mean_torque_saturation_rate": float(
-            np.mean([w["torque_saturation_rate"] for w in windows])
-        )
-        if windows
-        else 0.0,
+        "mean_joint_rmse_rad": _mean_finite([w["joint_rmse_rad"] for w in windows]),
+        "mean_upper_body_rmse_rad": _mean_finite([w["upper_body_rmse_rad"] for w in windows]),
+        "mean_root_pos_err_m": _mean_finite([w["root_pos_err_m"] for w in windows]),
+        "mean_rms_jerk_rad_s3": _mean_finite([w["rms_jerk_rad_s3"] for w in windows]),
+        "mean_acc_power_above_6hz_ratio": _mean_finite(
+            [w["acc_power_above_6hz_ratio"] for w in windows]
+        ),
+        "mean_action_da_rms": _mean_finite([w["action_da_rms"] for w in windows]),
+        "mean_foot_slip_per_step_m": _mean_finite(
+            [w["mean_foot_slip_per_step_m"] for w in windows]
+        ),
+        "mean_torque_saturation_rate": _mean_finite(
+            [w["torque_saturation_rate"] for w in windows]
+        ),
         "windows": windows,
         "full": full,
         "train_full": train_full,
@@ -300,30 +321,30 @@ def _extract_forearm_deg(row: dict[str, Any]) -> tuple[float | None, float | Non
     if left is not None and right is not None:
         return float(left), float(right)
     fl, fr = row.get("forearm_err_l_deg"), row.get("forearm_err_r_deg")
-    return (float(fl) if fl else None), (float(fr) if fr else None)
+    return (float(fl) if fl is not None else None), (float(fr) if fr is not None else None)
 
 
 def _summarize_clip(row: dict[str, Any]) -> dict[str, Any]:
     fl, fr = _extract_forearm_deg(row)
     return {
-        "duration_s": round(float(row["duration_s"]), 2),
-        "survived_s": round(float(row["survived_s"]), 2),
+        "duration_s": _round_opt(row.get("duration_s"), 2),
+        "survived_s": _round_opt(row.get("survived_s"), 2),
         "completed": bool(row["completed"]),
-        "survival_ratio": round(float(row["episode_survival_ratio"]), 4),
-        "joint_rmse_rad": round(float(row["joint_rmse_rad"]), 4),
-        "upper_body_rmse_rad": round(float(row["upper_body_rmse_rad"]), 4),
-        "leg_rmse_rad": round(float(row["leg_rmse_rad"]), 4),
-        "root_pos_err_m": round(float(row["root_pos_err_m"]), 4),
-        "rms_jerk_rad_s3": round(float(row["rms_jerk_rad_s3"]), 1),
-        "ref_rms_jerk_rad_s3": round(float(row["ref_rms_jerk_rad_s3"]), 1),
-        "leg_rms_jerk_rad_s3": round(float(row["leg_rms_jerk_rad_s3"]), 1),
-        "upper_rms_jerk_rad_s3": round(float(row["upper_rms_jerk_rad_s3"]), 1),
-        "acc_power_above_6hz_ratio": round(float(row["acc_power_above_6hz_ratio"]), 4),
-        "action_da_rms": round(float(row["action_da_rms"]), 4),
-        "foot_slip_mm": round(float(row["mean_foot_slip_per_step_m"]) * 1000.0, 2),
-        "torque_saturation_rate": round(float(row["torque_saturation_rate"]), 5),
-        "forearm_err_l_deg": round(fl, 2) if fl is not None else None,
-        "forearm_err_r_deg": round(fr, 2) if fr is not None else None,
+        "survival_ratio": _round_opt(row.get("episode_survival_ratio"), 4),
+        "joint_rmse_rad": _round_opt(row.get("joint_rmse_rad"), 4),
+        "upper_body_rmse_rad": _round_opt(row.get("upper_body_rmse_rad"), 4),
+        "leg_rmse_rad": _round_opt(row.get("leg_rmse_rad"), 4),
+        "root_pos_err_m": _round_opt(row.get("root_pos_err_m"), 4),
+        "rms_jerk_rad_s3": _round_opt(row.get("rms_jerk_rad_s3"), 1),
+        "ref_rms_jerk_rad_s3": _round_opt(row.get("ref_rms_jerk_rad_s3"), 1),
+        "leg_rms_jerk_rad_s3": _round_opt(row.get("leg_rms_jerk_rad_s3"), 1),
+        "upper_rms_jerk_rad_s3": _round_opt(row.get("upper_rms_jerk_rad_s3"), 1),
+        "acc_power_above_6hz_ratio": _round_opt(row.get("acc_power_above_6hz_ratio"), 4),
+        "action_da_rms": _round_opt(row.get("action_da_rms"), 4),
+        "foot_slip_mm": _round_opt(row.get("mean_foot_slip_per_step_m"), 2, scale=1000.0),
+        "torque_saturation_rate": _round_opt(row.get("torque_saturation_rate"), 5),
+        "forearm_err_l_deg": _round_opt(fl, 2),
+        "forearm_err_r_deg": _round_opt(fr, 2),
     }
 
 
@@ -333,15 +354,14 @@ def _collect_single_run(run_dir: Path) -> dict[str, Any] | None:
     if not completed:
         return None
     inp = _load_json(run_dir / "input.json")
-    exp = _load_json(run_dir / "experiment_config.json")
     pmeta = _load_json(run_dir / "policy_meta.json")
     gpu = _load_json(run_dir / "test.json")
     cpu = _load_json(run_dir / "cpu_mujoco_test.json")
 
     runner_cfg = inp.get("runner_cfg") or {}
-    rewards = inp.get("reward_terms") or exp.get("reward_terms") or {}
-    kp_xml = inp.get("kp_xml") or exp.get("kp_xml") or pmeta.get("kp_xml") or []
-    kd_xml = inp.get("kd_xml") or exp.get("kd_xml") or pmeta.get("kd_xml") or []
+    rewards = inp.get("reward_terms") or {}
+    kp_xml = inp.get("kp_xml") or pmeta.get("kp_xml") or []
+    kd_xml = inp.get("kd_xml") or pmeta.get("kd_xml") or []
     joint_names = pmeta.get("joint_names") or []
     pd_gains = {
         name: {"kp": float(kp_xml[i]), "kd": float(kd_xml[i])}
@@ -372,7 +392,7 @@ def _collect_single_run(run_dir: Path) -> dict[str, Any] | None:
             "history_length": int(runner_cfg.get("history_length", pmeta.get("history_length", 0))),
             "actor_hidden_dims": list(runner_cfg.get("actor_hidden_dims") or []),
             "dynamics_hidden_dims": list(runner_cfg.get("dynamics_hidden_dims") or []),
-            "train_clips_s": dict(inp.get("train_clips_s") or exp.get("train_clips_s") or {}),
+            "train_clips_s": dict(inp.get("train_clips_s") or {}),
             "seed": int(inp.get("seed", 42)),
             "gpu": inp.get("gpu"),
             "peak_vram_gb": round(float(completed.get("peak_torch_bytes", 0)) / (1024**3), 3),
@@ -383,42 +403,63 @@ def _collect_single_run(run_dir: Path) -> dict[str, Any] | None:
         "gpu_eval_windows": {
             "success": gpu.get("success"),
             "total": gpu.get("total_windows"),
-            "mean_s": round(float(gpu["mean_s"]), 3) if "mean_s" in gpu else None,
-            "joint_rmse_rad": round(float(gpu["mean_joint_rmse_rad"]), 4)
-            if "mean_joint_rmse_rad" in gpu
-            else None,
-            "anchor_pos_err_m": round(float(gpu["mean_anchor_pos_err_m"]), 4)
-            if "mean_anchor_pos_err_m" in gpu
-            else None,
+            "mean_s": _round_opt(gpu.get("mean_s"), 3),
+            "joint_rmse_rad": _round_opt(gpu.get("mean_joint_rmse_rad"), 4),
+            "anchor_pos_err_m": _round_opt(gpu.get("mean_anchor_pos_err_m"), 4),
         },
         "cpu_eval_windows": {
             "success": cpu.get("success"),
             "total": cpu.get("total_windows"),
-            "mean_s": round(float(cpu["mean_s"]), 3) if "mean_s" in cpu else None,
-            "joint_rmse_rad": round(float(cpu["mean_joint_rmse_rad"]), 4)
-            if "mean_joint_rmse_rad" in cpu
-            else None,
-            "upper_body_rmse_rad": round(float(cpu["mean_upper_body_rmse_rad"]), 4)
-            if "mean_upper_body_rmse_rad" in cpu
-            else None,
-            "rms_jerk_rad_s3": round(float(cpu["mean_rms_jerk_rad_s3"]), 1)
-            if "mean_rms_jerk_rad_s3" in cpu
-            else None,
-            "acc_power_above_6hz_ratio": round(float(cpu["mean_acc_power_above_6hz_ratio"]), 4)
-            if "mean_acc_power_above_6hz_ratio" in cpu
-            else None,
-            "action_da_rms": round(float(cpu["mean_action_da_rms"]), 4)
-            if "mean_action_da_rms" in cpu
-            else None,
-            "foot_slip_mm": round(float(cpu["mean_foot_slip_per_step_m"]) * 1000.0, 2)
-            if "mean_foot_slip_per_step_m" in cpu
-            else None,
-            "torque_saturation_rate": round(float(cpu["mean_torque_saturation_rate"]), 5)
-            if "mean_torque_saturation_rate" in cpu
-            else None,
+            "mean_s": _round_opt(cpu.get("mean_s"), 3),
+            "joint_rmse_rad": _round_opt(cpu.get("mean_joint_rmse_rad"), 4),
+            "upper_body_rmse_rad": _round_opt(cpu.get("mean_upper_body_rmse_rad"), 4),
+            "rms_jerk_rad_s3": _round_opt(cpu.get("mean_rms_jerk_rad_s3"), 1),
+            "acc_power_above_6hz_ratio": _round_opt(cpu.get("mean_acc_power_above_6hz_ratio"), 4),
+            "action_da_rms": _round_opt(cpu.get("mean_action_da_rms"), 4),
+            "foot_slip_mm": _round_opt(cpu.get("mean_foot_slip_per_step_m"), 2, scale=1000.0),
+            "torque_saturation_rate": _round_opt(cpu.get("mean_torque_saturation_rate"), 5),
         },
         "cpu_eval_full_clips": full_clips,
     }
+
+
+_LEDGER_BASE_COLUMNS: tuple[str, ...] = (
+    "run_name",
+    "completed_at_utc",
+    "robot",
+    "iterations",
+    "horizon",
+    "num_envs",
+    "action_rate_l2",
+    "body_pos_w",
+    "body_ori_w",
+    "gpu_win_ok",
+    "gpu_win_s",
+    "gpu_win_jrmse",
+    "cpu_win_ok",
+    "cpu_win_s",
+    "cpu_win_jrmse",
+    "cpu_win_uprmse",
+    "cpu_win_jerk",
+    "cpu_win_gt6hz",
+    "cpu_win_da",
+    "cpu_win_slip_mm",
+)
+
+
+def _unique_clip_prefixes(clips: Sequence[str]) -> dict[str, str]:
+    used: set[str] = set()
+    mapping: dict[str, str] = {}
+    for clip in clips:
+        base = clip.replace("-", "_")
+        prefix = base
+        idx = 2
+        while prefix in used:
+            prefix = f"{base}_{idx}"
+            idx += 1
+        used.add(prefix)
+        mapping[clip] = prefix
+    return mapping
 
 
 def collect_rl_runs_ledger(
@@ -442,6 +483,7 @@ def collect_rl_runs_ledger(
 
     # Dynamically collect every evaluated clip across runs (dataset-agnostic).
     all_clips = sorted({clip for rec in records for clip in rec["cpu_eval_full_clips"]})
+    clip_prefixes = _unique_clip_prefixes(all_clips)
     rows: list[dict[str, Any]] = []
     for rec in records:
         cfg = rec["config"]
@@ -472,7 +514,7 @@ def collect_rl_runs_ledger(
         }
         for clip in all_clips:
             c = rec["cpu_eval_full_clips"].get(clip) or {}
-            p = clip.replace("-", "_")
+            p = clip_prefixes[clip]
             flat[f"{p}_ok"] = c.get("completed")
             flat[f"{p}_surv_s"] = c.get("survived_s")
             flat[f"{p}_jrmse"] = c.get("joint_rmse_rad")
@@ -485,11 +527,11 @@ def collect_rl_runs_ledger(
         rows.append(flat)
 
     csv_path = target_dir / "results_ledger.csv"
-    if rows:
-        with csv_path.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(rows)
+    fieldnames = list(rows[0].keys()) if rows else list(_LEDGER_BASE_COLUMNS)
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
     return json_path, csv_path, len(records)
 
 
@@ -521,11 +563,17 @@ def main() -> None:
             include_train=args.include_train,
             update_ledger=not args.no_ledger,
         )
+        def _fmt(val: float | None, fmt: str, scale: float = 1.0) -> str:
+            return format(val * scale, fmt) if val is not None else "n/a"
+
         print(
             f"WINDOWS: {res['success']}/{res['total_windows']} mean_s={res['mean_s']:.2f} "
-            f"j_rmse={res['mean_joint_rmse_rad']:.3f} up_rmse={res['mean_upper_body_rmse_rad']:.3f} "
-            f"jerk={res['mean_rms_jerk_rad_s3']:.1f} >6Hz={res['mean_acc_power_above_6hz_ratio']:.3f} "
-            f"da={res['mean_action_da_rms']:.4f} slip={res['mean_foot_slip_per_step_m']*1000:.1f}mm"
+            f"j_rmse={_fmt(res['mean_joint_rmse_rad'], '.3f')} "
+            f"up_rmse={_fmt(res['mean_upper_body_rmse_rad'], '.3f')} "
+            f"jerk={_fmt(res['mean_rms_jerk_rad_s3'], '.1f')} "
+            f">6Hz={_fmt(res['mean_acc_power_above_6hz_ratio'], '.3f')} "
+            f"da={_fmt(res['mean_action_da_rms'], '.4f')} "
+            f"slip={_fmt(res['mean_foot_slip_per_step_m'], '.1f', scale=1000.0)}mm"
         )
     else:
         json_path, csv_path, count = collect_rl_runs_ledger(args.runs_root, args.out_dir)

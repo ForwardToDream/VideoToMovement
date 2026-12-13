@@ -469,3 +469,50 @@ def test_rl_controller_and_trainer_edge_cases(tmp_path, monkeypatch):
         np.testing.assert_allclose(data["root_lin_vel_w"], 0.0)
 
 
+def test_rl_ledger_empty_zero_forearm_and_no_runpy_warning(tmp_path):
+    import csv
+    import subprocess
+    import sys
+    from video_to_movement.pipeline import collect_rl_runs_ledger
+
+    # 1) Empty directory still writes JSON + header-only CSV
+    empty_dir = tmp_path / "empty_runs"
+    empty_dir.mkdir()
+    j_empty, c_empty, cnt = collect_rl_runs_ledger(empty_dir)
+    assert cnt == 0 and j_empty.is_file() and c_empty.is_file()
+    assert list(csv.DictReader(c_empty.open(encoding="utf-8"))) == []
+
+    # 2) Zero forearm error preserved (not dropped as falsy) & colliding clip prefixes disambiguated
+    run = tmp_path / "runs" / "r1"
+    run.mkdir(parents=True)
+    (run / "completed.json").write_text(json.dumps({"iterations": 100}), encoding="utf-8")
+    (run / "input.json").write_text(json.dumps({"robot": "roban_s17"}), encoding="utf-8")
+    (run / "cpu_mujoco_test.json").write_text(
+        json.dumps({
+            "success": 0,
+            "total_windows": 1,
+            "mean_s": 0.0,
+            "mean_joint_rmse_rad": None,
+            "full": [
+                {"clip": "a-b", "completed": True, "forearm_err_l_deg": 0.0, "forearm_err_r_deg": 1.5},
+                {"clip": "a_b", "completed": False, "forearm_err_l_deg": 2.0, "forearm_err_r_deg": None},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    _, c_path, cnt2 = collect_rl_runs_ledger(tmp_path / "runs")
+    assert cnt2 == 1
+    rows = list(csv.DictReader(c_path.open(encoding="utf-8")))
+    assert float(rows[0]["a_b_fa_l_deg"]) == pytest.approx(0.0)
+    assert float(rows[0]["a_b_2_fa_l_deg"]) == pytest.approx(2.0)
+
+    # 3) python -m video_to_movement.pipeline.rl_eval emits zero RuntimeWarning
+    proc = subprocess.run(
+        [sys.executable, "-m", "video_to_movement.pipeline.rl_eval", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "RuntimeWarning" not in proc.stderr
+
+

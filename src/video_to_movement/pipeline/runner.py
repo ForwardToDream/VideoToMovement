@@ -217,6 +217,223 @@ def run_pipeline(
     return {**report, "run_dir": str(run_dir)}
 
 
+def _run_vision_stage(
+    src_video: Path | None,
+    motion_path: Path | None,
+    cfgs: dict[str, Path],
+    human_dir: Path,
+    render_video: bool,
+    vision_store: Path | None,
+    refresh_vision: bool,
+    artifacts: dict[str, Path],
+):
+    """Load cached/direct vision motion or extract from RGB video."""
+    if motion_path is not None:
+        human_motion = load_human_motion(motion_path)
+        _materialize_vision_artifacts(motion_path, motion_path.parent, human_dir, artifacts)
+        resolved_video = resolve_source_video_for_motion(motion_path, human_motion)
+        vision_source = {
+            "mode": "motion",
+            "backend": str((human_motion.metadata or {}).get("backend", "unknown")),
+            "entry_dir": str(motion_path.parent),
+            "motion_path": str(motion_path),
+        }
+        return human_motion, resolved_video, vision_source
+
+    assert src_video is not None
+    cached = None
+    if vision_store is not None and not refresh_vision:
+        cached = load_cached_vision_motion(
+            src_video,
+            backend=SAM3DBODY_BACKEND,
+            store_root=vision_store,
+            require_current_preprocessing=True,
+        )
+    if cached is not None:
+        human_motion, entry_dir = cached
+        _materialize_vision_artifacts(entry_dir / "motion.npz", entry_dir, human_dir, artifacts)
+        vision_source = {
+            "mode": "cache",
+            "backend": SAM3DBODY_BACKEND,
+            "entry_dir": str(entry_dir),
+        }
+        return human_motion, src_video, vision_source
+
+    human_motion = extract_human_motion(
+        video_path=src_video,
+        config_path=cfgs["vision"],
+        output_dir=human_dir,
+        export_bvh=True,
+        render_preview=True,
+        render_video=render_video,
+        artifacts=artifacts,
+    )
+    cache_entry: str | None = None
+    if vision_store is not None and src_video.is_file():
+        entry_dir = vision_entry_dir(
+            src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store
+        )
+        save_vision_cache_entry(
+            entry_dir=entry_dir,
+            video_path=src_video,
+            motion=human_motion,
+            bvh_path=artifacts.get("human_motion_bvh"),
+            preview_path=artifacts.get("vision_preview"),
+            backend=SAM3DBODY_BACKEND,
+        )
+        cache_entry = str(entry_dir)
+    vision_source = {
+        "mode": "extract",
+        "backend": SAM3DBODY_BACKEND,
+        "entry_dir": cache_entry,
+    }
+    return human_motion, src_video, vision_source
+
+
+def _resolve_rl_policy_path(
+    enable_rl_policy: bool,
+    rl_policy: Path | None,
+    ctrl_cfg,
+) -> Path | None:
+    if not enable_rl_policy:
+        return None
+    candidate = rl_policy if rl_policy is not None else ctrl_cfg.rl_policy_checkpoint
+    if candidate is not None and candidate.is_file():
+        return candidate
+    if rl_policy is not None or ctrl_cfg.rl_tracker.require_for_pipeline:
+        hint = (
+            "Train and install one via: "
+            "runtime/tracking-gpu/bin/python -m video_to_movement.control train <batch.json> --out <dir> --install "
+            "(or pass --allow-kinematic-only for diagnostic/bootstrap kinematic runs)."
+        )
+        raise FileNotFoundError(
+            f"RL policy checkpoint required for physical execution was not found: {candidate}. {hint}"
+        )
+    return None
+
+
+def _build_rl_execution_summary(
+    *,
+    optimized_traj: RobotTrajectoryData,
+    rl_sim,
+    rl_ctrl: RLMotionTrackingController,
+    ctrl_cfg,
+    robot_cfg,
+    limits,
+    policy_dt: float,
+    resolved_rl_policy: Path,
+    human_rl_fid: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compute RL tracking, smoothness, and quality verdict over survived frames."""
+    rl_metrics = compute_tracking_and_stability_metrics(
+        ref_traj=optimized_traj,
+        sim_root_pos=rl_sim.sim_root_pos,
+        sim_dof_pos=rl_sim.sim_dof_pos,
+        sim_com_pos=rl_sim.sim_com_pos,
+        foot_pos_l=rl_sim.foot_pos_l,
+        foot_pos_r=rl_sim.foot_pos_r,
+        torque_saturation_rate=rl_sim.torque_saturation_rate,
+        survived_steps=rl_sim.survived_steps,
+        total_steps=rl_sim.total_steps,
+    )
+    n_ok = min(max(int(rl_sim.survived_steps), 0), len(optimized_traj.dof_pos), len(rl_sim.sim_dof_pos))
+    if n_ok > 0:
+        survived_traj = RobotTrajectoryData(
+            robot_name=ctrl_cfg.robot,
+            fps=float(rl_sim.fps),
+            root_pos=rl_sim.sim_root_pos[:n_ok],
+            root_rot=rl_sim.sim_root_rot_xyzw[:n_ok],
+            dof_pos=rl_sim.sim_dof_pos[:n_ok],
+            joint_names=list(optimized_traj.joint_names),
+            quat_order="xyzw",
+            dof_vel=rl_sim.sim_dof_vel[:n_ok],
+        )
+        rl_traj_metrics = compute_trajectory_metrics(
+            survived_traj,
+            pos_min=limits.pos_min,
+            pos_max=limits.pos_max,
+            vel_max=limits.vel_max,
+            acc_max=limits.acc_max,
+        )
+        rms_jerk: float | None = float(rl_traj_metrics["rms_jerk_rad_s3"])
+        acc_gt6: float | None = float(rl_traj_metrics["acc_power_above_6hz_ratio"])
+    else:
+        rms_jerk = None
+        acc_gt6 = None
+
+    upper_idx = [
+        i
+        for i, j in enumerate(robot_cfg.joints)
+        if j.get("group") in {"waist", "left_arm", "right_arm"}
+    ]
+    dof_rmse = rl_metrics["dof_tracking_rmse_rad"]
+    upper_rmse: float | None = (
+        float(
+            np.sqrt(
+                np.mean(
+                    (rl_sim.sim_dof_pos[:n_ok, upper_idx] - optimized_traj.dof_pos[:n_ok, upper_idx])
+                    ** 2
+                )
+            )
+        )
+        if upper_idx and n_ok > 0
+        else (float(dof_rmse) if dof_rmse is not None else None)
+    )
+    eq = ctrl_cfg.rl_tracker.execution_quality
+    quality_violations: list[str] = []
+    if dof_rmse is not None and float(dof_rmse) > eq.max_dof_tracking_rmse_rad:
+        quality_violations.append("dof_tracking_rmse_rad")
+    if upper_rmse is not None and upper_rmse > eq.max_upper_body_rmse_rad:
+        quality_violations.append("upper_body_dof_rmse_rad")
+    if rms_jerk is not None and rms_jerk > eq.max_rms_jerk_rad_s3:
+        quality_violations.append("rms_jerk_rad_s3")
+    if acc_gt6 is not None and acc_gt6 > eq.max_acc_power_above_6hz_ratio:
+        quality_violations.append("acc_power_above_6hz_ratio")
+    slip_val = rl_metrics.get("mean_foot_slip_per_step_m")
+    if slip_val is not None and float(slip_val) > eq.max_foot_slip_per_step_m:
+        quality_violations.append("mean_foot_slip_per_step_m")
+    if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
+        quality_violations.append("torque_saturation_rate")
+
+    exec_status = (
+        "failed_fall"
+        if rl_sim.fell_at_step is not None
+        else ("passed" if not quality_violations else "degraded")
+    )
+    rl_metrics_report: dict[str, Any] = {
+        **rl_metrics,
+        "upper_body_dof_rmse_rad": upper_rmse,
+        "rms_jerk_rad_s3": rms_jerk,
+        "acc_power_above_6hz_ratio": acc_gt6,
+        "fell_at_step": rl_sim.fell_at_step,
+        "sim_dt_s": ctrl_cfg.sim_dt,
+        "control_dt_s": ctrl_cfg.control_dt,
+        "policy_dt_s": policy_dt,
+        "policy_checkpoint": str(resolved_rl_policy),
+        "actor_obs": rl_ctrl.meta.actor_obs,
+        "history_length": rl_ctrl.meta.history_length,
+        "human_to_rl_execution": human_rl_fid,
+    }
+    physical_execution: dict[str, Any] = {
+        "controller": "rl_tracker",
+        "status": exec_status,
+        "fell": rl_sim.fell_at_step is not None,
+        "fell_at_step": rl_sim.fell_at_step,
+        "survived_steps": int(rl_sim.survived_steps),
+        "total_steps": int(rl_sim.total_steps),
+        "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
+        "dof_tracking_rmse_rad": float(dof_rmse) if dof_rmse is not None else None,
+        "upper_body_dof_rmse_rad": upper_rmse,
+        "rms_jerk_rad_s3": rms_jerk,
+        "acc_power_above_6hz_ratio": acc_gt6,
+        "mean_foot_slip_per_step_m": slip_val,
+        "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
+        "quality_violations": quality_violations,
+        "policy_checkpoint": str(resolved_rl_policy),
+    }
+    return rl_metrics_report, physical_execution
+
+
 def _run_stages(
     src_video: Path | None,
     cfgs: dict[str, Path],
@@ -237,63 +454,16 @@ def _run_stages(
     artifacts: dict[str, Path] = {}
 
     # 1. Vision extraction, reusable cache lookup, or direct motion.npz load
-    if motion_path is not None:
-        human_motion = load_human_motion(motion_path)
-        _materialize_vision_artifacts(motion_path, motion_path.parent, human_dir, artifacts)
-        resolved_video = resolve_source_video_for_motion(motion_path, human_motion)
-        compare_video_src = resolved_video
-        vision_source = {
-            "mode": "motion",
-            "backend": str((human_motion.metadata or {}).get("backend", "unknown")),
-            "entry_dir": str(motion_path.parent),
-            "motion_path": str(motion_path),
-        }
-    else:
-        assert src_video is not None
-        compare_video_src = src_video
-        cached = None
-        if vision_store is not None and not refresh_vision:
-            cached = load_cached_vision_motion(
-                src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store,
-                require_current_preprocessing=True,
-            )
-        if cached is not None:
-            human_motion, entry_dir = cached
-            _materialize_vision_artifacts(entry_dir / "motion.npz", entry_dir, human_dir, artifacts)
-            vision_source = {
-                "mode": "cache",
-                "backend": SAM3DBODY_BACKEND,
-                "entry_dir": str(entry_dir),
-            }
-        else:
-            human_motion = extract_human_motion(
-                video_path=src_video,
-                config_path=cfgs["vision"],
-                output_dir=human_dir,
-                export_bvh=True,
-                render_preview=True,
-                render_video=render_video,
-                artifacts=artifacts,
-            )
-            cache_entry: str | None = None
-            if vision_store is not None and src_video.is_file():
-                entry_dir = vision_entry_dir(
-                    src_video, backend=SAM3DBODY_BACKEND, store_root=vision_store
-                )
-                save_vision_cache_entry(
-                    entry_dir=entry_dir,
-                    video_path=src_video,
-                    motion=human_motion,
-                    bvh_path=artifacts.get("human_motion_bvh"),
-                    preview_path=artifacts.get("vision_preview"),
-                    backend=SAM3DBODY_BACKEND,
-                )
-                cache_entry = str(entry_dir)
-            vision_source = {
-                "mode": "extract",
-                "backend": SAM3DBODY_BACKEND,
-                "entry_dir": cache_entry,
-            }
+    human_motion, compare_video_src, vision_source = _run_vision_stage(
+        src_video=src_video,
+        motion_path=motion_path,
+        cfgs=cfgs,
+        human_dir=human_dir,
+        render_video=render_video,
+        vision_store=vision_store,
+        refresh_vision=refresh_vision,
+        artifacts=artifacts,
+    )
 
     # 2. Human-to-robot retargeting
     optimize_velocities = load_trajectory_opt_config(cfgs["trajectory_opt"]).enforce_velocity_limits
@@ -317,26 +487,21 @@ def _run_stages(
     )
 
     # 4. Control & MuJoCo simulation (resolve mandatory RL policy first so missing checkpoint fails fast)
+    robot_cfg = load_robot_config(cfgs["robot"])
     limits = load_robot_limits(cfgs["robot"])
     ctrl_cfg = load_control_config(cfgs["control"], cfgs["robot"])
     pd_ctrl = JointPDController.from_config(ctrl_cfg)
-
-    resolved_rl_policy: Path | None = None
-    if enable_rl_policy:
-        candidate = rl_policy if rl_policy is not None else ctrl_cfg.rl_policy_checkpoint
-        if candidate is not None and candidate.is_file():
-            resolved_rl_policy = candidate
-        elif rl_policy is not None or ctrl_cfg.rl_tracker.require_for_pipeline:
-            hint = (
-                "Train and install one via: "
-                "runtime/tracking-gpu/bin/python -m video_to_movement.control train <batch.json> --out <dir> --install "
-                "(or pass --allow-kinematic-only for diagnostic/bootstrap kinematic runs)."
-            )
-            raise FileNotFoundError(
-                f"RL policy checkpoint required for physical execution was not found: {candidate}. {hint}"
-            )
+    foot_bodies = (
+        robot_cfg.pose_landmarks.ankles
+        if robot_cfg.pose_landmarks is not None
+        else ("leg_l6_link", "leg_r6_link")
+    )
+    resolved_rl_policy = _resolve_rl_policy_path(enable_rl_policy, rl_policy, ctrl_cfg)
 
     rl_sim = None
+    rl_ctrl: RLMotionTrackingController | None = None
+    rl_exec_traj: RobotTrajectoryData | None = None
+    policy_dt = 0.0
     final_motion_npz: Path | None = None
     final_motion_pkl: Path | None = None
     comparison_video_path: Path | None = None
@@ -356,6 +521,7 @@ def _run_stages(
         render_preview=False,
         render_video=False,
         camera_distance=ctrl_cfg.camera_distance,
+        foot_bodies=foot_bodies,
     )
 
     with tempfile.TemporaryDirectory(prefix="vtm_render_") as tmp_render_str:
@@ -369,6 +535,8 @@ def _run_stages(
             render_video=render_video,
             camera_distance=ctrl_cfg.camera_distance,
             hud_label="3. Kinematic Ref",
+            foot_bodies=foot_bodies,
+            transcode_h264=False,
         )
         if resolved_rl_policy is None and render_video and kin_sim.preview_image_path is not None:
             dst_prev = sim_dir / "sim_kinematic_preview.jpg"
@@ -397,6 +565,8 @@ def _run_stages(
                 artifact_prefix="sim_physics_rl",
                 hud_label="4. RL Physics",
                 init_qvel_from_traj=True,
+                foot_bodies=foot_bodies,
+                transcode_h264=False,
             )
             if render_video and rl_sim.preview_image_path is not None:
                 dst_prev = sim_dir / "sim_physics_rl_preview.jpg"
@@ -417,104 +587,6 @@ def _run_stages(
             )
             final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
             final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
-            rl_metrics = compute_tracking_and_stability_metrics(
-                ref_traj=optimized_traj,
-                sim_root_pos=rl_sim.sim_root_pos,
-                sim_dof_pos=rl_sim.sim_dof_pos,
-                sim_com_pos=rl_sim.sim_com_pos,
-                foot_pos_l=rl_sim.foot_pos_l,
-                foot_pos_r=rl_sim.foot_pos_r,
-                torque_saturation_rate=rl_sim.torque_saturation_rate,
-                survived_steps=rl_sim.survived_steps,
-                total_steps=rl_sim.total_steps,
-            )
-            rl_fidelity = compute_motion_fidelity(
-                human_motion, optimized_traj, rl_exec_traj, cfgs["robot"]
-            )
-            rl_traj_metrics = compute_trajectory_metrics(
-                rl_exec_traj,
-                pos_min=limits.pos_min,
-                pos_max=limits.pos_max,
-                vel_max=limits.vel_max,
-                acc_max=limits.acc_max,
-            )
-            robot_cfg = load_robot_config(cfgs["robot"])
-            upper_idx = [
-                i
-                for i, j in enumerate(robot_cfg.joints)
-                if j.get("group") in {"waist", "left_arm", "right_arm"}
-            ]
-            n_cmp = min(len(optimized_traj.dof_pos), len(rl_sim.sim_dof_pos))
-            upper_rmse = (
-                float(
-                    np.sqrt(
-                        np.mean(
-                            (
-                                rl_sim.sim_dof_pos[:n_cmp, upper_idx]
-                                - optimized_traj.dof_pos[:n_cmp, upper_idx]
-                            )
-                            ** 2
-                        )
-                    )
-                )
-                if upper_idx and n_cmp > 0
-                else float(rl_metrics["dof_tracking_rmse_rad"])
-            )
-            eq = ctrl_cfg.rl_tracker.execution_quality
-            quality_violations: list[str] = []
-            if float(rl_metrics["dof_tracking_rmse_rad"]) > eq.max_dof_tracking_rmse_rad:
-                quality_violations.append("dof_tracking_rmse_rad")
-            if upper_rmse > eq.max_upper_body_rmse_rad:
-                quality_violations.append("upper_body_dof_rmse_rad")
-            if float(rl_traj_metrics["rms_jerk_rad_s3"]) > eq.max_rms_jerk_rad_s3:
-                quality_violations.append("rms_jerk_rad_s3")
-            if float(rl_traj_metrics["acc_power_above_6hz_ratio"]) > eq.max_acc_power_above_6hz_ratio:
-                quality_violations.append("acc_power_above_6hz_ratio")
-            slip_val = rl_metrics.get("mean_foot_slip_per_step_m")
-            if slip_val is not None and float(slip_val) > eq.max_foot_slip_per_step_m:
-                quality_violations.append("mean_foot_slip_per_step_m")
-            if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
-                quality_violations.append("torque_saturation_rate")
-
-            exec_status = (
-                "failed_fall"
-                if rl_sim.fell_at_step is not None
-                else ("passed" if not quality_violations else "degraded")
-            )
-            human_rl_fid = (
-                rl_fidelity["optimized"] if rl_fidelity.get("status") == "measured" else None
-            )
-            rl_metrics_report = {
-                **rl_metrics,
-                "upper_body_dof_rmse_rad": upper_rmse,
-                "rms_jerk_rad_s3": float(rl_traj_metrics["rms_jerk_rad_s3"]),
-                "acc_power_above_6hz_ratio": float(rl_traj_metrics["acc_power_above_6hz_ratio"]),
-                "fell_at_step": rl_sim.fell_at_step,
-                "sim_dt_s": ctrl_cfg.sim_dt,
-                "control_dt_s": ctrl_cfg.control_dt,
-                "policy_dt_s": policy_dt,
-                "policy_checkpoint": str(resolved_rl_policy),
-                "actor_obs": rl_ctrl.meta.actor_obs,
-                "history_length": rl_ctrl.meta.history_length,
-                "human_to_rl_execution": human_rl_fid,
-            }
-            physical_execution = {
-                "controller": "rl_tracker",
-                "status": exec_status,
-                "fell": rl_sim.fell_at_step is not None,
-                "fell_at_step": rl_sim.fell_at_step,
-                "survived_steps": int(rl_sim.survived_steps),
-                "total_steps": int(rl_sim.total_steps),
-                "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
-                "dof_tracking_rmse_rad": float(rl_metrics["dof_tracking_rmse_rad"]),
-                "upper_body_dof_rmse_rad": upper_rmse,
-                "rms_jerk_rad_s3": float(rl_traj_metrics["rms_jerk_rad_s3"]),
-                "acc_power_above_6hz_ratio": float(rl_traj_metrics["acc_power_above_6hz_ratio"]),
-                "mean_foot_slip_per_step_m": slip_val,
-                "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
-                "quality_violations": quality_violations,
-                "policy_checkpoint": str(resolved_rl_policy),
-            }
 
         if render_video and kin_sim.video_path is not None:
             comparison_video_path = render_four_panel_comparison(
@@ -525,7 +597,32 @@ def _run_stages(
                 out_path=sim_dir / "comparison.mp4",
             )
 
-    # 5. Quantitative evaluation
+    # 5. Quantitative evaluation (single MuJoCo model load for all fidelity stages)
+    fidelity_all = compute_motion_fidelity(
+        human_motion,
+        retargeted_traj,
+        optimized_traj,
+        cfgs["robot"],
+        extra={"rl_executed": rl_exec_traj} if rl_exec_traj is not None else None,
+    )
+    human_rl_fid = (
+        fidelity_all.pop("rl_executed", None)
+        if fidelity_all.get("status") == "measured"
+        else None
+    )
+    if rl_sim is not None and rl_ctrl is not None and resolved_rl_policy is not None:
+        rl_metrics_report, physical_execution = _build_rl_execution_summary(
+            optimized_traj=optimized_traj,
+            rl_sim=rl_sim,
+            rl_ctrl=rl_ctrl,
+            ctrl_cfg=ctrl_cfg,
+            robot_cfg=robot_cfg,
+            limits=limits,
+            policy_dt=policy_dt,
+            resolved_rl_policy=resolved_rl_policy,
+            human_rl_fid=human_rl_fid,
+        )
+
     vision_metrics = compute_vision_metrics(human_motion)
     retarget_metrics = compute_trajectory_metrics(
         retargeted_traj,
@@ -587,7 +684,7 @@ def _run_stages(
             for key, path in outputs.items()
         },
         "vision_metrics": vision_metrics,
-        "motion_fidelity": compute_motion_fidelity(human_motion, retargeted_traj, optimized_traj, cfgs["robot"]),
+        "motion_fidelity": fidelity_all,
         "retargeting_metrics": retarget_metrics,
         "optimization_metrics": opt_metrics,
         "optimization_summary": optimized_traj.metadata.get("trajectory_opt", {}),
@@ -680,7 +777,7 @@ def run_pipeline_batch(
                 row["rl_episode_survival_ratio"] = pe.get("episode_survival_ratio")
                 row["rl_joint_tracking_rmse_rad"] = pe.get("dof_tracking_rmse_rad")
             results.append(row)
-        except BaseException as exc:
+        except Exception as exc:
             if not continue_on_error:
                 raise
             results.append(
@@ -707,6 +804,10 @@ def run_pipeline_batch(
     exp_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     summary_path = exp_dir / f"batch-{ts}.json"
+    suffix = 2
+    while summary_path.exists():
+        summary_path = exp_dir / f"batch-{ts}-{suffix}.json"
+        suffix += 1
     tmp_path = summary_path.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp_path.replace(summary_path)
