@@ -596,3 +596,96 @@ def test_slice_robot_trajectory_and_post_fall_metric_invariance(tmp_path, monkey
         assert stats_long[key] == pytest.approx(stats_short[key]), f"Post-fall contamination in {key}"
 
 
+def test_rl_training_archive_is_self_contained_and_reproducible(tmp_path, monkeypatch):
+    import onnxruntime as ort
+    from video_to_movement.common import HumanMotionData, save_human_motion, save_trajectory_pkl
+    from video_to_movement.control import (
+        MotionDatasetEntry,
+        archive_rl_dataset_snapshot,
+        load_archived_rl_configs,
+        load_motion_dataset_from_archive,
+    )
+    from video_to_movement.pipeline import evaluate_rl_run_cpu
+
+    robot_yaml = Path("config/robots/roban_s17/robot_roban_s17.yaml")
+    ctrl_yaml = Path("config/robots/roban_s17/control_roban_s17.yaml")
+    robot_cfg = load_robot_config(robot_yaml)
+    ctrl_cfg = load_control_config(ctrl_yaml, robot_yaml)
+
+    # Create original source files in a temporary directory that will later be deleted
+    ext_dir = tmp_path / "external_runs"
+    traj = _standing_traj(t_len=20, fps=50.0)
+    traj_path = save_trajectory_pkl(traj, ext_dir / "clip_a" / "trajectory_opt" / "optimized.pkl")
+    human = HumanMotionData(
+        fps=50.0,
+        model_type="smpl",
+        root_transl=np.tile([0.0, 0.0, 0.9], (20, 1)).astype(np.float32),
+        global_orient=np.zeros((20, 3), dtype=np.float32),
+        body_pose=np.zeros((20, 63), dtype=np.float32),
+        foot_contact=np.ones((20, 2), dtype=np.float32),
+        keypoints_3d=np.zeros((20, 24, 3), dtype=np.float32),
+    )
+    vis_path = save_human_motion(human, ext_dir / "clip_a" / "vision" / "motion.npz")
+
+    run_dir = tmp_path / "rl_runs" / "run_self_contained"
+    run_dir.mkdir(parents=True)
+    entry = MotionDatasetEntry(
+        name="clip_a",
+        source="demo",
+        split="test",
+        trajectory_path=traj_path,
+        trajectory=traj,
+        vision_motion_path=vis_path,
+    )
+    archive_info = archive_rl_dataset_snapshot(
+        [entry], run_dir, robot_cfg_path=robot_yaml, control_cfg_path=ctrl_yaml
+    )
+
+    # Record custom historical PD gains in input.json & policy_meta.json
+    custom_kp = (ctrl_cfg.kp_xml * 0.85).tolist()
+    custom_kd = (ctrl_cfg.kd_xml * 0.90).tolist()
+    (run_dir / "input.json").write_text(
+        json.dumps({
+            "robot": ctrl_cfg.robot,
+            "batch": str(ext_dir / "deleted_batch.json"),
+            **archive_info,
+            "split": {"clip_a": "test"},
+            "kp_xml": custom_kp,
+            "kd_xml": custom_kd,
+            "sim_dt": ctrl_cfg.sim_dt,
+            "solver_iters": 17,
+        }),
+        encoding="utf-8",
+    )
+    _write_meta(run_dir, ctrl_cfg)
+
+    # Delete the entire external runs directory to prove zero external dependency
+    import shutil
+    shutil.rmtree(ext_dir)
+    assert not traj_path.exists()
+
+    _, _, loaded_robot, loaded_ctrl = load_archived_rl_configs(run_dir, robot_yaml, ctrl_yaml)
+    np.testing.assert_allclose(loaded_ctrl.kp_xml, custom_kp)
+    np.testing.assert_allclose(loaded_ctrl.kd_xml, custom_kd)
+    assert loaded_ctrl.rl_tracker.solver_iters == 17
+
+    reloaded = load_motion_dataset_from_archive(run_dir, loaded_ctrl, loaded_robot)
+    assert reloaded is not None and len(reloaded) == 1
+    assert reloaded[0].name == "clip_a" and reloaded[0].split == "test"
+    assert reloaded[0].vision_motion_path is not None and reloaded[0].vision_motion_path.is_file()
+
+    # Full CPU re-evaluation succeeds from self-contained archive alone
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _RecordingOrtSession(0.0))
+    res = evaluate_rl_run_cpu(
+        run_dir,
+        robot_cfg_path=robot_yaml,
+        control_cfg_path=ctrl_yaml,
+        full_clips=True,
+        window_s=0.2,
+        windows_per_clip=2,
+        update_ledger=False,
+    )
+    assert res["total_windows"] == 2
+    assert len(res["full"]) == 1 and res["full"][0]["clip"] == "clip_a"
+
+

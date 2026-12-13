@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import os
@@ -18,13 +18,14 @@ from scipy.spatial.transform import Rotation
 from video_to_movement.common import (
     RobotConfig,
     RobotTrajectoryData,
+    load_robot_config,
     load_robot_trajectory,
     quat_wxyz_to_xyzw,
     quat_xyzw_to_wxyz,
     require_joint_order,
 )
 
-from .config import ControlConfig
+from .config import ControlConfig, load_control_config
 
 if TYPE_CHECKING:
     import mujoco as mj
@@ -72,6 +73,7 @@ class MotionDatasetEntry:
     split: str
     trajectory_path: Path
     trajectory: RobotTrajectoryData
+    vision_motion_path: Path | None = None
 
 
 def load_motion_dataset_from_batch(
@@ -107,6 +109,7 @@ def load_motion_dataset_from_batch(
             if (row.get("physical_feasibility") or {}).get("status") == "passed"
             else "audit"
         )
+        vision_motion = run_dir / "vision/motion.npz"
         entries.append(
             MotionDatasetEntry(
                 name=str(row["clip"]),
@@ -114,6 +117,7 @@ def load_motion_dataset_from_batch(
                 split=split,
                 trajectory_path=traj_path,
                 trajectory=traj,
+                vision_motion_path=vision_motion if vision_motion.is_file() else None,
             )
         )
 
@@ -131,19 +135,178 @@ def load_motion_dataset_from_batch(
                 for held in group[::-holdout_every]:
                     updated[held.name] = "test"
         entries = [
-            MotionDatasetEntry(
-                name=e.name,
-                source=e.source,
-                split=updated.get(e.name, e.split),
-                trajectory_path=e.trajectory_path,
-                trajectory=e.trajectory,
-            )
+            replace(e, split=updated.get(e.name, e.split))
             for e in entries
         ]
 
     if not any(e.split == "train" for e in entries):
         raise ValueError(f"No eligible training trajectories in {batch_file}")
     return entries, digest.hexdigest()
+
+
+def archive_rl_dataset_snapshot(
+    entries: Sequence[MotionDatasetEntry],
+    run_dir: str | Path,
+    *,
+    robot_cfg_path: str | Path | None = None,
+    control_cfg_path: str | Path | None = None,
+) -> Dict[str, object]:
+    """Freeze reference trajectories, vision motions, and YAML configs inside run_dir for reproducibility."""
+    out = Path(run_dir)
+    dataset_dir = out / "dataset"
+    clips_dir = dataset_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest_clips: List[Dict[str, object]] = []
+    for entry in entries:
+        cdir = clips_dir / entry.name
+        cdir.mkdir(parents=True, exist_ok=True)
+        traj_dst = cdir / entry.trajectory_path.name
+        if entry.trajectory_path.is_file():
+            if entry.trajectory_path.resolve() != traj_dst.resolve():
+                shutil.copyfile(entry.trajectory_path, traj_dst)
+        else:
+            from video_to_movement.common import save_robot_trajectory
+
+            traj_dst = cdir / "optimized.npz"
+            save_robot_trajectory(entry.trajectory, traj_dst)
+
+        vis_rel: str | None = None
+        if entry.vision_motion_path is not None and entry.vision_motion_path.is_file():
+            vis_dst = cdir / "vision_motion.npz"
+            if entry.vision_motion_path.resolve() != vis_dst.resolve():
+                shutil.copyfile(entry.vision_motion_path, vis_dst)
+            vis_rel = vis_dst.relative_to(out).as_posix()
+
+        manifest_clips.append(
+            {
+                "clip": entry.name,
+                "source": entry.source,
+                "split": entry.split,
+                "trajectory": traj_dst.relative_to(out).as_posix(),
+                "trajectory_sha256": hashlib.sha256(traj_dst.read_bytes()).hexdigest(),
+                "vision_motion": vis_rel,
+            }
+        )
+
+    manifest_path = dataset_dir / "manifest.json"
+    manifest_payload = {"schema_version": 1, "clips": manifest_clips}
+    manifest_path.write_text(
+        json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    config_snapshot: Dict[str, str | None] = {"robot": None, "control": None}
+    cfg_dir = out / "config"
+    if robot_cfg_path is not None and Path(robot_cfg_path).is_file():
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        dst_r = cfg_dir / "robot.yaml"
+        shutil.copyfile(robot_cfg_path, dst_r)
+        config_snapshot["robot"] = dst_r.relative_to(out).as_posix()
+    if control_cfg_path is not None and Path(control_cfg_path).is_file():
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        dst_c = cfg_dir / "control.yaml"
+        shutil.copyfile(control_cfg_path, dst_c)
+        config_snapshot["control"] = dst_c.relative_to(out).as_posix()
+
+    return {
+        "dataset_manifest": manifest_path.relative_to(out).as_posix(),
+        "config_snapshot": config_snapshot,
+    }
+
+
+def load_motion_dataset_from_archive(
+    run_dir: str | Path,
+    ctrl_cfg: ControlConfig,
+    robot_cfg: RobotConfig,
+) -> List[MotionDatasetEntry] | None:
+    """Reload immutable dataset entries frozen inside a training run directory, if present."""
+    run = Path(run_dir)
+    manifest_path = run / "dataset" / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries: List[MotionDatasetEntry] = []
+    for item in raw.get("clips") or []:
+        traj_path = run / item["trajectory"]
+        if not traj_path.is_file():
+            raise FileNotFoundError(f"Archived trajectory missing: {traj_path}")
+        if item.get("trajectory_sha256"):
+            actual = hashlib.sha256(traj_path.read_bytes()).hexdigest()
+            if actual != item["trajectory_sha256"]:
+                raise ValueError(f"Archived trajectory checksum mismatch: {traj_path}")
+        traj = load_robot_trajectory(traj_path)
+        require_joint_order(traj, robot_cfg.xml_order)
+        vis_rel = item.get("vision_motion")
+        vis_path = (run / vis_rel) if vis_rel else None
+        entries.append(
+            MotionDatasetEntry(
+                name=str(item["clip"]),
+                source=str(item.get("source", "archive")),
+                split=str(item["split"]),
+                trajectory_path=traj_path,
+                trajectory=traj,
+                vision_motion_path=vis_path if (vis_path and vis_path.is_file()) else None,
+            )
+        )
+    return entries
+
+
+def load_archived_rl_configs(
+    run_dir: str | Path,
+    default_robot_cfg_path: str | Path,
+    default_control_cfg_path: str | Path,
+) -> Tuple[Path, Path, RobotConfig, ControlConfig]:
+    """Load frozen config/ snapshots from run_dir and overlay recorded physics params from input.json."""
+    run = Path(run_dir)
+    archived_robot = run / "config" / "robot.yaml"
+    archived_control = run / "config" / "control.yaml"
+    robot_path = archived_robot if archived_robot.is_file() else Path(default_robot_cfg_path)
+    control_path = archived_control if archived_control.is_file() else Path(default_control_cfg_path)
+    robot_cfg = load_robot_config(robot_path)
+    ctrl_cfg = load_control_config(control_path, robot_path)
+
+    meta_path = run / "input.json"
+    pmeta_path = run / "policy_meta.json"
+    inp = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    pmeta = json.loads(pmeta_path.read_text(encoding="utf-8")) if pmeta_path.is_file() else {}
+
+    n_dof = len(ctrl_cfg.kp_xml)
+    kp_src = inp.get("kp_xml") or pmeta.get("kp_xml")
+    kd_src = inp.get("kd_xml") or pmeta.get("kd_xml")
+    tq_src = inp.get("torque_limits_xml") or pmeta.get("torque_limits_xml")
+    if kp_src is not None and len(kp_src) == n_dof:
+        ctrl_cfg.kp_xml = np.asarray(kp_src, dtype=np.float64)
+    if kd_src is not None and len(kd_src) == n_dof:
+        ctrl_cfg.kd_xml = np.asarray(kd_src, dtype=np.float64)
+    if tq_src is not None and len(tq_src) == n_dof:
+        ctrl_cfg.torque_limits_xml = np.asarray(tq_src, dtype=np.float64)
+    if inp.get("sim_dt") is not None:
+        ctrl_cfg.sim_dt = float(inp["sim_dt"])
+    elif pmeta.get("sim_dt") is not None:
+        ctrl_cfg.sim_dt = float(pmeta["sim_dt"])
+    if inp.get("fall_min_base_height_m") is not None:
+        ctrl_cfg.fall_min_base_height_m = float(inp["fall_min_base_height_m"])
+    if inp.get("fall_max_roll_pitch_rad") is not None:
+        ctrl_cfg.fall_max_roll_pitch_rad = float(inp["fall_max_roll_pitch_rad"])
+
+    rl_updates: Dict[str, object] = {}
+    if inp.get("solver_iters") is not None:
+        rl_updates["solver_iters"] = int(inp["solver_iters"])
+    if inp.get("solver_ls_iters") is not None:
+        rl_updates["solver_ls_iters"] = int(inp["solver_ls_iters"])
+    if inp.get("control_freq_hz") is not None:
+        rl_updates["control_freq_hz"] = float(inp["control_freq_hz"])
+    elif pmeta.get("control_freq_hz") is not None:
+        rl_updates["control_freq_hz"] = float(pmeta["control_freq_hz"])
+    if isinstance(inp.get("reward_terms"), dict) and inp["reward_terms"]:
+        rl_updates["reward_terms"] = {
+            str(k): {str(pk): float(pv) for pk, pv in (v or {}).items()}
+            for k, v in inp["reward_terms"].items()
+        }
+    if rl_updates:
+        ctrl_cfg.rl_tracker = replace(ctrl_cfg.rl_tracker, **rl_updates)
+
+    return robot_path, control_path, robot_cfg, ctrl_cfg
 
 
 def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) -> mj.MjSpec:
@@ -544,6 +707,8 @@ def train_supermimic_policy(
     batch_path: str | Path | None = None,
     fingerprint: str | None = None,
     install_target: str | Path | None = None,
+    robot_cfg_path: str | Path | None = None,
+    control_cfg_path: str | Path | None = None,
 ) -> Dict[str, object]:
     """Train a SuperMimic GenCoord policy on GPU, validate finite weights, and export ONNX."""
     os.environ["WANDB_MODE"] = "disabled"
@@ -582,6 +747,12 @@ def train_supermimic_policy(
 
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=False)
+    archive_info = archive_rl_dataset_snapshot(
+        entries,
+        out,
+        robot_cfg_path=robot_cfg_path,
+        control_cfg_path=control_cfg_path,
+    )
     motion_files = export_trajectories_for_supermimic(
         train_clips, ctrl_cfg, robot_cfg, out / "motions"
     )
@@ -618,6 +789,7 @@ def train_supermimic_policy(
             "robot": ctrl_cfg.robot,
             "batch": str(batch_path) if batch_path is not None else None,
             "fingerprint": fingerprint,
+            **archive_info,
             "split": {e.name: e.split for e in entries},
             "train_clips_s": {
                 e.name: round((len(e.trajectory.root_pos) - 1) / float(e.trajectory.fps), 2)
@@ -628,6 +800,10 @@ def train_supermimic_policy(
             "action_scale": action_scale,
             "kp_xml": [float(x) for x in ctrl_cfg.kp_xml],
             "kd_xml": [float(x) for x in ctrl_cfg.kd_xml],
+            "torque_limits_xml": [float(x) for x in ctrl_cfg.torque_limits_xml],
+            "control_freq_hz": float(rl.control_freq_hz),
+            "fall_min_base_height_m": float(ctrl_cfg.fall_min_base_height_m),
+            "fall_max_roll_pitch_rad": float(ctrl_cfg.fall_max_roll_pitch_rad),
             "explicit_pd_ratios": {k: round(v, 4) for k, v in explicit_pd_ratios.items()},
             "reward_terms": {k: dict(v) for k, v in rl.reward_terms.items()},
             "solver_iters": int(rl.solver_iters),

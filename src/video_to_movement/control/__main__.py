@@ -14,6 +14,8 @@ from .supermimic_trainer import (
     MODEL_PRESETS,
     SuperMimicTrainConfig,
     evaluate_supermimic_policy_gpu,
+    load_archived_rl_configs,
+    load_motion_dataset_from_archive,
     load_motion_dataset_from_batch,
     train_supermimic_policy,
 )
@@ -62,10 +64,9 @@ def main() -> None:
     p_eval.add_argument("--holdout-every", type=int, default=4)
 
     args = parser.parse_args()
-    robot_cfg = load_robot_config(args.robot_config)
-    ctrl_cfg = load_control_config(args.control_config, args.robot_config)
-
     if args.command == "train":
+        robot_cfg = load_robot_config(args.robot_config)
+        ctrl_cfg = load_control_config(args.control_config, args.robot_config)
         if args.action_rate_weight is not None:
             rewards = {k: dict(v) for k, v in ctrl_cfg.rl_tracker.reward_terms.items()}
             rewards["action_rate_l2"] = {"weight": float(args.action_rate_weight)}
@@ -99,20 +100,27 @@ def main() -> None:
             batch_path=args.batch,
             fingerprint=fingerprint,
             install_target=install_target,
+            robot_cfg_path=args.robot_config,
+            control_cfg_path=args.control_config,
         )
     else:
-        meta = json.loads((args.run / "input.json").read_text(encoding="utf-8"))
-        batch_raw = meta.get("batch")
-        if not batch_raw:
-            raise ValueError(f"Training manifest {args.run / 'input.json'} is missing 'batch'")
-        entries, fingerprint = load_motion_dataset_from_batch(
-            Path(batch_raw), ctrl_cfg, robot_cfg, holdout_every=args.holdout_every
+        _, _, robot_cfg, ctrl_cfg = load_archived_rl_configs(
+            args.run, args.robot_config, args.control_config
         )
-        saved_split = meta.get("split")
-        if isinstance(saved_split, dict):
-            entries = [replace(e, split=str(saved_split.get(e.name, e.split))) for e in entries]
-        if meta.get("fingerprint") and meta["fingerprint"] != fingerprint:
-            raise ValueError("Reference batch or MJCF changed since training")
+        entries = load_motion_dataset_from_archive(args.run, ctrl_cfg, robot_cfg)
+        if entries is None:
+            meta = json.loads((args.run / "input.json").read_text(encoding="utf-8"))
+            batch_raw = meta.get("batch")
+            if not batch_raw:
+                raise ValueError(f"Training manifest {args.run / 'input.json'} is missing 'batch'")
+            entries, fingerprint = load_motion_dataset_from_batch(
+                Path(batch_raw), ctrl_cfg, robot_cfg, holdout_every=args.holdout_every
+            )
+            saved_split = meta.get("split")
+            if isinstance(saved_split, dict):
+                entries = [replace(e, split=str(saved_split.get(e.name, e.split))) for e in entries]
+            if meta.get("fingerprint") and meta["fingerprint"] != fingerprint:
+                raise ValueError("Reference batch or MJCF changed since training")
         result = evaluate_supermimic_policy_gpu(args.run, entries, ctrl_cfg, robot_cfg)
 
     print(json.dumps(result, indent=2, ensure_ascii=False))

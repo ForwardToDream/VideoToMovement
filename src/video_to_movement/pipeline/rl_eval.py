@@ -14,12 +14,15 @@ import numpy as np
 from video_to_movement.common import (
     RobotTrajectoryData,
     load_human_motion,
-    load_robot_config,
     load_robot_trajectory,
     save_robot_trajectory,
     slice_robot_trajectory,
 )
-from video_to_movement.control import RLMotionTrackingController, load_control_config
+from video_to_movement.control import (
+    RLMotionTrackingController,
+    load_archived_rl_configs,
+    load_motion_dataset_from_archive,
+)
 from video_to_movement.evaluation import (
     compute_motion_fidelity,
     compute_rl_execution_metrics,
@@ -125,11 +128,11 @@ def _evaluate_clip_full(
     ctrl_cfg,
     robot_cfg,
     robot_cfg_path: Path,
-    row: dict[str, Any],
+    clip_name: str,
+    traj: RobotTrajectoryData,
+    vision_path: Path | None,
     out_clip: Path,
 ) -> dict[str, Any]:
-    clip_dir = Path(row["run_dir"])
-    traj = load_robot_trajectory(clip_dir / "trajectory_opt/optimized.pkl")
     t_len = len(traj.root_pos)
     res, stats = _rollout_eval(ctrl, ctrl_cfg, robot_cfg, traj, out_dir=out_clip)
     executed = RobotTrajectoryData(
@@ -144,8 +147,7 @@ def _evaluate_clip_full(
         foot_contact=traj.foot_contact,
     )
     save_robot_trajectory(executed, out_clip / "rl_executed.npz")
-    vision_path = clip_dir / "vision/motion.npz"
-    if vision_path.is_file() and res.survived_steps > 0:
+    if vision_path is not None and vision_path.is_file() and res.survived_steps > 0:
         human = load_human_motion(vision_path)
         executed_survived = slice_robot_trajectory(executed, 0, int(res.survived_steps))
         fid = compute_motion_fidelity(human, None, executed_survived, robot_cfg_path)
@@ -156,7 +158,7 @@ def _evaluate_clip_full(
             stats["forearm_err_l_deg"] = float(fl) if fl is not None else None
             stats["forearm_err_r_deg"] = float(fr) if fr is not None else None
             stats["human_to_rl_execution"] = opt
-    return {"clip": row["clip"], "duration_s": (t_len - 1) / traj.fps, **stats}
+    return {"clip": clip_name, "duration_s": (t_len - 1) / traj.fps, **stats}
 
 
 def evaluate_rl_run_cpu(
@@ -170,40 +172,65 @@ def evaluate_rl_run_cpu(
     windows_per_clip: int = 5,
     update_ledger: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate a trained ONNX RL policy in native CPU MuJoCo across all 4 quality dimensions."""
+    """Evaluate a trained ONNX RL policy in native CPU MuJoCo using frozen run archives when present."""
     run = Path(run_dir).resolve()
-    robot_path = Path(robot_cfg_path)
-    meta = json.loads((run / "input.json").read_text(encoding="utf-8"))
-    batch = json.loads(Path(meta["batch"]).read_text(encoding="utf-8"))
-    robot_cfg = load_robot_config(robot_path)
-    ctrl_cfg = load_control_config(control_cfg_path, robot_path)
+    robot_path, _, robot_cfg, ctrl_cfg = load_archived_rl_configs(
+        run, robot_cfg_path, control_cfg_path
+    )
     ctrl = RLMotionTrackingController.from_checkpoint(run / "policy.onnx", ctrl_cfg)
 
-    succeeded_runs = [r for r in batch["runs"] if r.get("status") == "succeeded"]
-    test_runs = [r for r in succeeded_runs if meta["split"].get(r["clip"]) == "test"]
+    archived_entries = load_motion_dataset_from_archive(run, ctrl_cfg, robot_cfg)
+    clip_records: list[tuple[str, str, RobotTrajectoryData, Path | None]] = []
+    if archived_entries is not None:
+        for entry in archived_entries:
+            clip_records.append((entry.name, entry.split, entry.trajectory, entry.vision_motion_path))
+    else:
+        meta = json.loads((run / "input.json").read_text(encoding="utf-8"))
+        batch = json.loads(Path(meta["batch"]).read_text(encoding="utf-8"))
+        for row in batch["runs"]:
+            if row.get("status") != "succeeded":
+                continue
+            clip_dir = Path(row["run_dir"])
+            traj = load_robot_trajectory(clip_dir / "trajectory_opt/optimized.pkl")
+            vis_path = clip_dir / "vision/motion.npz"
+            clip_records.append(
+                (
+                    str(row["clip"]),
+                    str((meta.get("split") or {}).get(row["clip"], "train")),
+                    traj,
+                    vis_path if vis_path.is_file() else None,
+                )
+            )
+
     windows: list[dict[str, Any]] = []
     full: list[dict[str, Any]] = []
-    for row in test_runs:
-        clip_dir = Path(row["run_dir"])
-        traj = load_robot_trajectory(clip_dir / "trajectory_opt/optimized.pkl")
+    for clip_name, split, traj, vis_path in clip_records:
+        if split != "test":
+            continue
         t_len = len(traj.root_pos)
         win_steps = min(round(window_s * traj.fps), t_len - 1)
         for start in np.unique(np.linspace(0, t_len - 1 - win_steps, windows_per_clip, dtype=int)):
             sub = slice_robot_trajectory(traj, int(start), int(start) + win_steps + 1)
             _, stats = _rollout_eval(ctrl, ctrl_cfg, robot_cfg, sub)
-            windows.append({"clip": row["clip"], "start": int(start), **stats})
+            windows.append({"clip": clip_name, "start": int(start), **stats})
         if full_clips:
-            out_clip = run / "cpu_mujoco" / row["clip"]
-            full.append(_evaluate_clip_full(ctrl, ctrl_cfg, robot_cfg, robot_path, row, out_clip))
+            out_clip = run / "cpu_mujoco" / clip_name
+            full.append(
+                _evaluate_clip_full(
+                    ctrl, ctrl_cfg, robot_cfg, robot_path, clip_name, traj, vis_path, out_clip
+                )
+            )
 
     train_full: list[dict[str, Any]] = []
     if include_train:
         wanted = set(include_train)
-        for row in succeeded_runs:
-            if row["clip"] in wanted:
-                out_clip = run / "cpu_mujoco_train" / row["clip"]
+        for clip_name, _, traj, vis_path in clip_records:
+            if clip_name in wanted:
+                out_clip = run / "cpu_mujoco_train" / clip_name
                 train_full.append(
-                    _evaluate_clip_full(ctrl, ctrl_cfg, robot_cfg, robot_path, row, out_clip)
+                    _evaluate_clip_full(
+                        ctrl, ctrl_cfg, robot_cfg, robot_path, clip_name, traj, vis_path, out_clip
+                    )
                 )
 
     result: dict[str, Any] = {
