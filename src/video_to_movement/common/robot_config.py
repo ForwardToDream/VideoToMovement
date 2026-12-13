@@ -80,11 +80,13 @@ def load_robot_config(path: str | Path) -> RobotConfig:
 
     joints = []
     for item in raw.get("joints", []):
-        lo, hi = item["pos_limit_rad"]
+        lo, hi = float(item["pos_limit_rad"][0]), float(item["pos_limit_rad"][1])
+        if lo > hi:
+            raise ValueError(f"Joint {item['name']} has pos_limit_rad lo > hi ({lo} > {hi}) in {path}")
         joint = JointConfig(
             xml_index=int(item["xml_index"]),
             name=str(item["name"]),
-            pos_limit_rad=(float(lo), float(hi)),
+            pos_limit_rad=(lo, hi),
             torque_limit_nm=float(item["torque_limit_nm"]),
         )
         if "group" in item:
@@ -104,20 +106,32 @@ def load_robot_config(path: str | Path) -> RobotConfig:
         raise ValueError(f"Robot joint names and XML indices must be unique in {path}")
     if xml_order is not None and joints and xml_order != joint_names:
         raise ValueError(f"joint_orders.xml_order does not match the XML-indexed joints in {path}")
+    num_dof = int(morphology["num_actuated_dof"]) if "num_actuated_dof" in morphology else None
+    if num_dof is not None and joints and num_dof != len(joints):
+        raise ValueError(f"morphology.num_actuated_dof ({num_dof}) != len(joints) ({len(joints)}) in {path}")
+    actuator_order = (
+        [str(name) for name in orders["actuator_order"]] if "actuator_order" in orders else None
+    )
+    xml_to_act = (
+        [int(index) for index in orders["xml_to_actuator_indices"]]
+        if "xml_to_actuator_indices" in orders else None
+    )
+    if xml_to_act is not None and joints:
+        if sorted(xml_to_act) != list(range(len(joints))):
+            raise ValueError(f"joint_orders.xml_to_actuator_indices must be a permutation of 0..{len(joints)-1} in {path}")
+        if actuator_order is not None and [joint_names[i] for i in xml_to_act] != actuator_order:
+            raise ValueError(f"joint_orders.xml_to_actuator_indices does not map xml_order to actuator_order in {path}")
 
     return RobotConfig(
         name=str(robot["name"]) if "name" in robot else None,
         mjcf_xml=Path(robot["mjcf_xml"]) if robot.get("mjcf_xml") else None,
         urdf=Path(robot["urdf"]) if robot.get("urdf") else None,
         total_mass_kg=float(morphology["total_mass_kg"]) if "total_mass_kg" in morphology else None,
-        num_actuated_dof=int(morphology["num_actuated_dof"]) if "num_actuated_dof" in morphology else None,
+        num_actuated_dof=num_dof,
         joints=joints,
         xml_order=xml_order,
-        actuator_order=[str(name) for name in orders["actuator_order"]] if "actuator_order" in orders else None,
-        xml_to_actuator_indices=(
-            [int(index) for index in orders["xml_to_actuator_indices"]]
-            if "xml_to_actuator_indices" in orders else None
-        ),
+        actuator_order=actuator_order,
+        xml_to_actuator_indices=xml_to_act,
         default_standing_dof_pos={
             str(name): float(angle)
             for name, angle in (raw.get("default_standing_dof_pos_xml") or {}).items()

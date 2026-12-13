@@ -40,6 +40,25 @@ def validate_robot_trajectory(traj: RobotTrajectoryData) -> None:
     if np.any(np.abs(norms - 1.0) > 1e-2):
         raise ValueError("root_rot quaternions must be unit length")
 
+    if traj.joint_names and len(traj.joint_names) != dp.shape[1]:
+        raise ValueError(
+            f"joint_names length {len(traj.joint_names)} != dof_pos width {dp.shape[1]}"
+        )
+    for opt_name, expected in (
+        ("dof_vel", dp.shape),
+        ("dof_acc", dp.shape),
+        ("foot_contact", (t_len, 2)),
+        ("com_pos", (t_len, 3)),
+    ):
+        val = getattr(traj, opt_name)
+        if val is None:
+            continue
+        arr = np.asarray(val)
+        if arr.shape != expected:
+            raise ValueError(f"{opt_name} must have shape {expected}, got {arr.shape}")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite values in {opt_name}")
+
 
 def save_trajectory_pkl(traj: RobotTrajectoryData, path: str | Path) -> Path:
     """Save a Leju-GMR-compatible trajectory pickle."""

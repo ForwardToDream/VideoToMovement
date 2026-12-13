@@ -35,10 +35,10 @@ def validate_human_motion(motion: HumanMotionData) -> None:
     num_frames = root.shape[0]
     if num_frames == 0:
         raise ValueError("HumanMotionData cannot be empty (T=0)")
-    if orient.shape[0] != num_frames or orient.ndim != 2 or orient.shape[1] not in (3, 4):
+    if orient.ndim != 2 or orient.shape[0] != num_frames or orient.shape[1] not in (3, 4):
         raise ValueError(f"global_orient must have shape ({num_frames}, 3|4), got {orient.shape}")
-    if body.shape[0] != num_frames:
-        raise ValueError(f"body_pose leading dim {body.shape[0]} != {num_frames}")
+    if body.ndim < 1 or body.shape[0] != num_frames:
+        raise ValueError(f"body_pose must have leading dim {num_frames}, got {body.shape}")
 
     for name in ("root_transl", "global_orient", "body_pose"):
         arr = np.asarray(getattr(motion, name))
@@ -49,6 +49,8 @@ def validate_human_motion(motion: HumanMotionData) -> None:
         fc = np.asarray(motion.foot_contact)
         if fc.shape != (num_frames, 2):
             raise ValueError(f"foot_contact must have shape ({num_frames}, 2), got {fc.shape}")
+        if not np.all(np.isfinite(fc)):
+            raise ValueError("Non-finite values in foot_contact")
 
     if motion.keypoints_3d is not None:
         k3 = np.asarray(motion.keypoints_3d)
