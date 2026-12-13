@@ -71,9 +71,20 @@ def _body_pair(bodies: dict) -> tuple[str, str]:
     return str(bodies["left"]), str(bodies["right"])
 
 
+def _resolve_asset_path(raw_value: object, cfg_path: Path) -> Path | None:
+    if not raw_value:
+        return None
+    p = Path(str(raw_value))
+    if p.is_absolute() or p.exists():
+        return p
+    rel = (cfg_path.parent / p).resolve()
+    return rel if rel.exists() else p
+
+
 def load_robot_config(path: str | Path) -> RobotConfig:
     """Load shared robot fields. Stage-specific loaders choose which fields they need."""
-    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    cfg_path = Path(path)
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     robot = raw.get("robot") or {}
     morphology = raw.get("morphology") or {}
     orders = raw.get("joint_orders") or {}
@@ -124,8 +135,8 @@ def load_robot_config(path: str | Path) -> RobotConfig:
 
     return RobotConfig(
         name=str(robot["name"]) if "name" in robot else None,
-        mjcf_xml=Path(robot["mjcf_xml"]) if robot.get("mjcf_xml") else None,
-        urdf=Path(robot["urdf"]) if robot.get("urdf") else None,
+        mjcf_xml=_resolve_asset_path(robot.get("mjcf_xml"), cfg_path),
+        urdf=_resolve_asset_path(robot.get("urdf"), cfg_path),
         total_mass_kg=float(morphology["total_mass_kg"]) if "total_mass_kg" in morphology else None,
         num_actuated_dof=num_dof,
         joints=joints,

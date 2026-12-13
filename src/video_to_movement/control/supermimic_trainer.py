@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+import yaml
 
 from video_to_movement.common import (
     RobotConfig,
@@ -144,14 +145,61 @@ def load_motion_dataset_from_batch(
     return entries, digest.hexdigest()
 
 
+def _freeze_mjcf_model(src_mjcf: Path, model_dir: Path) -> Dict[str, str]:
+    """Copy MJCF XML and all referenced mesh/texture assets into model_dir with portable paths."""
+    src = Path(src_mjcf).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Robot MJCF not found: {src_mjcf}")
+    source_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+
+    tree = ET.parse(src)
+    root = tree.getroot()
+    compiler = root.find("compiler")
+    meshdir_raw = compiler.get("meshdir", "") if compiler is not None else ""
+    mesh_src_root = (src.parent / meshdir_raw).resolve() if meshdir_raw else src.parent
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    meshes_dst_dir = model_dir / "meshes"
+    copied_meshes = False
+    for elem in root.iter("mesh"):
+        f_attr = elem.get("file")
+        if not f_attr:
+            continue
+        asset_src = (mesh_src_root / f_attr).resolve()
+        if not asset_src.is_file():
+            raise FileNotFoundError(f"Referenced MJCF mesh asset not found: {asset_src}")
+        asset_dst = meshes_dst_dir / Path(f_attr).name
+        asset_dst.parent.mkdir(parents=True, exist_ok=True)
+        if asset_src != asset_dst.resolve():
+            shutil.copyfile(asset_src, asset_dst)
+        elem.set("file", asset_dst.name)
+        copied_meshes = True
+
+    if copied_meshes:
+        if compiler is None:
+            compiler = ET.Element("compiler")
+            root.insert(0, compiler)
+        compiler.set("meshdir", "meshes/")
+
+    dst_xml = model_dir / src.name
+    tree.write(dst_xml, encoding="utf-8", xml_declaration=False)
+    archived_sha = hashlib.sha256(dst_xml.read_bytes()).hexdigest()
+    return {
+        "mjcf_xml": dst_xml.name,
+        "mjcf_sha256": archived_sha,
+        "source_mjcf_sha256": source_sha,
+    }
+
+
 def archive_rl_dataset_snapshot(
     entries: Sequence[MotionDatasetEntry],
     run_dir: str | Path,
     *,
+    mjcf_xml: str | Path | None = None,
     robot_cfg_path: str | Path | None = None,
     control_cfg_path: str | Path | None = None,
 ) -> Dict[str, object]:
-    """Freeze reference trajectories, vision motions, and YAML configs inside run_dir for reproducibility."""
+    """Freeze reference trajectories, vision motions, robot MJCF model, and YAML configs inside run_dir."""
     out = Path(run_dir)
     dataset_dir = out / "dataset"
     clips_dir = dataset_dir / "clips"
@@ -189,8 +237,25 @@ def archive_rl_dataset_snapshot(
             }
         )
 
+    # Freeze MJCF XML + meshes inside run_dir/model/ so archived runs are relocatable & tamper-checked.
+    resolved_mjcf: Path | None = Path(mjcf_xml) if mjcf_xml is not None else None
+    if resolved_mjcf is None and robot_cfg_path is not None and Path(robot_cfg_path).is_file():
+        resolved_mjcf = load_robot_config(robot_cfg_path).mjcf_xml
+    model_snapshot: Dict[str, str] | None = None
+    if resolved_mjcf is not None and resolved_mjcf.is_file():
+        frozen = _freeze_mjcf_model(resolved_mjcf, out / "model")
+        model_snapshot = {
+            "mjcf_xml": (Path("model") / frozen["mjcf_xml"]).as_posix(),
+            "mjcf_sha256": frozen["mjcf_sha256"],
+            "source_mjcf_sha256": frozen["source_mjcf_sha256"],
+        }
+
     manifest_path = dataset_dir / "manifest.json"
-    manifest_payload = {"schema_version": 1, "clips": manifest_clips}
+    manifest_payload: Dict[str, object] = {
+        "schema_version": 2,
+        "model_snapshot": model_snapshot,
+        "clips": manifest_clips,
+    }
     manifest_path.write_text(
         json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -200,7 +265,13 @@ def archive_rl_dataset_snapshot(
     if robot_cfg_path is not None and Path(robot_cfg_path).is_file():
         cfg_dir.mkdir(parents=True, exist_ok=True)
         dst_r = cfg_dir / "robot.yaml"
-        shutil.copyfile(robot_cfg_path, dst_r)
+        if model_snapshot is not None:
+            raw_r = yaml.safe_load(Path(robot_cfg_path).read_text(encoding="utf-8")) or {}
+            if isinstance(raw_r.get("robot"), dict):
+                raw_r["robot"]["mjcf_xml"] = f"../{model_snapshot['mjcf_xml']}"
+            dst_r.write_text(yaml.safe_dump(raw_r, sort_keys=False), encoding="utf-8")
+        else:
+            shutil.copyfile(robot_cfg_path, dst_r)
         config_snapshot["robot"] = dst_r.relative_to(out).as_posix()
     if control_cfg_path is not None and Path(control_cfg_path).is_file():
         cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -211,6 +282,7 @@ def archive_rl_dataset_snapshot(
     return {
         "dataset_manifest": manifest_path.relative_to(out).as_posix(),
         "config_snapshot": config_snapshot,
+        "model_snapshot": model_snapshot,
     }
 
 
@@ -267,8 +339,34 @@ def load_archived_rl_configs(
 
     meta_path = run / "input.json"
     pmeta_path = run / "policy_meta.json"
+    ds_manifest_path = run / "dataset" / "manifest.json"
     inp = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
     pmeta = json.loads(pmeta_path.read_text(encoding="utf-8")) if pmeta_path.is_file() else {}
+    ds_manifest = (
+        json.loads(ds_manifest_path.read_text(encoding="utf-8"))
+        if ds_manifest_path.is_file()
+        else {}
+    )
+
+    model_snap = inp.get("model_snapshot") or ds_manifest.get("model_snapshot")
+    if isinstance(model_snap, dict) and model_snap.get("mjcf_xml"):
+        archived_mjcf = (run / str(model_snap["mjcf_xml"])).resolve()
+        if not archived_mjcf.is_file():
+            raise FileNotFoundError(f"Archived robot MJCF model missing: {archived_mjcf}")
+        expected_sha = model_snap.get("mjcf_sha256")
+        if expected_sha:
+            actual_sha = hashlib.sha256(archived_mjcf.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                raise ValueError(f"Archived robot MJCF checksum mismatch: {archived_mjcf}")
+        robot_cfg = replace(robot_cfg, mjcf_xml=archived_mjcf)
+        ctrl_cfg.mjcf_xml = archived_mjcf
+    elif isinstance(model_snap, dict) and model_snap.get("source_mjcf_sha256"):
+        if ctrl_cfg.mjcf_xml.is_file():
+            actual_sha = hashlib.sha256(ctrl_cfg.mjcf_xml.read_bytes()).hexdigest()
+            if actual_sha != model_snap["source_mjcf_sha256"]:
+                raise ValueError(
+                    f"External robot MJCF changed since training: {ctrl_cfg.mjcf_xml}"
+                )
 
     n_dof = len(ctrl_cfg.kp_xml)
     kp_src = inp.get("kp_xml") or pmeta.get("kp_xml")
@@ -750,6 +848,7 @@ def train_supermimic_policy(
     archive_info = archive_rl_dataset_snapshot(
         entries,
         out,
+        mjcf_xml=ctrl_cfg.mjcf_xml,
         robot_cfg_path=robot_cfg_path,
         control_cfg_path=control_cfg_path,
     )

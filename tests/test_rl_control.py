@@ -659,27 +659,40 @@ def test_rl_training_archive_is_self_contained_and_reproducible(tmp_path, monkey
     )
     _write_meta(run_dir, ctrl_cfg)
 
-    # Delete the entire external runs directory to prove zero external dependency
+    # Delete external runs AND relocate run_dir into an isolated cwd with no reference/ or config/
     import shutil
     shutil.rmtree(ext_dir)
     assert not traj_path.exists()
 
-    _, _, loaded_robot, loaded_ctrl = load_archived_rl_configs(run_dir, robot_yaml, ctrl_yaml)
+    isolated_cwd = tmp_path / "isolated_machine"
+    isolated_cwd.mkdir()
+    relocated = isolated_cwd / "run_self_contained"
+    shutil.move(str(run_dir), str(relocated))
+    monkeypatch.chdir(isolated_cwd)
+
+    r_path, c_path, loaded_robot, loaded_ctrl = load_archived_rl_configs(
+        relocated, Path("missing_robot.yaml"), Path("missing_control.yaml")
+    )
+    assert r_path == relocated / "config" / "robot.yaml"
+    assert c_path == relocated / "config" / "control.yaml"
+    assert loaded_ctrl.mjcf_xml.resolve().is_relative_to(relocated.resolve())
+    assert loaded_robot.mjcf_xml == loaded_ctrl.mjcf_xml
     np.testing.assert_allclose(loaded_ctrl.kp_xml, custom_kp)
     np.testing.assert_allclose(loaded_ctrl.kd_xml, custom_kd)
     assert loaded_ctrl.rl_tracker.solver_iters == 17
+    assert build_training_mjcf_spec(loaded_ctrl, loaded_robot).compile().njnt == 1 + 21
 
-    reloaded = load_motion_dataset_from_archive(run_dir, loaded_ctrl, loaded_robot)
+    reloaded = load_motion_dataset_from_archive(relocated, loaded_ctrl, loaded_robot)
     assert reloaded is not None and len(reloaded) == 1
     assert reloaded[0].name == "clip_a" and reloaded[0].split == "test"
     assert reloaded[0].vision_motion_path is not None and reloaded[0].vision_motion_path.is_file()
 
-    # Full CPU re-evaluation succeeds from self-contained archive alone
+    # Full CPU re-evaluation succeeds from relocated archive with zero external repo files
     monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _RecordingOrtSession(0.0))
     res = evaluate_rl_run_cpu(
-        run_dir,
-        robot_cfg_path=robot_yaml,
-        control_cfg_path=ctrl_yaml,
+        relocated,
+        robot_cfg_path=Path("missing_robot.yaml"),
+        control_cfg_path=Path("missing_control.yaml"),
         full_clips=True,
         window_s=0.2,
         windows_per_clip=2,
@@ -687,6 +700,14 @@ def test_rl_training_archive_is_self_contained_and_reproducible(tmp_path, monkey
     )
     assert res["total_windows"] == 2
     assert len(res["full"]) == 1 and res["full"][0]["clip"] == "clip_a"
+
+    # Tampering with frozen MJCF must fail checksum validation loudly
+    loaded_ctrl.mjcf_xml.write_text(
+        loaded_ctrl.mjcf_xml.read_text(encoding="utf-8") + "\n<!-- tampered -->\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Archived robot MJCF checksum mismatch"):
+        load_archived_rl_configs(relocated, Path("missing_robot.yaml"), Path("missing_control.yaml"))
 
 
 def test_failed_fall_does_not_export_physical_motion_and_reports_limit_violations(tmp_path, monkeypatch):
