@@ -92,6 +92,10 @@ control:
       max_joint_limit_violation_rate: 0.0
       max_vel_limit_violation_rate: 0.0
       max_acc_limit_violation_rate: 0.01
+      max_root_pos_err_m: 0.50
+      max_root_ori_err_deg: 25.0
+      max_forearm_direction_err_deg: 25.0
+      max_torso_up_err_deg: 15.0
     # Clean analytical foot sole capsules matching biped_s17.xml footprint (bottom z=-0.040)
     foot_capsules:
       - {fromto: "-0.048 -0.0365 -0.035 0.146 -0.0365 -0.035", radius: 0.005}

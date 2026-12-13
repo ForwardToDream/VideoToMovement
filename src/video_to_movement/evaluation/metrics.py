@@ -8,7 +8,12 @@ from typing import Any, Dict, Sequence
 
 import numpy as np
 
-from video_to_movement.common import HumanMotionData, RobotTrajectoryData, slice_robot_trajectory
+from video_to_movement.common import (
+    HumanMotionData,
+    RobotTrajectoryData,
+    quat_wxyz_to_xyzw,
+    slice_robot_trajectory,
+)
 
 
 def _highfreq_rms_mm(pos_1d_m: np.ndarray, fps: float, cutoff_hz: float = 2.0) -> float:
@@ -265,6 +270,20 @@ def compute_rl_execution_metrics(
             else (float(dof_rmse) if dof_rmse is not None else None)
         )
         root_pos_err: float | None = float(np.mean(root_err))
+        final_root_xy_err: float | None = float(
+            np.linalg.norm(sim_root_pos[n_ok - 1, :2] - ref_traj.root_pos[n_ok - 1, :2])
+        )
+        ref_q = (
+            ref_traj.root_rot[:n_ok]
+            if ref_traj.quat_order == "xyzw"
+            else quat_wxyz_to_xyzw(ref_traj.root_rot[:n_ok])
+        )
+        sim_q = np.asarray(sim_root_rot_xyzw[:n_ok], dtype=np.float64)
+        ref_q = np.asarray(ref_q, dtype=np.float64)
+        sim_q = sim_q / np.maximum(np.linalg.norm(sim_q, axis=-1, keepdims=True), 1e-12)
+        ref_q = ref_q / np.maximum(np.linalg.norm(ref_q, axis=-1, keepdims=True), 1e-12)
+        dots = np.clip(np.abs(np.sum(sim_q * ref_q, axis=-1)), 0.0, 1.0)
+        root_ori_err_deg: float | None = float(np.mean(np.rad2deg(2.0 * np.arccos(dots))))
         exec_traj = RobotTrajectoryData(
             robot_name=ref_traj.robot_name,
             fps=fps,
@@ -306,7 +325,7 @@ def compute_rl_execution_metrics(
         else:
             leg_jerk, upper_jerk = 0.0, 0.0
     else:
-        upper_rmse = leg_rmse = root_pos_err = None
+        upper_rmse = leg_rmse = root_pos_err = final_root_xy_err = root_ori_err_deg = None
         rms_jerk = ref_rms_jerk = acc_gt6 = ref_acc_gt6 = None
         pos_viol = vel_viol = acc_viol = None
         leg_jerk = upper_jerk = None
@@ -331,6 +350,8 @@ def compute_rl_execution_metrics(
         "upper_body_dof_rmse_rad": upper_rmse,
         "leg_dof_rmse_rad": leg_rmse,
         "root_pos_err_m": root_pos_err,
+        "final_root_xy_err_m": final_root_xy_err,
+        "root_ori_err_deg": root_ori_err_deg,
         "rms_jerk_rad_s3": rms_jerk,
         "ref_rms_jerk_rad_s3": ref_rms_jerk,
         "leg_rms_jerk_rad_s3": leg_jerk,

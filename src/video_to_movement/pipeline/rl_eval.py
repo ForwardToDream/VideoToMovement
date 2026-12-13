@@ -128,6 +128,8 @@ def _rollout_eval(
         "upper_body_rmse_rad": metrics["upper_body_dof_rmse_rad"],
         "leg_rmse_rad": metrics["leg_dof_rmse_rad"],
         "root_pos_err_m": metrics["root_pos_err_m"],
+        "final_root_xy_err_m": metrics["final_root_xy_err_m"],
+        "root_ori_err_deg": metrics["root_ori_err_deg"],
         "rms_jerk_rad_s3": metrics["rms_jerk_rad_s3"],
         "ref_rms_jerk_rad_s3": metrics["ref_rms_jerk_rad_s3"],
         "leg_rms_jerk_rad_s3": metrics["leg_rms_jerk_rad_s3"],
@@ -265,6 +267,7 @@ def evaluate_rl_run_cpu(
         "mean_joint_rmse_rad": _mean_finite([w["joint_rmse_rad"] for w in windows]),
         "mean_upper_body_rmse_rad": _mean_finite([w["upper_body_rmse_rad"] for w in windows]),
         "mean_root_pos_err_m": _mean_finite([w["root_pos_err_m"] for w in windows]),
+        "mean_root_ori_err_deg": _mean_finite([w["root_ori_err_deg"] for w in windows]),
         "mean_rms_jerk_rad_s3": _mean_finite([w["rms_jerk_rad_s3"] for w in windows]),
         "mean_acc_power_above_6hz_ratio": _mean_finite(
             [w["acc_power_above_6hz_ratio"] for w in windows]
@@ -313,6 +316,8 @@ def _summarize_clip(row: dict[str, Any]) -> dict[str, Any]:
         "upper_body_rmse_rad": _round_opt(row.get("upper_body_rmse_rad"), 4),
         "leg_rmse_rad": _round_opt(row.get("leg_rmse_rad"), 4),
         "root_pos_err_m": _round_opt(row.get("root_pos_err_m"), 4),
+        "final_root_xy_err_m": _round_opt(row.get("final_root_xy_err_m"), 4),
+        "root_ori_err_deg": _round_opt(row.get("root_ori_err_deg"), 2),
         "rms_jerk_rad_s3": _round_opt(row.get("rms_jerk_rad_s3"), 1),
         "ref_rms_jerk_rad_s3": _round_opt(row.get("ref_rms_jerk_rad_s3"), 1),
         "leg_rms_jerk_rad_s3": _round_opt(row.get("leg_rms_jerk_rad_s3"), 1),

@@ -742,3 +742,64 @@ def test_failed_fall_does_not_export_physical_motion_and_reports_limit_violation
     assert raw_loaded.metadata["physical_execution"]["status"] == "failed_fall"
 
 
+def test_rl_quality_gate_catches_root_drift_yaw_and_forearm_fidelity_despite_zero_dof_error():
+    from video_to_movement.pipeline.runner import _build_rl_execution_summary
+
+    robot_yaml = "config/robots/roban_s17/robot_roban_s17.yaml"
+    ctrl_yaml = "config/robots/roban_s17/control_roban_s17.yaml"
+    robot_cfg = load_robot_config(robot_yaml)
+    ctrl_cfg = load_control_config(ctrl_yaml, robot_yaml)
+    limits = load_robot_limits(robot_yaml)
+
+    traj = _standing_traj(t_len=20, fps=50.0)
+    # Perfect local joints (dof_rmse == 0), but robot drifted 2.0 m in XY and rotated 90 deg in yaw!
+    drifted_pos = traj.root_pos.copy()
+    drifted_pos[:, 0] += 2.0
+    yaw90 = np.tile(Rotation.from_euler("z", np.pi / 2).as_quat(), (20, 1))
+    sim_stub = SimpleNamespace(
+        sim_root_pos=drifted_pos,
+        sim_root_rot_xyzw=yaw90,
+        sim_dof_pos=traj.dof_pos.copy(),
+        sim_dof_vel=np.zeros_like(traj.dof_pos),
+        sim_com_pos=drifted_pos,
+        foot_pos_l=np.zeros((20, 3)),
+        foot_pos_r=np.zeros((20, 3)),
+        sim_foot_contact=np.ones((20, 2), dtype=np.float32),
+        torque_saturation_rate=0.0,
+        survived_steps=20,
+        total_steps=20,
+        fell_at_step=None,
+        fps=50.0,
+    )
+    ctrl_stub = SimpleNamespace(meta=SimpleNamespace(actor_obs="proprio", history_length=4))
+    fake_fid = {
+        "torso_up_error_deg": {"mean": 20.0},
+        "left": {"forearm_direction_error_deg": {"mean": 71.4}},
+        "right": {"forearm_direction_error_deg": {"mean": 68.0}},
+    }
+
+    _, pe = _build_rl_execution_summary(
+        optimized_traj=traj,
+        rl_sim=sim_stub,
+        rl_ctrl=ctrl_stub,
+        rl_actions=[],
+        ctrl_cfg=ctrl_cfg,
+        robot_cfg=robot_cfg,
+        limits=limits,
+        policy_dt=0.02,
+        resolved_rl_policy=Path("policy.onnx"),
+        human_rl_fid=fake_fid,
+    )
+    assert pe["dof_tracking_rmse_rad"] == pytest.approx(0.0)
+    assert pe["root_pos_err_m"] == pytest.approx(2.0)
+    assert pe["final_root_xy_err_m"] == pytest.approx(2.0)
+    assert pe["root_ori_err_deg"] == pytest.approx(90.0, abs=1e-3)
+    assert pe["status"] == "degraded"
+    assert {
+        "root_pos_err_m",
+        "root_ori_err_deg",
+        "forearm_direction_error_deg",
+        "torso_up_error_deg",
+    }.issubset(set(pe["quality_violations"]))
+
+

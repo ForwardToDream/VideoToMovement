@@ -413,12 +413,41 @@ def _build_rl_execution_summary(
     pos_viol = rl_metrics.get("joint_limit_violation_rate")
     vel_viol = rl_metrics.get("vel_limit_violation_rate")
     acc_viol = rl_metrics.get("acc_limit_violation_rate")
+    root_pos_err = rl_metrics.get("root_pos_err_m")
+    final_root_xy_err = rl_metrics.get("final_root_xy_err_m")
+    root_ori_err_deg = rl_metrics.get("root_ori_err_deg")
+    forearm_l_deg = (
+        ((human_rl_fid.get("left") or {}).get("forearm_direction_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
+    forearm_r_deg = (
+        ((human_rl_fid.get("right") or {}).get("forearm_direction_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
+    torso_up_deg = (
+        (human_rl_fid.get("torso_up_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
     if pos_viol is not None and float(pos_viol) > eq.max_joint_limit_violation_rate:
         quality_violations.append("joint_limit_violation_rate")
     if vel_viol is not None and float(vel_viol) > eq.max_vel_limit_violation_rate:
         quality_violations.append("vel_limit_violation_rate")
     if acc_viol is not None and float(acc_viol) > eq.max_acc_limit_violation_rate:
         quality_violations.append("acc_limit_violation_rate")
+    if root_pos_err is not None and float(root_pos_err) > eq.max_root_pos_err_m:
+        quality_violations.append("root_pos_err_m")
+    if root_ori_err_deg is not None and float(root_ori_err_deg) > eq.max_root_ori_err_deg:
+        quality_violations.append("root_ori_err_deg")
+    if (
+        (forearm_l_deg is not None and float(forearm_l_deg) > eq.max_forearm_direction_err_deg)
+        or (forearm_r_deg is not None and float(forearm_r_deg) > eq.max_forearm_direction_err_deg)
+    ):
+        quality_violations.append("forearm_direction_error_deg")
+    if torso_up_deg is not None and float(torso_up_deg) > eq.max_torso_up_err_deg:
+        quality_violations.append("torso_up_error_deg")
 
     exec_status = (
         "failed_fall"
@@ -445,6 +474,12 @@ def _build_rl_execution_summary(
         "episode_survival_ratio": float(rl_metrics["episode_survival_ratio"]),
         "dof_tracking_rmse_rad": float(dof_rmse) if dof_rmse is not None else None,
         "upper_body_dof_rmse_rad": upper_rmse,
+        "root_pos_err_m": root_pos_err,
+        "final_root_xy_err_m": final_root_xy_err,
+        "root_ori_err_deg": root_ori_err_deg,
+        "forearm_err_l_deg": float(forearm_l_deg) if forearm_l_deg is not None else None,
+        "forearm_err_r_deg": float(forearm_r_deg) if forearm_r_deg is not None else None,
+        "torso_up_err_deg": float(torso_up_deg) if torso_up_deg is not None else None,
         "rms_jerk_rad_s3": rms_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
         "action_da_rms": rl_metrics["action_da_rms"],

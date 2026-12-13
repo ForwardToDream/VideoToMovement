@@ -25,6 +25,10 @@ class ExecutionQualityThresholds:
     max_joint_limit_violation_rate: float = 0.0
     max_vel_limit_violation_rate: float = 0.0
     max_acc_limit_violation_rate: float = 0.01
+    max_root_pos_err_m: float = 0.50
+    max_root_ori_err_deg: float = 25.0
+    max_forearm_direction_err_deg: float = 25.0
+    max_torso_up_err_deg: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,10 @@ def load_control_config(
         max_joint_limit_violation_rate=float(eq.get("max_joint_limit_violation_rate", 0.0)),
         max_vel_limit_violation_rate=float(eq.get("max_vel_limit_violation_rate", 0.0)),
         max_acc_limit_violation_rate=float(eq.get("max_acc_limit_violation_rate", 0.01)),
+        max_root_pos_err_m=float(eq.get("max_root_pos_err_m", 0.50)),
+        max_root_ori_err_deg=float(eq.get("max_root_ori_err_deg", 25.0)),
+        max_forearm_direction_err_deg=float(eq.get("max_forearm_direction_err_deg", 25.0)),
+        max_torso_up_err_deg=float(eq.get("max_torso_up_err_deg", 15.0)),
     )
     rl_tracker = RLTrackerConfig(
         backend=str(rl.get("backend", "supermimic_gencoord")),
