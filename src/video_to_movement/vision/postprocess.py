@@ -120,6 +120,20 @@ def estimate_smpl24_foot_contact(
     return contacts
 
 
+def _align_xy_and_ground(pts: np.ndarray, post_cfg: PostprocessConfig) -> np.ndarray:
+    out = pts.astype(np.float32, copy=True)
+    if out.shape[0] == 0:
+        return out
+    if post_cfg.center_initial_xy:
+        xy0 = out[0, 0, :2].copy()
+        out[:, :, :2] -= xy0[None, None, :]
+    if post_cfg.align_ground_z:
+        foot_z = out[:, [7, 8, 10, 11], 2]
+        ground_z = float(np.percentile(np.min(foot_z, axis=1), 5.0))
+        out[:, :, 2] -= ground_z
+    return out
+
+
 def stabilize_smpl24_zup(
     smpl24_zup: np.ndarray,
     fps: float,
@@ -134,8 +148,9 @@ def stabilize_smpl24_zup(
     pts_in = np.asarray(smpl24_zup, dtype=np.float32)
     t_len = pts_in.shape[0]
     if t_len < 4 or not post_cfg.stabilize_enabled:
-        fc = estimate_smpl24_foot_contact(pts_in, fps=fps, cfg=fc_cfg)
-        return pts_in.copy(), fc, pts_in[:, 0, :].copy()
+        out = _align_xy_and_ground(pts_in, post_cfg)
+        fc = estimate_smpl24_foot_contact(out, fps=fps, cfg=fc_cfg)
+        return out, fc, out[:, 0, :].copy()
 
     root_raw = pts_in[:, 0, :].astype(np.float64)
     local_raw = pts_in.astype(np.float64) - root_raw[:, None, :]
@@ -175,18 +190,12 @@ def stabilize_smpl24_zup(
                 pred_xy = root_work[t - 1, :2] + delta_lp
                 root_work[t, :2] = 0.85 * pred_xy + 0.15 * root_lp[t, :2]
 
+    # Only re-filter anchored XY; vertical Z was already filtered once in root_lp.
     root_clean = root_work.copy()
     root_clean[:, 0] = _zero_phase_lowpass(root_work[:, 0], fps=fps, cutoff_hz=post_cfg.depth_cutoff_hz)
-    root_clean[:, 1:] = _zero_phase_lowpass(root_work[:, 1:], fps=fps, cutoff_hz=post_cfg.lateral_cutoff_hz)
+    root_clean[:, 1] = _zero_phase_lowpass(root_work[:, 1], fps=fps, cutoff_hz=post_cfg.lateral_cutoff_hz)
 
-    out = (root_clean[:, None, :] + local_clean).astype(np.float32)
-    if post_cfg.center_initial_xy:
-        xy0 = out[0, 0, :2].copy()
-        out[:, :, :2] -= xy0[None, None, :]
-    if post_cfg.align_ground_z:
-        foot_z = out[:, [7, 8, 10, 11], 2]
-        ground_z = float(np.percentile(np.min(foot_z, axis=1), 5.0))
-        out[:, :, 2] -= ground_z
+    out = _align_xy_and_ground((root_clean[:, None, :] + local_clean).astype(np.float32), post_cfg)
 
     final_fc = estimate_smpl24_foot_contact(out, fps=fps, cfg=fc_cfg)
     root_transl = out[:, 0, :].astype(np.float32).copy()

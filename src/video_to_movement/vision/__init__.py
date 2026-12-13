@@ -8,7 +8,6 @@ from .runner import extract_human_motion, extract_vision_batch
 from .skeleton import (
     SMPL_24_JOINT_NAMES,
     compute_smpl24_orientations,
-    export_lafan1_bvh,
 )
 from .store import (
     DEFAULT_RAW_VIDEOS_DIR,
@@ -33,7 +32,6 @@ __all__ = [
     "discover_videos",
     "discover_vision_motions",
     "estimate_smpl24_foot_contact",
-    "export_lafan1_bvh",
     "extract_human_motion",
     "extract_vision_batch",
     "load_cached_vision_motion",

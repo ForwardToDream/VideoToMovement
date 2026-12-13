@@ -23,6 +23,38 @@ class VideoMeta:
     nb_frames: int
 
 
+def _parse_optional_float(val: object, default: float = 0.0) -> float:
+    if val is None or val in {"", "N/A"}:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_optional_int(val: object, default: int = 0) -> int:
+    if val is None or val in {"", "N/A"}:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_fps(s: dict) -> float:
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        raw = str(s.get(key) or "").strip()
+        if not raw or raw in {"0", "0/0", "0/1", "N/A"}:
+            continue
+        try:
+            frac = Fraction(raw)
+            if frac > 0:
+                return float(frac)
+        except (ValueError, ZeroDivisionError):
+            continue
+    return 30.0
+
+
 def probe_video(video_path: str | Path) -> VideoMeta:
     """Inspect a video file with ffprobe and return VideoMeta."""
     path = Path(video_path)
@@ -50,12 +82,9 @@ def probe_video(video_path: str | Path) -> VideoMeta:
         raise RuntimeError(f"No video stream found in {path}")
     s = streams[0]
 
-    rate_str = s.get("avg_frame_rate") or s.get("r_frame_rate") or "0/1"
-    if rate_str in {"0/0", "0"}:
-        rate_str = s.get("r_frame_rate") or "30/1"
-    fps = float(Fraction(rate_str))
-    duration_s = float(s.get("duration") or 0.0)
-    nb_frames = int(s.get("nb_frames") or round(duration_s * fps))
+    fps = _parse_fps(s)
+    duration_s = _parse_optional_float(s.get("duration"), 0.0)
+    nb_frames = _parse_optional_int(s.get("nb_frames"), round(duration_s * fps))
 
     return VideoMeta(
         path=path,
@@ -72,6 +101,8 @@ def resample_video_to_fps(
     src_path: str | Path,
     dst_path: str | Path,
     target_fps: float = 30.0,
+    *,
+    src_meta: VideoMeta | None = None,
 ) -> Path:
     """Resample video to exact target_fps via ffmpeg (time-consistent frame drop/dup).
 
@@ -80,7 +111,7 @@ def resample_video_to_fps(
     """
     src = Path(src_path)
     dst = Path(dst_path)
-    meta = probe_video(src)
+    meta = src_meta if src_meta is not None else probe_video(src)
     if abs(meta.fps - target_fps) <= 0.2:
         return src
 

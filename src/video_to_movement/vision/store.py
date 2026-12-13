@@ -207,8 +207,9 @@ def discover_vision_motions(
         filtered: list[Path] = []
         for motion_file in motions:
             meta = read_vision_meta(motion_file.parent)
-            if meta is not None and meta.get("backend") == clean_backend:
-                filtered.append(motion_file)
+            if meta is not None and meta.get("backend"):
+                if meta.get("backend") == clean_backend:
+                    filtered.append(motion_file)
             elif clean_backend in motion_file.parts:
                 filtered.append(motion_file)
         return filtered

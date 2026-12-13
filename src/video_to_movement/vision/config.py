@@ -76,7 +76,6 @@ def load_vision_config(path: str | Path) -> VisionConfig:
         raise ValueError(f"Unsupported vision backend {backend!r}; use SAM3DBody-cpp (sam3dbody).")
 
     sam_raw = v.get("sam3dbody", {}) or {}
-    cam_raw = v.get("camera_and_global_motion", {}) or {}
     coord_raw = v.get("coordinate_alignment", {}) or {}
     fc_raw = v.get("foot_contact_estimation", {}) or {}
 
@@ -99,7 +98,7 @@ def load_vision_config(path: str | Path) -> VisionConfig:
             bw_cutoff=float(sam_raw.get("bw_cutoff", 6.0)),
             interpolate_jitter=bool(sam_raw.get("interpolate_jitter", True)),
             foot_contact=bool(sam_raw.get("foot_contact", True)),
-            static_scene=bool(sam_raw.get("static_scene", cam_raw.get("static_cam", True))),
+            static_scene=bool(sam_raw.get("static_scene", True)),
             max_persons=int(sam_raw.get("max_persons", 1)),
         ),
         postprocess=PostprocessConfig(

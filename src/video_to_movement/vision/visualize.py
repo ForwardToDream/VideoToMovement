@@ -21,41 +21,14 @@ _SMPL24_EDGES: Tuple[Tuple[int, int], ...] = (
     (9, 14), (14, 17), (17, 19), (19, 21), (21, 23),
 )
 
-# COCO-17 body edges + feet (17..22)
-_COCO_EDGES: Tuple[Tuple[int, int], ...] = (
-    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
-    (5, 11), (6, 12), (11, 12),
-    (11, 13), (13, 15), (12, 14), (14, 16),
-    (15, 17), (15, 19), (17, 19),
-    (16, 20), (16, 22), (20, 22),
-)
-
-
 def _draw_2d_panel(
     frame_bgr: np.ndarray,
-    kpts_2d: np.ndarray | None,
-    scores: np.ndarray | None,
     foot_contact: np.ndarray | None,
     frame_idx: int,
     fps: float,
     out_wh: tuple[int, int] = (480, 270),
 ) -> np.ndarray:
-    canvas = frame_bgr.copy()
-    if kpts_2d is not None:
-        for i, j in _COCO_EDGES:
-            if i < kpts_2d.shape[0] and j < kpts_2d.shape[0]:
-                ok = True if scores is None else (scores[i] > 0.2 and scores[j] > 0.2)
-                if ok:
-                    p1 = tuple(np.round(kpts_2d[i]).astype(int))
-                    p2 = tuple(np.round(kpts_2d[j]).astype(int))
-                    cv2.line(canvas, p1, p2, (0, 220, 255), 3, cv2.LINE_AA)
-        for k in range(min(23, kpts_2d.shape[0])):
-            if scores is None or scores[k] > 0.2:
-                p = tuple(np.round(kpts_2d[k]).astype(int))
-                color = (80, 255, 120) if k in (15, 17, 19) else ((255, 140, 80) if k in (16, 20, 22) else (0, 180, 255))
-                cv2.circle(canvas, p, 5, color, -1, cv2.LINE_AA)
-
-    panel = fit_frame(canvas, out_wh)
+    panel = fit_frame(frame_bgr, out_wh)
     cv2.putText(
         panel,
         f"t={frame_idx / max(fps, 1e-3):.2f}s (f={frame_idx})",
@@ -130,8 +103,6 @@ def render_preview_sheet(
     video_path: str | Path,
     motion: HumanMotionData,
     out_image_path: str | Path,
-    keypoints_2d: np.ndarray | None = None,
-    scores: np.ndarray | None = None,
     ratios: Iterable[float] = (0.15, 0.30, 0.45, 0.60, 0.75, 0.90),
 ) -> Path:
     """Render a 2x3 (or 3x2) contact sheet combining 2D overlay and 3D Z-up skeleton."""
@@ -149,10 +120,8 @@ def render_preview_sheet(
             ok, frame = cap.read()
             if not ok:
                 frame = np.zeros((540, 960, 3), dtype=np.uint8)
-            k2 = keypoints_2d[f_idx] if keypoints_2d is not None else None
-            sc = scores[f_idx] if scores is not None else None
             fc = motion.foot_contact[f_idx] if motion.foot_contact is not None else None
-            p2 = _draw_2d_panel(frame, k2, sc, fc, f_idx, motion.fps)
+            p2 = _draw_2d_panel(frame, fc, f_idx, motion.fps)
             p3 = _draw_3d_panel(motion.keypoints_3d[f_idx], fc)
             tiles.append(np.hstack([p2, p3]))
     finally:
@@ -177,8 +146,6 @@ def render_preview_video(
     video_path: str | Path,
     motion: HumanMotionData,
     out_video_path: str | Path,
-    keypoints_2d: np.ndarray | None = None,
-    scores: np.ndarray | None = None,
 ) -> Path:
     """Render side-by-side 2D+3D diagnostic MP4 video."""
     if motion.keypoints_3d is None:
@@ -196,10 +163,8 @@ def render_preview_video(
             ok, frame = cap.read()
             if not ok:
                 break
-            k2 = keypoints_2d[f_idx] if keypoints_2d is not None else None
-            sc = scores[f_idx] if scores is not None else None
             fc = motion.foot_contact[f_idx] if motion.foot_contact is not None else None
-            p2 = _draw_2d_panel(frame, k2, sc, fc, f_idx, motion.fps)
+            p2 = _draw_2d_panel(frame, fc, f_idx, motion.fps)
             p3 = _draw_3d_panel(motion.keypoints_3d[f_idx], fc)
             writer.write(np.hstack([p2, p3]))
     finally:

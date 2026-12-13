@@ -89,7 +89,7 @@ def test_sam3dbody_can_extract_without_exporting_bvh(tmp_path, monkeypatch):
 )
 def test_preview_preserves_ratio_with_centered_black_padding(height, width, left, right, top, bottom):
     frame = np.full((height, width, 3), 100, dtype=np.uint8)
-    panel = _draw_2d_panel(frame, None, None, None, 0, 30.0)
+    panel = _draw_2d_panel(frame, None, 0, 30.0)
     assert panel.shape == (270, 480, 3)
     # The timestamp occupies the first few rows.
     expected = np.zeros_like(panel)

@@ -52,7 +52,7 @@ def extract_human_motion(
     meta_in = probe_video(src_video)
     resampled_path = out_root / f"input_{int(round(cfg.target_fps))}fps.mp4"
     proc_video = resample_video_to_fps(
-        src_video, resampled_path, target_fps=cfg.target_fps
+        src_video, resampled_path, target_fps=cfg.target_fps, src_meta=meta_in
     )
     processed_video = resampled_path.name if proc_video == resampled_path else None
 
@@ -195,7 +195,7 @@ def extract_vision_batch(
                     "status": "extracted",
                 }
             )
-        except BaseException as exc:
+        except Exception as exc:
             if not continue_on_error:
                 raise
             results.append(
