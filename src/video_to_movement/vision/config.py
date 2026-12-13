@@ -68,6 +68,32 @@ class VisionConfig:
     foot_contact: FootContactConfig = field(default_factory=FootContactConfig)
 
 
+def vision_inference_params(cfg: VisionConfig | None = None) -> dict[str, object]:
+    """Return canonical Layer-1 inference settings that determine raw SAM3DBody BVH output."""
+    resolved = cfg if cfg is not None else VisionConfig()
+    sam = resolved.sam3dbody
+    return {
+        "inference_padding": SAM3DBODY_INPUT_PADDING,
+        "target_fps": float(resolved.target_fps),
+        "backbone_name": str(sam.backbone_name),
+        "refined_pose": bool(sam.refined_pose),
+        "smoothing": str(sam.smoothing),
+        "bw_cutoff": float(sam.bw_cutoff),
+        "interpolate_jitter": bool(sam.interpolate_jitter),
+        "foot_contact": bool(sam.foot_contact),
+        "static_scene": bool(sam.static_scene),
+        "max_persons": int(sam.max_persons),
+    }
+
+
+def vision_inference_fingerprint(cfg: VisionConfig | None = None) -> str:
+    """Deterministic digest of Layer-1 inference settings affecting raw BVH generation."""
+    raw = json.dumps(
+        vision_inference_params(cfg), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def vision_postprocess_fingerprint(cfg: VisionConfig | None = None) -> str:
     """Deterministic digest of the postprocess algorithm version and active config parameters."""
     resolved = cfg if cfg is not None else VisionConfig()

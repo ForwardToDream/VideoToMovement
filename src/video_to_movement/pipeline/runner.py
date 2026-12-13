@@ -283,6 +283,7 @@ def _run_vision_stage(
             backend=SAM3DBODY_BACKEND,
             store_root=vision_store,
             require_current_preprocessing=True,
+            vision_config=vision_cfg,
         )
         if cached_bvh is not None:
             _, entry_dir = cached_bvh

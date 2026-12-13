@@ -16,9 +16,11 @@ from .config import (
     VISION_POSTPROCESS_VERSION,
     VisionConfig,
     load_vision_config,
+    vision_inference_fingerprint,
+    vision_inference_params,
     vision_postprocess_fingerprint,
 )
-from .io import save_human_motion
+from .io import load_human_motion, save_human_motion
 from .postprocess import stabilize_smpl24_zup
 from .preprocess import pad_video_to_square, probe_video, resample_video_to_fps
 from .skeleton import SMPL_24_JOINT_NAMES, compute_smpl24_orientations
@@ -29,6 +31,7 @@ from .store import (
     file_sha256,
     load_cached_vision_bvh,
     load_cached_vision_motion,
+    read_vision_meta,
     save_vision_cache_entry,
     vision_entry_dir,
 )
@@ -45,6 +48,8 @@ def postprocess_lafan_bvh(
     source_fps: float | None = None,
     processed_video: str | None = None,
     bvh_file_name: str | None = "motion_lafan1.bvh",
+    inference_params: dict[str, object] | None = None,
+    inference_fingerprint: str | None = None,
 ) -> HumanMotionData:
     """Layer-2 CPU postprocessing: convert a raw SAM3DBody LAFAN1 BVH into standardized HumanMotionData."""
     bvh = Path(bvh_path)
@@ -54,6 +59,12 @@ def postprocess_lafan_bvh(
     )
     flight_clr, is_air, _ = estimate_smpl24_flight_clearance(smpl24, fps=bvh_fps)
     global_orient, body_pose = compute_smpl24_orientations(smpl24)
+    inf_params = dict(inference_params) if inference_params is not None else vision_inference_params(cfg)
+    inf_fp = (
+        inference_fingerprint
+        if inference_fingerprint is not None
+        else vision_inference_fingerprint(cfg)
+    )
     return HumanMotionData(
         fps=float(bvh_fps),
         model_type="smpl",
@@ -65,13 +76,15 @@ def postprocess_lafan_bvh(
         keypoints_3d=smpl24.astype(np.float32),
         metadata={
             "backend": SAM3DBODY_BACKEND,
-            "smoothing": cfg.sam3dbody.smoothing,
-            "bw_cutoff_hz": float(cfg.sam3dbody.bw_cutoff),
-            "refined_pose": bool(cfg.sam3dbody.refined_pose),
+            "smoothing": str(inf_params.get("smoothing", cfg.sam3dbody.smoothing)),
+            "bw_cutoff_hz": float(inf_params.get("bw_cutoff", cfg.sam3dbody.bw_cutoff)),
+            "refined_pose": bool(inf_params.get("refined_pose", cfg.sam3dbody.refined_pose)),
             "source_video": str(source_video) if source_video is not None else None,
             "source_fps": float(source_fps) if source_fps is not None else float(bvh_fps),
             "processed_video": processed_video,
-            "inference_padding": SAM3DBODY_INPUT_PADDING,
+            "inference_padding": str(inf_params.get("inference_padding", SAM3DBODY_INPUT_PADDING)),
+            "inference_params": inf_params,
+            "inference_fingerprint": inf_fp,
             "bvh_sha256": file_sha256(bvh) if bvh.is_file() else None,
             "postprocess_version": VISION_POSTPROCESS_VERSION,
             "postprocess_fingerprint": vision_postprocess_fingerprint(cfg),
@@ -91,25 +104,56 @@ def repostprocess_cached_bvh(
     *,
     render_preview: bool = False,
 ) -> HumanMotionData:
-    """Refresh Layer-2 motion.npz from a valid cached Layer-1 BVH without rerunning GPU inference."""
+    """Refresh Layer-2 motion.npz from a cached Layer-1 BVH while preserving Layer-1 inference provenance."""
     entry = Path(entry_dir)
     bvh_file = entry / "motion_lafan1.bvh"
     if not bvh_file.is_file():
         raise FileNotFoundError(f"Cached BVH not found: {bvh_file}")
     cfg = load_vision_config(config_path) if config_path else VisionConfig()
+
+    # Preserve original Layer-1 inference provenance instead of overwriting with new inference settings.
+    old_meta = read_vision_meta(entry) or {}
+    old_mmeta: dict[str, object] = {}
+    if (entry / "motion.npz").is_file():
+        old_mmeta = load_human_motion(entry / "motion.npz").metadata or {}
+    preserved_params = old_meta.get("inference_params") or old_mmeta.get("inference_params")
+    preserved_fp = old_meta.get("inference_fingerprint") or old_mmeta.get("inference_fingerprint")
+    if preserved_params is None:
+        # Reconstruct exact legacy v1 inference provenance from stored metadata + default SAM3DBody params.
+        preserved_params = vision_inference_params(VisionConfig())
+        if "smoothing" in old_mmeta:
+            preserved_params["smoothing"] = str(old_mmeta["smoothing"])
+        if "bw_cutoff_hz" in old_mmeta:
+            preserved_params["bw_cutoff"] = float(old_mmeta["bw_cutoff_hz"])
+        if "refined_pose" in old_mmeta:
+            preserved_params["refined_pose"] = bool(old_mmeta["refined_pose"])
+        if "inference_padding" in old_mmeta:
+            preserved_params["inference_padding"] = str(old_mmeta["inference_padding"])
+        import hashlib
+        import json
+
+        preserved_fp = hashlib.sha256(
+            json.dumps(preserved_params, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+
     src_video = Path(video_path)
     src_fps: float | None = None
-    if src_video.is_file():
+    if old_mmeta.get("source_fps") is not None:
+        src_fps = float(old_mmeta["source_fps"])
+    elif src_video.is_file():
         try:
             src_fps = probe_video(src_video).fps
         except (OSError, RuntimeError):
             src_fps = None
+
     motion = postprocess_lafan_bvh(
         bvh_file,
         cfg,
         source_video=src_video,
         source_fps=src_fps,
         bvh_file_name=bvh_file.name,
+        inference_params=preserved_params,
+        inference_fingerprint=str(preserved_fp) if preserved_fp is not None else None,
     )
     preview_path: Path | None = entry / "preview_2d3d.jpg"
     if render_preview and src_video.is_file():
@@ -257,6 +301,7 @@ def extract_vision_batch(
                 store_root=store_root,
                 raw_videos_root=raw_videos_root,
                 require_current_preprocessing=True,
+                vision_config=cfg,
             )
             if cached_bvh is not None:
                 try:

@@ -5,6 +5,8 @@ from .config import (
     VISION_POSTPROCESS_VERSION,
     VisionConfig,
     load_vision_config,
+    vision_inference_fingerprint,
+    vision_inference_params,
     vision_postprocess_fingerprint,
 )
 from .io import load_human_motion, save_human_motion, validate_human_motion
@@ -64,5 +66,7 @@ __all__ = [
     "stabilize_smpl24_zup",
     "validate_human_motion",
     "vision_entry_dir",
+    "vision_inference_fingerprint",
+    "vision_inference_params",
     "vision_postprocess_fingerprint",
 ]

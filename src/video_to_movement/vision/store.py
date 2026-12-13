@@ -21,6 +21,8 @@ from .config import (
     SAM3DBODY_INPUT_PADDING,
     VISION_POSTPROCESS_VERSION,
     VisionConfig,
+    vision_inference_fingerprint,
+    vision_inference_params,
     vision_postprocess_fingerprint,
 )
 
@@ -131,6 +133,8 @@ def save_vision_cache_entry(
         "source_video": _display_path(src_video),
         "source_sha256": file_sha256(src_video) if src_video.is_file() else None,
         "inference_padding": mmeta.get("inference_padding"),
+        "inference_fingerprint": mmeta.get("inference_fingerprint"),
+        "inference_params": mmeta.get("inference_params"),
         "bvh_sha256": bvh_sha or mmeta.get("bvh_sha256"),
         "postprocess_version": mmeta.get("postprocess_version"),
         "postprocess_fingerprint": mmeta.get("postprocess_fingerprint"),
@@ -160,6 +164,45 @@ def is_postprocess_current(
     return meta.get("postprocess_fingerprint") == expected_fp
 
 
+def _entry_inference_matches(
+    entry_dir: Path,
+    meta: dict[str, Any] | None,
+    motion_meta: dict[str, Any] | None,
+    vision_config: VisionConfig | None,
+) -> bool:
+    """Verify Layer-1 preprocessing & inference settings match the requested VisionConfig."""
+    m_meta = motion_meta
+    if m_meta is None and (entry_dir / "motion.npz").is_file():
+        m_meta = load_human_motion(entry_dir / "motion.npz").metadata or {}
+    m_meta = m_meta or {}
+
+    padding = (meta or {}).get("inference_padding") or m_meta.get("inference_padding")
+    if padding != SAM3DBODY_INPUT_PADDING:
+        return False
+
+    if vision_config is None:
+        return True
+
+    expected_fp = vision_inference_fingerprint(vision_config)
+    recorded_fp = (meta or {}).get("inference_fingerprint") or m_meta.get("inference_fingerprint")
+    if recorded_fp is not None:
+        return recorded_fp == expected_fp
+
+    # Legacy v1 cache entries lack inference_fingerprint: only accept if config matches default
+    # SAM3DBody settings AND recorded legacy fields (smoothing/bw_cutoff_hz/refined_pose).
+    default_params = vision_inference_params(VisionConfig())
+    expected_params = vision_inference_params(vision_config)
+    if expected_params != default_params:
+        return False
+    if "smoothing" in m_meta and m_meta["smoothing"] != expected_params["smoothing"]:
+        return False
+    if "bw_cutoff_hz" in m_meta and abs(float(m_meta["bw_cutoff_hz"]) - float(expected_params["bw_cutoff"])) > 1e-6:
+        return False
+    if "refined_pose" in m_meta and bool(m_meta["refined_pose"]) != bool(expected_params["refined_pose"]):
+        return False
+    return True
+
+
 def load_cached_vision_bvh(
     video_path: str | Path,
     backend: str = SAM3DBODY_BACKEND,
@@ -168,8 +211,9 @@ def load_cached_vision_bvh(
     *,
     verify_sha256: bool = True,
     require_current_preprocessing: bool = True,
+    vision_config: VisionConfig | None = None,
 ) -> tuple[Path, Path] | None:
-    """Layer-1 cache lookup: return (bvh_path, entry_dir) if raw inference BVH is reusable."""
+    """Layer-1 cache lookup: return (bvh_path, entry_dir) if raw inference BVH matches config."""
     entry_dir = vision_entry_dir(
         video_path=video_path,
         backend=backend,
@@ -188,14 +232,10 @@ def load_cached_vision_bvh(
         if meta.get("source_sha256") != file_sha256(src_video):
             return None
 
-    if require_current_preprocessing:
-        padding = meta.get("inference_padding") if meta is not None else None
-        if padding is None and (entry_dir / "motion.npz").is_file():
-            padding = (load_human_motion(entry_dir / "motion.npz").metadata or {}).get(
-                "inference_padding"
-            )
-        if padding != SAM3DBODY_INPUT_PADDING:
-            return None
+    if require_current_preprocessing and not _entry_inference_matches(
+        entry_dir, meta, None, vision_config
+    ):
+        return None
     return bvh_file, entry_dir
 
 
@@ -210,7 +250,7 @@ def load_cached_vision_motion(
     require_current_postprocess: bool = False,
     vision_config: VisionConfig | None = None,
 ) -> tuple[HumanMotionData, Path] | None:
-    """Layer-2 cache lookup: load standardized motion.npz if source, preprocessing & postprocess match."""
+    """Layer-2 cache lookup: load standardized motion.npz if source, inference & postprocess match."""
     entry_dir = vision_entry_dir(
         video_path=video_path,
         backend=backend,
@@ -221,8 +261,8 @@ def load_cached_vision_motion(
     if not motion_file.is_file():
         return None
 
+    meta = read_vision_meta(entry_dir)
     if verify_sha256:
-        meta = read_vision_meta(entry_dir)
         src_video = Path(video_path)
         if meta is None or not src_video.is_file():
             return None
@@ -230,7 +270,9 @@ def load_cached_vision_motion(
             return None
 
     motion = load_human_motion(motion_file)
-    if require_current_preprocessing and motion.metadata.get("inference_padding") != SAM3DBODY_INPUT_PADDING:
+    if require_current_preprocessing and not _entry_inference_matches(
+        entry_dir, meta, motion.metadata, vision_config
+    ):
         return None
     if require_current_postprocess:
         if not is_postprocess_current(motion, vision_config):

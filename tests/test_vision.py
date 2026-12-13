@@ -600,3 +600,97 @@ def test_smpl24_orientations_preserve_ankle_pitch_and_yaw():
     assert np.rad2deg(left_ankle_rv[1, 1]) == pytest.approx(-30.0, abs=1e-3)
     assert np.rad2deg(np.linalg.norm(left_ankle_rv[2])) == pytest.approx(25.0, abs=1e-3)
     assert np.rad2deg(left_ankle_rv[2, 2]) == pytest.approx(25.0, abs=1e-3)
+
+
+def test_vision_layer1_bvh_cache_invalidates_on_inference_config_changes_and_preserves_provenance(
+    tmp_path,
+):
+    from dataclasses import replace
+    from video_to_movement.vision import (
+        VISION_POSTPROCESS_VERSION,
+        VisionConfig,
+        load_cached_vision_bvh,
+        load_cached_vision_motion,
+        save_vision_cache_entry,
+        vision_entry_dir,
+        vision_inference_fingerprint,
+        vision_inference_params,
+        vision_postprocess_fingerprint,
+    )
+
+    raw_dir = tmp_path / "raw_videos"
+    store_dir = tmp_path / "vision_motions"
+    raw_dir.mkdir()
+    vid = raw_dir / "dance.mp4"
+    vid.write_bytes(b"video-bytes")
+    entry = vision_entry_dir(vid, store_root=store_dir, raw_videos_root=raw_dir)
+    entry.mkdir(parents=True)
+    bvh = entry / "motion_lafan1.bvh"
+    bvh.write_text("dummy-bvh", encoding="utf-8")
+
+    cfg_30 = VisionConfig()
+    motion = HumanMotionData(
+        fps=30.0,
+        model_type="smpl",
+        root_transl=np.zeros((4, 3), dtype=np.float32),
+        global_orient=np.zeros((4, 3), dtype=np.float32),
+        body_pose=np.zeros((4, 63), dtype=np.float32),
+        foot_contact=np.ones((4, 2), dtype=np.float32),
+        keypoints_3d=np.zeros((4, 24, 3), dtype=np.float32),
+        metadata={
+            "backend": "sam3dbody",
+            "inference_padding": "black_square",
+            "inference_params": vision_inference_params(cfg_30),
+            "inference_fingerprint": vision_inference_fingerprint(cfg_30),
+            "postprocess_version": VISION_POSTPROCESS_VERSION,
+            "postprocess_fingerprint": vision_postprocess_fingerprint(cfg_30),
+        },
+    )
+    save_vision_cache_entry(entry, vid, motion, bvh_path=bvh, backend="sam3dbody")
+
+    # Exact config hits both Layer 1 and Layer 2
+    assert load_cached_vision_bvh(
+        vid, store_root=store_dir, raw_videos_root=raw_dir, vision_config=cfg_30
+    ) == (bvh, entry)
+    assert load_cached_vision_motion(
+        vid,
+        store_root=store_dir,
+        raw_videos_root=raw_dir,
+        require_current_preprocessing=True,
+        require_current_postprocess=True,
+        vision_config=cfg_30,
+    ) is not None
+
+    # 1) 30 FPS -> 60 FPS must miss BOTH Layer-1 BVH and Layer-2 NPZ
+    cfg_60 = replace(cfg_30, target_fps=60.0)
+    assert load_cached_vision_bvh(
+        vid, store_root=store_dir, raw_videos_root=raw_dir, vision_config=cfg_60
+    ) is None
+    assert load_cached_vision_motion(
+        vid,
+        store_root=store_dir,
+        raw_videos_root=raw_dir,
+        require_current_preprocessing=True,
+        require_current_postprocess=True,
+        vision_config=cfg_60,
+    ) is None
+
+    # 2) refined_pose True -> False must miss BOTH Layer-1 BVH and Layer-2 NPZ
+    cfg_no_refine = replace(cfg_30, sam3dbody=replace(cfg_30.sam3dbody, refined_pose=False))
+    assert load_cached_vision_bvh(
+        vid, store_root=store_dir, raw_videos_root=raw_dir, vision_config=cfg_no_refine
+    ) is None
+
+    # 3) Postprocess-only change misses Layer 2 while STILL hitting Layer 1 BVH
+    cfg_post = replace(cfg_30, postprocess=replace(cfg_30.postprocess, depth_cutoff_hz=2.4))
+    assert load_cached_vision_motion(
+        vid,
+        store_root=store_dir,
+        raw_videos_root=raw_dir,
+        require_current_preprocessing=True,
+        require_current_postprocess=True,
+        vision_config=cfg_post,
+    ) is None
+    assert load_cached_vision_bvh(
+        vid, store_root=store_dir, raw_videos_root=raw_dir, vision_config=cfg_post
+    ) == (bvh, entry)
