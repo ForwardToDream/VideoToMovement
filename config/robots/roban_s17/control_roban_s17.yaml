@@ -4,16 +4,12 @@ control:
   robot: "roban_s17"
 
   simulation:
-    engine: "mujoco"
     sim_dt: 0.002       # 500 Hz physics step
     control_dt: 0.002   # PD update period. Reference playback follows trajectory FPS.
-    gravity: [0.0, 0.0, -9.81]
-    floor_friction: 0.6
     camera_distance: 2.0
 
   # Stage 1 baseline: Joint-space PD tracking (xml_order -> mapped to actuator_order at runtime)
   pd_controller:
-    enable_gravity_compensation: false
     gains_by_joint:
       # Explicit-Euler-safe damping (kd * sim_dt / M_jj <= 0.60 at 500 Hz) preventing 250 Hz ankle ringing.
       waist_yaw_joint: {kp: 80.0, kd: 5.0}
@@ -38,33 +34,11 @@ control:
       zarm_r3_joint: {kp: 30.0, kd: 1.2}
       zarm_r4_joint: {kp: 30.0, kd: 1.4}
 
-  # Stage 2 model-based control: TSID / Whole-Body Control QP
-  wbc_tsid:
-    repo_dir: "reference/third_party/dynamics_and_opt/tsid"
-    pinocchio_repo: "reference/third_party/dynamics_and_opt/pinocchio"
-    control_dt: 0.002  # 500 Hz WBC QP loop
-    friction_coeff: 0.6
-    foot_contact_half_size_m:
-      x: 0.09
-      y: 0.045
-    zmp_safety_margin_m: 0.02
-    task_weights:
-      foot_contact: "hard"
-      com: 10.0
-      base_orientation: 5.0
-      upper_body_posture: 3.0
-      lower_body_posture: 1.0
-      torque_reg: 1.0e-4
-
-  # Stage 3 RL physical motion tracking (formal pipeline endpoint: SuperMimic GenCoord -> ONNX)
+  # Stage 2 RL physical motion tracking (formal pipeline endpoint: SuperMimic GenCoord -> ONNX)
   rl_tracker:
     backend: "supermimic_gencoord"
     require_for_pipeline: true
-    reference_repos:
-      - "reference/third_party/control_and_rl/supermimic"
-      - "reference/third_party/control_and_rl/mjlab_research"
     control_freq_hz: 50.0
-    action_scale: 0.25
     action_scale_mult: 0.55
     action_scale_min: 0.35
     action_scale_max: 0.60
@@ -128,4 +102,3 @@ control:
     enable_torque_clip: true
     enable_joint_soft_limit: true
     soft_limit_margin_rad: 0.02
-    emergency_damping_kd: 5.0

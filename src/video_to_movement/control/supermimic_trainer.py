@@ -9,10 +9,9 @@ import json
 import os
 from pathlib import Path
 import shutil
-from typing import Dict, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
-import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -20,10 +19,15 @@ from video_to_movement.common import (
     RobotConfig,
     RobotTrajectoryData,
     load_robot_trajectory,
+    quat_wxyz_to_xyzw,
+    quat_xyzw_to_wxyz,
     require_joint_order,
 )
 
 from .config import ControlConfig
+
+if TYPE_CHECKING:
+    import mujoco as mj
 
 MODEL_PRESETS: Dict[str, Dict[str, Tuple[int, ...]]] = {
     "compact": {
@@ -144,6 +148,8 @@ def load_motion_dataset_from_batch(
 
 def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) -> mj.MjSpec:
     """Build a headless MuJoCo-Warp-stable MjSpec preserving inertias and sole footprint."""
+    import mujoco as mj
+
     xml = ET.parse(ctrl_cfg.mjcf_xml).getroot()
     for child in list(xml):
         if child.tag not in {"compiler", "default", "worldbody"}:
@@ -161,6 +167,9 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
             world.remove(item)
 
     feet = robot_cfg.pose_landmarks
+    foot_names = (*feet.ankles, *feet.toes) if feet is not None else ()
+    ankle_names = feet.ankles if feet is not None else ()
+    forearm_names = feet.forearms if feet is not None else ()
     capsules = ctrl_cfg.rl_tracker.foot_capsules
     forearm_to_hand = (
         {
@@ -177,23 +186,25 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
     )
     for body in world.iter("body"):
         bname = body.get("name")
+        foot_geom_idx = 0
         for geom in list(body.findall("geom")):
             if geom.get("type") == "mesh":
                 body.remove(geom)
-            elif capsules and bname in (*feet.ankles, *feet.toes):
+            elif capsules and bname in foot_names:
                 body.remove(geom)
             else:
                 if geom.get("type") == "cylinder":
                     geom.set("type", "capsule")
                 if (
-                    bname in feet.forearms
+                    bname in forearm_names
                     and geom.get("type") == "sphere"
                     and geom.get("size") == "0.005"
                 ):
                     body.remove(geom)
                     continue
-                if bname in (*feet.ankles, *feet.toes):
-                    geom.set("name", f"foot_{bname}_{len(body.findall('geom'))}")
+                if bname in foot_names:
+                    geom.set("name", f"foot_{bname}_{foot_geom_idx}")
+                    foot_geom_idx += 1
                     geom.set("contype", "0")
                     geom.set("conaffinity", "1")
                     geom.set("condim", "3")
@@ -204,7 +215,7 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
                     geom.set("conaffinity", "1")
                     geom.set("condim", "1")
                     geom.set("priority", "0")
-        if capsules and bname in feet.ankles:
+        if capsules and bname in ankle_names:
             for i, (fromto, radius) in enumerate(capsules):
                 ET.SubElement(
                     body,
@@ -251,6 +262,8 @@ def check_explicit_pd_stability(
     GPU mjlab uses implicit damping while CPU rollout applies explicit PD torques; ratios
     above 1.0 trigger 250 Hz Nyquist oscillation on low-inertia joints (e.g. ankles).
     """
+    import mujoco as mj
+
     model = mj.MjModel.from_xml_path(str(ctrl_cfg.mjcf_xml))
     data = mj.MjData(model)
     mj.mj_forward(model, data)
@@ -295,25 +308,34 @@ def export_trajectories_for_supermimic(
     out_dir: str | Path,
 ) -> List[str]:
     """Export RobotTrajectoryData clips into SuperMimic/mjlab NPZ format (wxyz, XML order, world omega)."""
+    import mujoco as mj
+
     model = mj.MjModel.from_xml_path(str(ctrl_cfg.mjcf_xml))
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     files: List[str] = []
     for name, traj in trajectories:
         require_joint_order(traj, robot_cfg.xml_order)
+        if len(traj.root_pos) < 1:
+            raise ValueError(f"Cannot export empty trajectory '{name}'")
         rot_wxyz = (
-            traj.root_rot if traj.quat_order == "wxyz" else traj.root_rot[:, [3, 0, 1, 2]]
+            np.asarray(traj.root_rot, dtype=np.float64)
+            if traj.quat_order == "wxyz"
+            else quat_xyzw_to_wxyz(traj.root_rot)
         )
+        norms = np.linalg.norm(rot_wxyz, axis=-1, keepdims=True)
+        rot_wxyz = np.where(norms > 1e-12, rot_wxyz / np.maximum(norms, 1e-12), np.array([1.0, 0.0, 0.0, 0.0]))
         q = np.column_stack((traj.root_pos, rot_wxyz, traj.dof_pos))
-        v = np.empty((len(q), model.nv), dtype=np.float64)
+        v = np.zeros((len(q), model.nv), dtype=np.float64)
         dt = 1.0 / float(traj.fps)
         for i in range(len(q) - 1):
             mj.mj_differentiatePos(model, v[i], dt, q[i], q[i + 1])
-        v[-1] = v[-2]
+        if len(q) >= 2:
+            v[-1] = v[-2]
         if traj.dof_vel is not None:
             v[:, 6:] = traj.dof_vel
         # mj_differentiatePos yields local free-joint angular velocity; mjlab expects world frame.
-        omega_w = Rotation.from_quat(q[:, [4, 5, 6, 3]]).apply(v[:, 3:6])
+        omega_w = Rotation.from_quat(quat_wxyz_to_xyzw(q[:, 3:7])).apply(v[:, 3:6])
         path = out / f"{name}.npz"
         np.savez(
             path,
@@ -338,6 +360,7 @@ def configure_supermimic_env(
     action_scale: Dict[str, float] | None = None,
 ):
     """Build an mjlab ManagerBasedRlEnvCfg configured for the target robot."""
+    import mujoco as mj
     from mjlab.actuator import BuiltinPositionActuatorCfg
     from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
     from supermimic.tasks.env_cfgs import gencoord_env_cfg
@@ -350,6 +373,11 @@ def configure_supermimic_env(
 
     cfg = gencoord_env_cfg()
     names = robot_cfg.xml_order
+    missing_defaults = [n for n in names if n not in robot_cfg.default_standing_dof_pos]
+    if missing_defaults:
+        raise ValueError(
+            f"robot_cfg.default_standing_dof_pos missing joints: {missing_defaults}"
+        )
     actuators = tuple(
         BuiltinPositionActuatorCfg(
             target_names_expr=(name,),
@@ -392,10 +420,22 @@ def configure_supermimic_env(
     cfg.events["base_com"].params["asset_cfg"].body_names = (cmd.anchor_body_name,)
     for term_name, params in rl.reward_terms.items():
         if term_name not in cfg.rewards:
-            continue
+            raise ValueError(
+                f"Unknown reward term '{term_name}' in control.rl_tracker.reward_terms; "
+                f"available: {sorted(cfg.rewards)}"
+            )
+        unknown_params = set(params) - {"weight", "std"}
+        if unknown_params:
+            raise ValueError(
+                f"Unsupported parameter(s) {sorted(unknown_params)} for reward term '{term_name}'"
+            )
         if "weight" in params:
             cfg.rewards[term_name].weight = float(params["weight"])
-        if "std" in params and "std" in cfg.rewards[term_name].params:
+        if "std" in params:
+            if "std" not in cfg.rewards[term_name].params:
+                raise ValueError(
+                    f"Reward term '{term_name}' does not accept a 'std' parameter"
+                )
             cfg.rewards[term_name].params["std"] = float(params["std"])
     return cfg
 
@@ -529,8 +569,12 @@ def train_supermimic_policy(
     model_size = tcfg.model_size or rl.model_size
     if model_size not in MODEL_PRESETS:
         raise ValueError(f"Unknown model_size '{model_size}'; choose from {sorted(MODEL_PRESETS)}")
-    num_envs = tcfg.num_envs or rl.num_envs
-    horizon = tcfg.horizon or rl.horizon
+    num_envs = int(tcfg.num_envs if tcfg.num_envs is not None else rl.num_envs)
+    horizon = int(tcfg.horizon if tcfg.horizon is not None else rl.horizon)
+    if num_envs < 2:
+        raise ValueError(f"num_envs must be >= 2, got {num_envs}")
+    if horizon < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
 
     train_clips = [(e.name, e.trajectory) for e in entries if e.split == "train"]
     if not train_clips:
@@ -564,51 +608,54 @@ def train_supermimic_policy(
 
     device = setup_device(tcfg.device)
     sim = create_env(env_cfg, num_envs, device)
-    if sim.num_actions != len(robot_cfg.xml_order) or not np.isclose(
-        sim.unwrapped.step_dt, 1.0 / rl.control_freq_hz
-    ):
-        raise ValueError("Action dimension or control frequency mismatch")
-
-    manifest = {
-        "robot": ctrl_cfg.robot,
-        "batch": str(batch_path) if batch_path is not None else None,
-        "fingerprint": fingerprint,
-        "split": {e.name: e.split for e in entries},
-        "train_clips_s": {
-            e.name: round((len(e.trajectory.root_pos) - 1) / float(e.trajectory.fps), 2)
-            for e in entries
-            if e.split == "train"
-        },
-        "runner_cfg": asdict(runner_cfg),
-        "action_scale": action_scale,
-        "kp_xml": [float(x) for x in ctrl_cfg.kp_xml],
-        "kd_xml": [float(x) for x in ctrl_cfg.kd_xml],
-        "explicit_pd_ratios": {k: round(v, 4) for k, v in explicit_pd_ratios.items()},
-        "reward_terms": {k: dict(v) for k, v in rl.reward_terms.items()},
-        "solver_iters": int(rl.solver_iters),
-        "solver_ls_iters": int(rl.solver_ls_iters),
-        "num_envs": int(num_envs),
-        "seed": int(tcfg.seed),
-        "torch": torch.__version__,
-        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
-        "sim_dt": float(ctrl_cfg.sim_dt),
-        "decimation": int(env_cfg.decimation),
-    }
-    (out / "input.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-    prev_cwd = Path.cwd()
-    os.chdir(out)
     try:
-        runner = SuperMimicRunner(
-            env=sim,
-            cfg=runner_cfg,
-            task_id=f"SuperMimic-GenCoord-{ctrl_cfg.robot}",
-            registry_name=None,
-            device=device,
-        )
-        runner.run()
+        if sim.num_actions != len(robot_cfg.xml_order) or not np.isclose(
+            sim.unwrapped.step_dt, 1.0 / rl.control_freq_hz
+        ):
+            raise ValueError("Action dimension or control frequency mismatch")
+
+        manifest = {
+            "robot": ctrl_cfg.robot,
+            "batch": str(batch_path) if batch_path is not None else None,
+            "fingerprint": fingerprint,
+            "split": {e.name: e.split for e in entries},
+            "train_clips_s": {
+                e.name: round((len(e.trajectory.root_pos) - 1) / float(e.trajectory.fps), 2)
+                for e in entries
+                if e.split == "train"
+            },
+            "runner_cfg": asdict(runner_cfg),
+            "action_scale": action_scale,
+            "kp_xml": [float(x) for x in ctrl_cfg.kp_xml],
+            "kd_xml": [float(x) for x in ctrl_cfg.kd_xml],
+            "explicit_pd_ratios": {k: round(v, 4) for k, v in explicit_pd_ratios.items()},
+            "reward_terms": {k: dict(v) for k, v in rl.reward_terms.items()},
+            "solver_iters": int(rl.solver_iters),
+            "solver_ls_iters": int(rl.solver_ls_iters),
+            "num_envs": int(num_envs),
+            "seed": int(tcfg.seed),
+            "torch": torch.__version__,
+            "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu",
+            "sim_dt": float(ctrl_cfg.sim_dt),
+            "decimation": int(env_cfg.decimation),
+        }
+        (out / "input.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        prev_cwd = Path.cwd()
+        os.chdir(out)
+        try:
+            runner = SuperMimicRunner(
+                env=sim,
+                cfg=runner_cfg,
+                task_id=f"SuperMimic-GenCoord-{ctrl_cfg.robot}",
+                registry_name=None,
+                device=device,
+            )
+            runner.run()
+        finally:
+            os.chdir(prev_cwd)
     finally:
-        os.chdir(prev_cwd)
+        sim.close()
 
     def _finite(obj) -> bool:
         if isinstance(obj, dict):
@@ -681,65 +728,67 @@ def evaluate_supermimic_policy_gpu(
     env_cfg.seed = int(meta.get("seed", 42))
     dev = setup_device(device)
     sim = create_env(env_cfg, len(files) * windows_per_clip, dev)
-    runner_cfg = load_runner_cfg(meta)
-    wm = build_world_model(runner_cfg, sim, dev)
-    actor = build_actor(runner_cfg, wm, dev)
-    actor.set_slot_mix({"motion": 1.0})
-    (checkpoint,) = run.glob("logs/*/*/actor.pt")
-    actor.load_state_dict(torch.load(checkpoint, map_location=dev, weights_only=True))
-    actor.eval()
+    try:
+        runner_cfg = load_runner_cfg(meta)
+        wm = build_world_model(runner_cfg, sim, dev)
+        actor = build_actor(runner_cfg, wm, dev)
+        actor.set_slot_mix({"motion": 1.0})
+        (checkpoint,) = run.glob("logs/*/*/actor.pt")
+        actor.load_state_dict(torch.load(checkpoint, map_location=dev, weights_only=True))
+        actor.eval()
 
-    sim.reset()
-    cmd = sim.unwrapped.command_manager.get_term("motion")
-    hz = float(ctrl_cfg.rl_tracker.control_freq_hz)
-    steps = round(window_s * hz)
-    rows = []
-    first = 0
-    for name, end in zip(
-        cmd.motion.motion_names, cmd.motion.motion_ends.tolist(), strict=True
-    ):
-        if end - first <= steps:
-            raise ValueError(f"{name} shorter than evaluation window ({window_s}s)")
-        for frame in np.linspace(first, end - 1 - steps, windows_per_clip, dtype=int):
-            cmd.reset_to_frame(torch.tensor([len(rows)], device=dev), int(frame))
-            rows.append({"clip": name, "start": int(frame - first)})
-        first = end
-    sim.unwrapped.sim.forward()
-    cmd.update_relative_body_poses()
+        sim.reset()
+        cmd = sim.unwrapped.command_manager.get_term("motion")
+        hz = float(ctrl_cfg.rl_tracker.control_freq_hz)
+        steps = round(window_s * hz)
+        rows = []
+        first = 0
+        for name, end in zip(
+            cmd.motion.motion_names, cmd.motion.motion_ends.tolist(), strict=True
+        ):
+            if end - first <= steps:
+                raise ValueError(f"{name} shorter than evaluation window ({window_s}s)")
+            for frame in np.linspace(first, end - 1 - steps, windows_per_clip, dtype=int):
+                cmd.reset_to_frame(torch.tensor([len(rows)], device=dev), int(frame))
+                rows.append({"clip": name, "start": int(frame - first)})
+            first = end
+        sim.unwrapped.sim.forward()
+        cmd.update_relative_body_poses()
 
-    obs = sim.get_observations()
-    rep = wm.representation
-    history_length = int(runner_cfg.history_length)
-    sensor = rep.compute_actor_sensor(rep.represent(obs["full_state"]), obs["actor"])
-    history = sensor[:, None].repeat(1, history_length, 1)
+        obs = sim.get_observations()
+        rep = wm.representation
+        history_length = int(runner_cfg.history_length)
+        sensor = rep.compute_actor_sensor(rep.represent(obs["full_state"]), obs["actor"])
+        history = sensor[:, None].repeat(1, history_length, 1)
 
-    alive = torch.ones(sim.num_envs, device=dev, dtype=torch.bool)
-    survived = torch.zeros_like(alive, dtype=torch.long)
-    joint_sq_sum = torch.zeros(sim.num_envs, device=dev)
-    anchor_pos_sum = torch.zeros(sim.num_envs, device=dev)
-    robot = sim.unwrapped.scene["robot"]
+        alive = torch.ones(sim.num_envs, device=dev, dtype=torch.bool)
+        survived = torch.zeros_like(alive, dtype=torch.long)
+        joint_sq_sum = torch.zeros(sim.num_envs, device=dev)
+        anchor_pos_sum = torch.zeros(sim.num_envs, device=dev)
+        robot = sim.unwrapped.scene["robot"]
 
-    with torch.inference_mode():
-        for _ in range(steps):
-            inputs = build_actor_obs_td({"motion": extract_actor_goal(obs["goal"])}, history)
-            action = actor(inputs)
-            if not torch.isfinite(action).all():
-                raise FloatingPointError("Invalid policy action during GPU evaluation")
-            obs, _, _, _ = sim.step(action)
-            alive &= ~sim.unwrapped.reset_terminated
-            survived += alive
-            q_err = (robot.data.joint_pos - cmd.joint_pos).pow(2).mean(dim=-1)
-            pos_err = (cmd.robot_anchor_pos_w - cmd.anchor_pos_w).norm(dim=-1)
-            joint_sq_sum += torch.where(alive, q_err, torch.zeros_like(q_err))
-            anchor_pos_sum += torch.where(alive, pos_err, torch.zeros_like(pos_err))
-            next_sensor = rep.compute_actor_sensor(
-                rep.represent(obs["full_state"]), obs["actor"]
-            )
-            if history_length > 1:
-                history = torch.cat([history[:, 1:], next_sensor[:, None]], dim=1)
-            else:
-                history = next_sensor[:, None]
-    sim.close()
+        with torch.inference_mode():
+            for _ in range(steps):
+                inputs = build_actor_obs_td({"motion": extract_actor_goal(obs["goal"])}, history)
+                action = actor(inputs)
+                if not torch.isfinite(action).all():
+                    raise FloatingPointError("Invalid policy action during GPU evaluation")
+                obs, _, _, _ = sim.step(action)
+                alive &= ~sim.unwrapped.reset_terminated
+                survived += alive
+                q_err = (robot.data.joint_pos - cmd.joint_pos).pow(2).mean(dim=-1)
+                pos_err = (cmd.robot_anchor_pos_w - cmd.anchor_pos_w).norm(dim=-1)
+                joint_sq_sum += torch.where(alive, q_err, torch.zeros_like(q_err))
+                anchor_pos_sum += torch.where(alive, pos_err, torch.zeros_like(pos_err))
+                next_sensor = rep.compute_actor_sensor(
+                    rep.represent(obs["full_state"]), obs["actor"]
+                )
+                if history_length > 1:
+                    history = torch.cat([history[:, 1:], next_sensor[:, None]], dim=1)
+                else:
+                    history = next_sensor[:, None]
+    finally:
+        sim.close()
 
     joint_rmse = torch.sqrt(joint_sq_sum / survived.clamp(min=1))
     anchor_pos_mean = anchor_pos_sum / survived.clamp(min=1)
@@ -752,14 +801,19 @@ def evaluate_supermimic_policy_gpu(
             joint_rmse_rad=float(jrmse) if count > 0 else None,
             anchor_pos_err_m=float(aperr) if count > 0 else None,
         )
+    valid_mask = survived > 0
     result: Dict[str, object] = {
         "actor_obs": runner_cfg.actor_obs,
         "history_length": history_length,
         "mean_s": float(survived.float().mean().item() / hz),
         "success": int(alive.sum().item()),
         "total_windows": len(rows),
-        "mean_joint_rmse_rad": float(joint_rmse.mean().item()),
-        "mean_anchor_pos_err_m": float(anchor_pos_mean.mean().item()),
+        "mean_joint_rmse_rad": float(joint_rmse[valid_mask].mean().item())
+        if bool(valid_mask.any())
+        else None,
+        "mean_anchor_pos_err_m": float(anchor_pos_mean[valid_mask].mean().item())
+        if bool(valid_mask.any())
+        else None,
         "windows": rows,
     }
     (run / "test.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

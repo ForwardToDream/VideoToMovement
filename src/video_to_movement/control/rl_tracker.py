@@ -10,7 +10,7 @@ from typing import Tuple
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from video_to_movement.common import RobotTrajectoryData, require_joint_order
+from video_to_movement.common import RobotTrajectoryData, quat_wxyz_to_xyzw, require_joint_order
 
 from .config import ControlConfig
 from .pd import JointPDController
@@ -143,6 +143,10 @@ class RLMotionTrackingController:
             raise ValueError(
                 f"RL policy action_dim {meta.action_dim} != control DoF {len(control_config.xml_to_actuator_indices)}"
             )
+        if not np.isclose(meta.sim_dt, control_config.sim_dt, rtol=1e-3, atol=1e-6):
+            raise ValueError(
+                f"RL policy sim_dt ({meta.sim_dt}) does not match control_config.sim_dt ({control_config.sim_dt})"
+            )
         # Match MuJoCo BuiltinPositionActuator semantics: kp/kd/torque limits without extra q_des clipping.
         pd_ctrl = JointPDController(
             kp_xml=meta.kp_xml,
@@ -169,6 +173,11 @@ class RLMotionTrackingController:
     def reset(self, traj: RobotTrajectoryData) -> None:
         """Bind a reference RobotTrajectoryData and reset policy state/history."""
         require_joint_order(traj, self.meta.joint_names)
+        if not np.isclose(traj.fps, self.meta.control_freq_hz, rtol=1e-3, atol=1e-3):
+            raise ValueError(
+                f"Reference trajectory fps ({traj.fps}) must match RL policy control_freq_hz "
+                f"({self.meta.control_freq_hz})"
+            )
         t_len = int(traj.dof_pos.shape[0])
         if t_len < 1:
             raise ValueError("Reference trajectory must have at least one frame")
@@ -183,7 +192,7 @@ class RLMotionTrackingController:
         rr_xyzw = (
             traj.root_rot
             if traj.quat_order == "xyzw"
-            else traj.root_rot[:, [1, 2, 3, 0]]
+            else quat_wxyz_to_xyzw(traj.root_rot)
         )
         norms = np.linalg.norm(rr_xyzw, axis=-1, keepdims=True)
         rr_xyzw = rr_xyzw / np.maximum(norms, 1e-12)

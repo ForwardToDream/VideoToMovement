@@ -433,3 +433,39 @@ def test_collect_rl_runs_ledger_dynamic_clips(tmp_path):
     assert float(rows[0]["custom_dance_fa_l_deg"]) == pytest.approx(9.5)
 
 
+def test_rl_controller_and_trainer_edge_cases(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import onnxruntime as ort
+
+    robot_cfg = load_robot_config("config/robots/roban_s17/robot_roban_s17.yaml")
+    ctrl_cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    _write_meta(tmp_path, ctrl_cfg)
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _RecordingOrtSession(0.0))
+
+    # Mismatched sim_dt rejected at load
+    bad_dt_cfg = replace(ctrl_cfg, sim_dt=0.005)
+    with pytest.raises(ValueError, match="sim_dt"):
+        RLMotionTrackingController.from_checkpoint(tmp_path / "policy.onnx", bad_dt_cfg)
+
+    # Mismatched trajectory fps rejected at reset
+    ctrl = RLMotionTrackingController.from_checkpoint(tmp_path / "policy.onnx", ctrl_cfg)
+    with pytest.raises(ValueError, match="fps"):
+        ctrl.reset(_standing_traj(t_len=6, fps=30.0))
+
+    # build_training_mjcf_spec handles pose_landmarks=None
+    spec = build_training_mjcf_spec(ctrl_cfg, replace(robot_cfg, pose_landmarks=None))
+    assert spec.compile().njnt == 1 + 21
+
+    # 1-frame export succeeds with zero velocities
+    one_frame = _standing_traj(t_len=1, fps=50.0)
+    out_files = export_trajectories_for_supermimic(
+        [("one", one_frame)], ctrl_cfg, robot_cfg, tmp_path / "one_npz"
+    )
+    with np.load(out_files[0]) as data:
+        assert data["root_pos_w"].shape == (1, 3)
+        np.testing.assert_allclose(data["root_lin_vel_w"], 0.0)
+
+

@@ -32,7 +32,6 @@ class RLTrackerConfig:
     require_for_pipeline: bool = True
     policy_checkpoint: Path | None = None
     control_freq_hz: float = 50.0
-    action_scale: float = 0.25
     action_scale_mult: float = 0.55
     action_scale_min: float = 0.35
     action_scale_max: float = 0.60
@@ -73,13 +72,9 @@ class ControlConfig:
     enable_torque_clip: bool
     enable_joint_soft_limit: bool
     soft_limit_margin_rad: float
-    emergency_damping_kd: float
     fall_min_base_height_m: float
     fall_max_roll_pitch_rad: float
-    default_standing_dof_pos_xml: np.ndarray | None = None
     rl_policy_checkpoint: Path | None = None
-    rl_control_freq_hz: float = 50.0
-    rl_action_scale: float = 0.25
     rl_tracker: RLTrackerConfig = field(default_factory=RLTrackerConfig)
 
 
@@ -114,14 +109,6 @@ def load_control_config(
         [float(gains_map.get(j["name"], {}).get("kd", 2.0)) for j in joints],
         dtype=np.float64,
     )
-    default_standing = (
-        np.array(
-            [float(robot.default_standing_dof_pos.get(j["name"], 0.0)) for j in joints],
-            dtype=np.float64,
-        )
-        if robot.default_standing_dof_pos
-        else None
-    )
     rl_ckpt_raw = rl.get("policy_checkpoint")
     rl_ckpt = Path(rl_ckpt_raw) if rl_ckpt_raw else None
     foot_capsules = tuple(
@@ -147,7 +134,6 @@ def load_control_config(
         require_for_pipeline=bool(rl.get("require_for_pipeline", True)),
         policy_checkpoint=rl_ckpt,
         control_freq_hz=float(rl.get("control_freq_hz", 50.0)),
-        action_scale=float(rl.get("action_scale", 0.25)),
         action_scale_mult=float(rl.get("action_scale_mult", 0.55)),
         action_scale_min=float(rl.get("action_scale_min", 0.35)),
         action_scale_max=float(rl.get("action_scale_max", 0.60)),
@@ -188,12 +174,8 @@ def load_control_config(
         enable_torque_clip=bool(safety.get("enable_torque_clip", True)),
         enable_joint_soft_limit=bool(safety.get("enable_joint_soft_limit", True)),
         soft_limit_margin_rad=float(safety.get("soft_limit_margin_rad", 0.02)),
-        emergency_damping_kd=float(safety.get("emergency_damping_kd", 5.0)),
         fall_min_base_height_m=float(fall.get("min_base_height_m", 0.45)),
         fall_max_roll_pitch_rad=float(fall.get("max_roll_pitch_rad", 0.70)),
-        default_standing_dof_pos_xml=default_standing,
         rl_policy_checkpoint=rl_ckpt,
-        rl_control_freq_hz=rl_tracker.control_freq_hz,
-        rl_action_scale=rl_tracker.action_scale,
         rl_tracker=rl_tracker,
     )
