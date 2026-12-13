@@ -466,14 +466,10 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
                 if bname in foot_names:
                     geom.set("name", f"foot_{bname}_{foot_geom_idx}")
                     foot_geom_idx += 1
-                    geom.set("contype", "0")
-                    geom.set("conaffinity", "1")
                     geom.set("condim", "3")
                     geom.set("priority", "1")
                     geom.set("friction", "0.6")
                 else:
-                    geom.set("contype", "0")
-                    geom.set("conaffinity", "1")
                     geom.set("condim", "1")
                     geom.set("priority", "0")
         if capsules and bname in ankle_names:
@@ -485,7 +481,7 @@ def build_training_mjcf_spec(ctrl_cfg: ControlConfig, robot_cfg: RobotConfig) ->
                     type="capsule",
                     fromto=fromto,
                     size=str(radius),
-                    contype="0",
+                    contype="1",
                     conaffinity="1",
                     condim="3",
                     priority="1",

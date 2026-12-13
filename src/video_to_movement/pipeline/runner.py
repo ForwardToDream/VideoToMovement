@@ -411,6 +411,8 @@ def _build_rl_execution_summary(
         quality_violations.append("mean_foot_slip_per_step_m")
     if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
         quality_violations.append("torque_saturation_rate")
+    if rl_sim.worst_self_collision_mm > eq.max_self_collision_mm:
+        quality_violations.append("worst_self_collision_mm")
     pos_viol = rl_metrics.get("joint_limit_violation_rate")
     vel_viol = rl_metrics.get("vel_limit_violation_rate")
     acc_viol = rl_metrics.get("acc_limit_violation_rate")
@@ -457,6 +459,7 @@ def _build_rl_execution_summary(
     )
     rl_metrics_report: dict[str, Any] = {
         **rl_metrics,
+        "worst_self_collision_mm": rl_sim.worst_self_collision_mm,
         "sim_dt_s": ctrl_cfg.sim_dt,
         "control_dt_s": ctrl_cfg.control_dt,
         "policy_dt_s": policy_dt,
@@ -488,6 +491,7 @@ def _build_rl_execution_summary(
         "foot_contact_source": rl_metrics["foot_contact_source"],
         "foot_contact_agreement_rate": rl_metrics["foot_contact_agreement_rate"],
         "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
+        "worst_self_collision_mm": rl_sim.worst_self_collision_mm,
         "joint_limit_violation_rate": pos_viol,
         "vel_limit_violation_rate": vel_viol,
         "acc_limit_violation_rate": acc_viol,

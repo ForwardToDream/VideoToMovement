@@ -46,6 +46,7 @@ class SimulationResult:
     sim_foot_contact: Optional[np.ndarray] = None  # (T, 2) binary physical floor contact
     preview_image_path: Optional[Path] = None
     video_path: Optional[Path] = None
+    worst_self_collision_mm: float = 0.0
 
 
 def _make_tracking_camera(lookat_xy: np.ndarray, distance: float) -> mj.MjvCamera:
@@ -117,6 +118,15 @@ def _foot_subtree_collision_geoms(
         and int(model.geom_bodyid[g]) in subtree
         and (model.geom_contype[g] > 0 or model.geom_conaffinity[g] > 0)
     }
+
+
+def _self_penetration(model: mj.MjModel, data: mj.MjData) -> float:
+    """Deepest robot-to-robot contact, excluding static world geometry."""
+    depth = 0.0
+    for c in data.contact:
+        if c.dist < -depth and model.geom_bodyid[c.geom1] and model.geom_bodyid[c.geom2]:
+            depth = -c.dist
+    return depth
 
 
 def _detect_floor_foot_contacts(
@@ -468,11 +478,13 @@ def run_physics_rollout(
     try:
         # Frame 0 records the exact initial state at t=0 before stepping [0, dt_ref].
         _record_frame(0)
+        worst_depth = _self_penetration(model, data) if survived_steps else 0.0
         for t in range(t_len - 1):
             q_des = traj.dof_pos[t + 1]
             qd_des = qd_ref[t + 1]
             interval_sat = 0
             interval_ctrl = 0
+            interval_depth = 0.0
             # Schedule against cumulative time so noninteger periods do not drift.
             frame_end_step = round((t + 1) * sim_steps_per_ref)
             while physics_step < frame_end_step:
@@ -503,10 +515,16 @@ def run_physics_rollout(
                     next_control_step = round(control_updates * sim_steps_per_control)
                 mj.mj_step(model, data)
                 physics_step += 1
+                # mj_step leaves contacts at the start of this substep.
+                if fell_at_step is None:
+                    interval_depth = max(interval_depth, _self_penetration(model, data))
 
+            # Align contacts, foot positions and CoM with the integrated qpos.
+            mj.mj_fwdPosition(model, data)
             _record_frame(t + 1)
             # Only accumulate torque saturation over survived intervals (exclude post-fall steps).
             if fell_at_step is None:
+                worst_depth = max(worst_depth, interval_depth, _self_penetration(model, data))
                 sat_count += interval_sat
                 total_ctrl_elements += interval_ctrl
     finally:
@@ -527,6 +545,7 @@ def run_physics_rollout(
         survived_steps=survived_steps,
         total_steps=t_len,
         fell_at_step=fell_at_step,
+        worst_self_collision_mm=1000.0 * worst_depth,
         sim_foot_contact=sim_foot_contact,
         preview_image_path=preview_path,
         video_path=vid_path,

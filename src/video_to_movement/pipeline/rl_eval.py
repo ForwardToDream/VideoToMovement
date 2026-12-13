@@ -141,6 +141,7 @@ def _rollout_eval(
         "foot_contact_source": metrics["foot_contact_source"],
         "foot_contact_agreement_rate": metrics["foot_contact_agreement_rate"],
         "torque_saturation_rate": float(metrics["torque_saturation_rate"]),
+        "worst_self_collision_mm": res.worst_self_collision_mm,
         "joint_limit_violation_rate": metrics["joint_limit_violation_rate"],
         "vel_limit_violation_rate": metrics["vel_limit_violation_rate"],
         "acc_limit_violation_rate": metrics["acc_limit_violation_rate"],
@@ -326,6 +327,7 @@ def _summarize_clip(row: dict[str, Any]) -> dict[str, Any]:
         "action_da_rms": _round_opt(row.get("action_da_rms"), 4),
         "foot_slip_mm": _round_opt(row.get("mean_foot_slip_per_step_m"), 2, scale=1000.0),
         "torque_saturation_rate": _round_opt(row.get("torque_saturation_rate"), 5),
+        "worst_self_collision_mm": _round_opt(row.get("worst_self_collision_mm"), 3),
         "forearm_err_l_deg": _round_opt(fl, 2),
         "forearm_err_r_deg": _round_opt(fr, 2),
     }

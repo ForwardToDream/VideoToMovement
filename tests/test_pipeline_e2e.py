@@ -374,6 +374,12 @@ def test_real_mujoco_foot_contact_detection_and_slip_evaluation():
     )
     assert res_g.sim_foot_contact is not None and res_g.sim_foot_contact.shape == (20, 2)
     assert float(np.mean(np.any(res_g.sim_foot_contact > 0.5, axis=1))) > 0.7
+    replay = run_kinematic_playback(
+        replace(grounded, root_pos=res_g.sim_root_pos, root_rot=res_g.sim_root_rot_xyzw,
+                dof_pos=res_g.sim_dof_pos), cfg.mjcf_xml, render_preview=False
+    )
+    np.testing.assert_allclose(res_g.foot_pos_l, replay.foot_pos_l)
+    np.testing.assert_array_equal(res_g.sim_foot_contact, replay.sim_foot_contact)
 
     m = compute_tracking_and_stability_metrics(
         grounded,

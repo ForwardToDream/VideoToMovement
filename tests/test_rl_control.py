@@ -254,6 +254,19 @@ def test_rl_tracker_config_and_clean_mjcf_spec_and_export(tmp_path):
         if (mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or "").startswith("foot_")
     ]
     assert len(foot_geoms) == 6
+    # Cross the legs above the floor. Both models must detect shin and foot contacts.
+    crossed = _standing_traj(t_len=1)
+    crossed.root_pos[:, 2] = 1.3
+    crossed.dof_pos[:] = 0
+    crossed.dof_pos[:, [2, 8]] = [-0.17, 0.17]
+    data = mj.MjData(model)
+    data.qpos[7:] = crossed.dof_pos[0]
+    mj.mj_fwdPosition(model, data)
+    pairs = {frozenset(model.body(model.geom_bodyid[g]).name for g in c.geom) for c in data.contact}
+    for link in (4, 6):
+        assert {f"leg_l{link}_link", f"leg_r{link}_link"} in pairs
+    res = run_physics_rollout(crossed, ctrl_cfg.mjcf_xml, lambda *_: None, render_preview=False)
+    assert res.worst_self_collision_mm > rl.execution_quality.max_self_collision_mm
     for i in range(model.ngeom):
         gname = mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or ""
         if gname.startswith("foot_"):
@@ -786,6 +799,7 @@ def test_rl_quality_gate_catches_root_drift_yaw_and_forearm_fidelity_despite_zer
         foot_pos_l=np.zeros((20, 3)),
         foot_pos_r=np.zeros((20, 3)),
         sim_foot_contact=np.ones((20, 2), dtype=np.float32),
+        worst_self_collision_mm=8.0,
         torque_saturation_rate=0.0,
         survived_steps=20,
         total_steps=20,
@@ -817,6 +831,7 @@ def test_rl_quality_gate_catches_root_drift_yaw_and_forearm_fidelity_despite_zer
     assert pe["root_ori_err_deg"] == pytest.approx(90.0, abs=1e-3)
     assert pe["status"] == "degraded"
     assert {
+        "worst_self_collision_mm",
         "root_pos_err_m",
         "root_ori_err_deg",
         "forearm_direction_error_deg",
