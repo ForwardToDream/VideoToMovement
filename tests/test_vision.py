@@ -480,3 +480,45 @@ def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch
     res2 = extract_vision_batch(short_dir, store_root=store_dir, raw_videos_root=raw_dir, force=True)
     assert [r["status"] for r in res2] == ["extracted", "extracted"]
     assert calls == ["lock-short.mp4", "lock-short.mp4", "pop-short.mp4"]
+
+
+def test_smpl24_orientations_preserve_ankle_pitch_and_yaw():
+    from video_to_movement.vision.skeleton import compute_smpl24_orientations
+
+    # Neutral standing pose in Z-up (+X forward, +Y left, +Z up)
+    pts = np.zeros((3, 24, 3), dtype=np.float64)
+    pts[:, 0] = [0.0, 0.0, 0.90]   # pelvis
+    pts[:, 3] = [0.0, 0.0, 1.00]   # spine1
+    pts[:, 9] = [0.0, 0.0, 1.30]   # spine3
+    pts[:, 12] = [0.0, 0.0, 1.45]  # neck
+    pts[:, 16] = [0.0, 0.20, 1.40] # left_shoulder
+    pts[:, 17] = [0.0, -0.20, 1.40]# right_shoulder
+    pts[:, 1] = [0.0, 0.10, 0.85]  # left_hip
+    pts[:, 4] = [0.0, 0.10, 0.45]  # left_knee
+    pts[:, 7] = [0.0, 0.10, 0.05]  # left_ankle
+    pts[:, 2] = [0.0, -0.10, 0.85] # right_hip
+    pts[:, 5] = [0.0, -0.10, 0.45] # right_knee
+    pts[:, 8] = [0.0, -0.10, 0.05] # right_ankle
+
+    # Frame 0: flat horizontal feet (+X)
+    pts[0, 10] = [0.15, 0.10, 0.05]
+    pts[0, 11] = [0.15, -0.10, 0.05]
+    # Frame 1: shin stationary, toes pitched UP by 30 deg
+    th = np.deg2rad(30.0)
+    pts[1, 10] = [0.15 * np.cos(th), 0.10, 0.05 + 0.15 * np.sin(th)]
+    pts[1, 11] = [0.15 * np.cos(th), -0.10, 0.05 + 0.15 * np.sin(th)]
+    # Frame 2: shin stationary, left toe yawed +25 deg
+    yaw = np.deg2rad(25.0)
+    pts[2, 10] = [0.15 * np.cos(yaw), 0.10 + 0.15 * np.sin(yaw), 0.05]
+    pts[2, 11] = [0.15, -0.10, 0.05]
+
+    _, body_pose = compute_smpl24_orientations(pts)
+    left_ankle_rv = body_pose[:, 18:21]   # joint 7 (index 7-1 = 6 -> 18:21)
+    right_ankle_rv = body_pose[:, 21:24]  # joint 8 (index 8-1 = 7 -> 21:24)
+
+    assert np.rad2deg(np.linalg.norm(left_ankle_rv[0])) == pytest.approx(0.0, abs=1e-4)
+    assert np.rad2deg(np.linalg.norm(left_ankle_rv[1])) == pytest.approx(30.0, abs=1e-3)
+    assert np.rad2deg(np.linalg.norm(right_ankle_rv[1])) == pytest.approx(30.0, abs=1e-3)
+    assert np.rad2deg(left_ankle_rv[1, 1]) == pytest.approx(-30.0, abs=1e-3)
+    assert np.rad2deg(np.linalg.norm(left_ankle_rv[2])) == pytest.approx(25.0, abs=1e-3)
+    assert np.rad2deg(left_ankle_rv[2, 2]) == pytest.approx(25.0, abs=1e-3)

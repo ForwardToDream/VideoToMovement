@@ -64,6 +64,10 @@ def _orthonormal_frame(primary: np.ndarray, secondary: np.ndarray, axis_order: s
         y = _normalize(-primary, -fb_y)
         z = _normalize(np.cross(secondary, y), fb_z)
         x = _normalize(np.cross(y, z), fb_x)
+    elif axis_order == "x_fwd_z_up":
+        x = _normalize(primary, fb_x)
+        y = _normalize(np.cross(secondary, x), fb_y)
+        z = _normalize(np.cross(x, y), fb_z)
     else:  # z along primary (+Z), x from secondary (+X forward)
         z = _normalize(primary, fb_z)
         y = _normalize(np.cross(z, secondary), fb_y)
@@ -91,15 +95,16 @@ def compute_smpl24_orientations(
     pelvis_fwd = frames[:, 0, :, 0]
     torso_fwd = torso_frame[:, :, 0]
 
-    # Legs: +Z points distal->proximal (upward), +X forward along pelvis_fwd
+    # Legs: thighs & shins align +Z distal->proximal (upward) with pelvis_fwd;
+    # feet align +X along ankle->toe with shin upward as secondary so ankle pitch & yaw are preserved.
     frames[:, 1] = _orthonormal_frame(smpl24[:, 1] - smpl24[:, 4], pelvis_fwd, axis_order="z_up_x_fwd")
     frames[:, 4] = _orthonormal_frame(smpl24[:, 4] - smpl24[:, 7], pelvis_fwd, axis_order="z_up_x_fwd")
-    frames[:, 7] = _orthonormal_frame(smpl24[:, 4] - smpl24[:, 7], smpl24[:, 10] - smpl24[:, 7], axis_order="z_up_x_fwd")
+    frames[:, 7] = _orthonormal_frame(smpl24[:, 10] - smpl24[:, 7], smpl24[:, 4] - smpl24[:, 7], axis_order="x_fwd_z_up")
     frames[:, 10] = frames[:, 7]
 
     frames[:, 2] = _orthonormal_frame(smpl24[:, 2] - smpl24[:, 5], pelvis_fwd, axis_order="z_up_x_fwd")
     frames[:, 5] = _orthonormal_frame(smpl24[:, 5] - smpl24[:, 8], pelvis_fwd, axis_order="z_up_x_fwd")
-    frames[:, 8] = _orthonormal_frame(smpl24[:, 5] - smpl24[:, 8], smpl24[:, 11] - smpl24[:, 8], axis_order="z_up_x_fwd")
+    frames[:, 8] = _orthonormal_frame(smpl24[:, 11] - smpl24[:, 8], smpl24[:, 5] - smpl24[:, 8], axis_order="x_fwd_z_up")
     frames[:, 11] = frames[:, 8]
 
     # Arms
