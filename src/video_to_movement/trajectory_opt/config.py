@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import numpy as np
 import yaml
@@ -24,6 +24,8 @@ class RobotLimits:
     torque_max: np.ndarray
     groups: List[str]
     mjcf_xml: Path | None = None
+    foot_l_bodies: Tuple[str, ...] = ("leg_l6_link", "toe_l6_front")
+    foot_r_bodies: Tuple[str, ...] = ("leg_r6_link", "toe_r6_front")
 
 
 @dataclass
@@ -47,6 +49,7 @@ class TrajectoryOptConfig:
             "left_leg": 1.0,
             "right_leg": 1.0,
             "root_pos": 2.0,
+            "root_rot": 2.0,
         }
     )
     weight_acc: float = 0.05
@@ -98,6 +101,17 @@ def load_robot_limits(robot_cfg_path: str | Path) -> RobotLimits:
     joints = robot.joints
     if not joints:
         raise ValueError(f"Robot joint limits are missing in {robot_cfg_path}")
+    landmarks = robot.pose_landmarks
+    foot_l_bodies = (
+        (landmarks.ankles[0], landmarks.toes[0])
+        if landmarks is not None
+        else ("leg_l6_link", "toe_l6_front")
+    )
+    foot_r_bodies = (
+        (landmarks.ankles[1], landmarks.toes[1])
+        if landmarks is not None
+        else ("leg_r6_link", "toe_r6_front")
+    )
     return RobotLimits(
         joint_names=[j["name"] for j in joints],
         pos_min=np.array([j["pos_limit_rad"][0] for j in joints], dtype=np.float64),
@@ -107,6 +121,8 @@ def load_robot_limits(robot_cfg_path: str | Path) -> RobotLimits:
         torque_max=np.array([j["torque_limit_nm"] for j in joints], dtype=np.float64),
         groups=[j["group"] for j in joints],
         mjcf_xml=robot.mjcf_xml,
+        foot_l_bodies=foot_l_bodies,
+        foot_r_bodies=foot_r_bodies,
     )
 
 
@@ -122,6 +138,13 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
     pw = w.get("posture_tracking", {}) or {}
     ad = to.get("adaptive_smoothing", {}) or {}
     co = to.get("constraints", {}) or {}
+
+    defaults = TrajectoryOptConfig()
+    feature_joints = (
+        [str(x) for x in ad["feature_joints"]]
+        if ad.get("feature_joints") is not None
+        else list(defaults.feature_joints)
+    )
 
     return TrajectoryOptConfig(
         robot=str(to.get("robot", "roban_s17")),
@@ -139,6 +162,7 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
             "left_leg": float(pw.get("left_leg", 1.0)),
             "right_leg": float(pw.get("right_leg", 1.0)),
             "root_pos": float(pw.get("root_pos", 2.0)),
+            "root_rot": float(pw.get("root_rot", 2.0)),
         },
         weight_acc=float(w.get("acceleration", 0.05)),
         weight_jerk=float(w.get("jerk", 1.0)),
@@ -147,7 +171,7 @@ def load_trajectory_opt_config(opt_cfg_path: str | Path) -> TrajectoryOptConfig:
         root_rot_cutoff_hz=float(bs.get("root_rot_cutoff_hz", 3.0)),
         keyframe_locking_weight=float(w.get("keyframe_locking", 3.0)),
         adaptive_enabled=bool(ad.get("enabled", True)),
-        feature_joints=[str(x) for x in (ad.get("feature_joints") or [])],
+        feature_joints=feature_joints,
         velocity_peak_percentile=float(ad.get("velocity_peak_percentile", 85.0)),
         keyframe_window_s=float(ad.get("keyframe_window_s", 0.08)),
         min_keyframe_gap_s=float(ad.get("min_keyframe_gap_s", 0.25)),

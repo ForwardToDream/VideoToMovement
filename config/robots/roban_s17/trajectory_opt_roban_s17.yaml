@@ -2,9 +2,8 @@
 
 trajectory_opt:
   robot: "roban_s17"
-  input_fps: 30.0
   output_fps: 50.0  # Target simulation/control frequency
-  method: "bspline"  # Primary: 5th-order B-spline; ablations: "quintic_poly", "savgol", "min_jerk_qp"
+  method: "bspline"  # Primary: 5th-order B-spline; ablations: "quintic_poly", "savgol"
 
   bspline:
     degree: 5  # C3 continuity (continuous pos, vel, acc, jerk)
@@ -12,18 +11,13 @@ trajectory_opt:
     dof_cutoff_hz: 3.0
     root_pos_cutoff_hz: 2.5
     root_rot_cutoff_hz: 3.0
-    solver: "scipy_slsqp"  # or "casadi_ipopt" for nonlinear CoM/contact constraints
 
   ablation_profiles:
     quintic_poly:
       segment_duration_s: 0.2
-      enforce_boundary_vel_acc: true
     savgol:
       window_length: 11
       polyorder: 3
-    min_jerk_qp:
-      horizon_mode: "global"
-      solver: "daqp"
 
   weights:
     posture_tracking:
@@ -34,11 +28,9 @@ trajectory_opt:
       right_leg: 1.0
       root_pos: 2.0
       root_rot: 2.0
-    velocity_rhythm: 0.5
     acceleration: 0.05
     jerk: 1.0
     keyframe_locking: 3.0
-    com_stability: 2.0
 
   adaptive_smoothing:
     enabled: true
@@ -71,9 +63,4 @@ trajectory_opt:
     enforce_self_collision_resolution: true
     self_collision_margin_m: 0.008
     enforce_upper_body_torque_limit: true
-    foot_contact_lock:
-      enabled: true
-      max_horizontal_slip_m: 0.005
-      stance_z_tolerance_m: 0.008
-    com_support_margin_m: 0.02
     inplace_root_xy_bound_m: 0.0  # <= 0 disables radial XY clip so travelling dances are not boxed in

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Tuple
 
 import numpy as np
+from scipy import sparse
 from scipy.interpolate import BSpline, CubicSpline
 from scipy.signal import butter, savgol_filter, sosfiltfilt
+from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
-from video_to_movement.common import RobotTrajectoryData, require_joint_order
+from video_to_movement.common import (
+    RobotTrajectoryData,
+    align_quat_hemisphere,
+    quat_wxyz_to_xyzw,
+    require_joint_order,
+)
 
 from .config import RobotLimits, TrajectoryOptConfig
 from .constraints import enforce_physical_constraints, summarize_physical_feasibility
@@ -25,14 +33,12 @@ def resample_trajectory(
     if t_in_len == 0:
         raise ValueError("Cannot resample an empty trajectory")
     t_in = np.arange(t_in_len, dtype=np.float64) / float(traj.fps)
-    q_in = traj.root_rot.astype(np.float64).copy()
+    q_in = traj.root_rot.astype(np.float64, copy=True)
     if traj.quat_order == "wxyz":
-        q_in = q_in[:, [1, 2, 3, 0]]
+        q_in = quat_wxyz_to_xyzw(q_in)
     elif traj.quat_order != "xyzw":
         raise ValueError(f"Unsupported quat_order={traj.quat_order!r}")
-    for i in range(1, q_in.shape[0]):
-        if np.dot(q_in[i], q_in[i - 1]) < 0.0:
-            q_in[i] = -q_in[i]
+    q_in = align_quat_hemisphere(q_in)
     if t_in_len < 2 or abs(traj.fps - target_fps) < 1e-6:
         return (
             traj.root_pos.astype(np.float64).copy(),
@@ -50,10 +56,7 @@ def resample_trajectory(
     root_pos = CubicSpline(t_in, traj.root_pos.astype(np.float64), axis=0)(t_out)
     dof_pos = CubicSpline(t_in, traj.dof_pos.astype(np.float64), axis=0)(t_out)
 
-    root_rot = Slerp(t_in, R.from_quat(q_in))(t_out).as_quat()
-    for i in range(1, root_rot.shape[0]):
-        if np.dot(root_rot[i], root_rot[i - 1]) < 0.0:
-            root_rot[i] = -root_rot[i]
+    root_rot = align_quat_hemisphere(Slerp(t_in, R.from_quat(q_in))(t_out).as_quat())
 
     fc_out = None
     if traj.foot_contact is not None:
@@ -112,11 +115,65 @@ def detect_dance_keyframes(
     return mask
 
 
-def _diff_matrix(n: int, order: int, dt: float) -> np.ndarray:
-    mat = np.eye(n, dtype=np.float64)
-    for _ in range(order):
-        mat = np.diff(mat, axis=0) / dt
-    return mat
+@dataclass(frozen=True)
+class _SparseBsplineBasis:
+    """Reusable sparse B-spline design and finite-difference operators."""
+
+    knots: np.ndarray
+    degree: int
+    B: sparse.csc_matrix
+    D2: sparse.csc_matrix
+    D3: sparse.csc_matrix
+    D2tD2: sparse.csc_matrix
+    reg_eye: sparse.csc_matrix
+
+
+def _sparse_diff_matrix(n: int, order: int, dt: float) -> sparse.csc_matrix:
+    """Construct sparse finite-difference matrix of given order without dense (T, T) storage."""
+    if order == 2:
+        inv_dt2 = 1.0 / (dt * dt)
+        return sparse.diags(
+            [inv_dt2, -2.0 * inv_dt2, inv_dt2],
+            offsets=[0, 1, 2],
+            shape=(n - 2, n),
+            format="csc",
+        )
+    if order == 3:
+        inv_dt3 = 1.0 / (dt ** 3)
+        return sparse.diags(
+            [-inv_dt3, 3.0 * inv_dt3, -3.0 * inv_dt3, inv_dt3],
+            offsets=[0, 1, 2, 3],
+            shape=(n - 3, n),
+            format="csc",
+        )
+    raise ValueError(f"Unsupported finite-difference order={order}")
+
+
+def _build_bspline_basis(
+    t: np.ndarray,
+    degree: int,
+    knot_interval_s: float,
+) -> _SparseBsplineBasis:
+    n_samples = t.shape[0]
+    dt = float(np.mean(np.diff(t)))
+    duration = t[-1] - t[0]
+    n_internal = max(2, int(round(duration / max(knot_interval_s, dt))) - 1)
+    internal = np.linspace(t[0], t[-1], n_internal + 2)[1:-1]
+    knots = np.concatenate(
+        [np.repeat(t[0], degree + 1), internal, np.repeat(t[-1], degree + 1)]
+    )
+    B = BSpline.design_matrix(t, knots, degree).tocsc()
+    D2 = (_sparse_diff_matrix(n_samples, 2, dt) @ B).tocsc()
+    D3 = (_sparse_diff_matrix(n_samples, 3, dt) @ B).tocsc()
+    return _SparseBsplineBasis(
+        knots=knots,
+        degree=degree,
+        B=B,
+        D2=D2,
+        D3=D3,
+        D2tD2=(D2.T @ D2).tocsc(),
+        reg_eye=sparse.eye(B.shape[1], format="csc") * 1e-8,
+    )
 
 
 def _solve_adaptive_bspline(
@@ -129,6 +186,7 @@ def _solve_adaptive_bspline(
     degree: int,
     knot_interval_s: float,
     cutoff_hz: float = 3.5,
+    basis: _SparseBsplineBasis | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit a C^(k-2) B-spline with dt-invariant frequency-calibrated acc & jerk penalties."""
     n_samples = t.shape[0]
@@ -137,34 +195,31 @@ def _solve_adaptive_bspline(
         acc = np.gradient(vel, t, axis=0)
         return y_ref.copy(), vel, acc
 
-    dt = float(np.mean(np.diff(t)))
-    duration = t[-1] - t[0]
-    n_internal = max(2, int(round(duration / max(knot_interval_s, dt))) - 1)
-    internal = np.linspace(t[0], t[-1], n_internal + 2)[1:-1]
-    knots = np.concatenate(
-        [np.repeat(t[0], degree + 1), internal, np.repeat(t[-1], degree + 1)]
-    )
-
-    B = BSpline.design_matrix(t, knots, degree).toarray()
-    D2 = _diff_matrix(n_samples, 2, dt) @ B
-    D3 = _diff_matrix(n_samples, 3, dt) @ B
+    if basis is None:
+        basis = _build_bspline_basis(t, degree=degree, knot_interval_s=knot_interval_s)
 
     # Continuous-time Butterworth-like cutoff calibration: |H(w)|^2 = 1 / (1 + (w/w_c)^6)
     omega_c = 2.0 * np.pi * max(float(cutoff_hz), 0.2)
     lam_acc = float(w_acc) / (omega_c ** 4)
     lam_jerk = float(w_jerk) / (omega_c ** 6)
-    w_t = track_weights[:, None]
-    w_j = jerk_weights[: D3.shape[0], None]
-    lhs = (
-        B.T @ (w_t * B)
-        + lam_acc * (D2.T @ D2)
-        + lam_jerk * (D3.T @ (w_j * D3))
-        + 1e-8 * np.eye(B.shape[1])
-    )
-    rhs = B.T @ (w_t * y_ref)
-    coeffs = np.linalg.solve(lhs, rhs)
 
-    spline = BSpline(knots, coeffs, degree)
+    w_t_diag = sparse.diags(track_weights, format="csc")
+    # Center jerk weights symmetrically on each 4-point 3rd-difference stencil (t .. t+3)
+    w_j_centered = 0.5 * (jerk_weights[1:-2] + jerk_weights[2:-1])
+    w_j_diag = sparse.diags(w_j_centered, format="csc")
+
+    lhs = (
+        basis.B.T @ w_t_diag @ basis.B
+        + lam_acc * basis.D2tD2
+        + lam_jerk * (basis.D3.T @ w_j_diag @ basis.D3)
+        + basis.reg_eye
+    ).tocsc()
+    rhs = basis.B.T @ (track_weights[:, None] * y_ref)
+    coeffs = np.asarray(spsolve(lhs, rhs), dtype=np.float64).reshape(
+        basis.B.shape[1], y_ref.shape[1]
+    )
+
+    spline = BSpline(basis.knots, coeffs, basis.degree)
     pos = spline(t)
     vel = spline.derivative(1)(t)
     acc = spline.derivative(2)(t)
@@ -181,6 +236,7 @@ def _smooth_root_rot_so3(
     degree: int,
     knot_interval_s: float,
     cutoff_hz: float,
+    basis: _SparseBsplineBasis | None = None,
 ) -> np.ndarray:
     """Smooth root orientation without +/- pi cut-locus flips across multi-turn spins."""
     if root_rot_xyzw.shape[0] <= degree + 2:
@@ -207,6 +263,7 @@ def _smooth_root_rot_so3(
             degree=degree,
             knot_interval_s=knot_interval_s,
             cutoff_hz=cutoff_hz,
+            basis=basis,
         )
         tilt_opt, _, _ = _solve_adaptive_bspline(
             t=t,
@@ -218,15 +275,13 @@ def _smooth_root_rot_so3(
             degree=degree,
             knot_interval_s=knot_interval_s,
             cutoff_hz=cutoff_hz,
+            basis=basis,
         )
         r_opt = R.from_rotvec(np.column_stack([z0, z0, yaw_opt[:, 0]])) * R.from_rotvec(tilt_opt)
         q_opt = r_opt.as_quat()
     else:
         # Inverted / acrobatic trajectory (e.g. backflips): hemisphere-continuous quaternion B-spline
-        q_cont = root_rot_xyzw.astype(np.float64, copy=True)
-        for i in range(1, q_cont.shape[0]):
-            if np.dot(q_cont[i], q_cont[i - 1]) < 0.0:
-                q_cont[i] = -q_cont[i]
+        q_cont = align_quat_hemisphere(root_rot_xyzw)
         q_smooth, _, _ = _solve_adaptive_bspline(
             t=t,
             y_ref=q_cont,
@@ -237,14 +292,12 @@ def _smooth_root_rot_so3(
             degree=degree,
             knot_interval_s=knot_interval_s,
             cutoff_hz=cutoff_hz,
+            basis=basis,
         )
         norms = np.maximum(np.linalg.norm(q_smooth, axis=1, keepdims=True), 1e-8)
         q_opt = q_smooth / norms
 
-    for i in range(1, q_opt.shape[0]):
-        if np.dot(q_opt[i], q_opt[i - 1]) < 0.0:
-            q_opt[i] = -q_opt[i]
-    return q_opt
+    return align_quat_hemisphere(q_opt)
 
 
 def _smooth_quintic_segments(
@@ -327,6 +380,12 @@ def optimize_robot_trajectory(
     jerk_w = np.full(t_len, cfg.jerk_scale_idle, dtype=np.float64)
     jerk_w[keyframes] = cfg.jerk_scale_keyframe
 
+    if cfg.method not in {"bspline", "savgol", "quintic_poly"}:
+        raise ValueError(
+            f"Unsupported trajectory_opt method={cfg.method!r}; "
+            "expected one of 'bspline', 'savgol', 'quintic_poly'."
+        )
+
     if t_len == 1:
         dof_opt, root_opt, root_rot_opt = dof_r, root_pos_r, root_rot_r
         dof_vel, dof_acc = np.zeros_like(dof_r), np.zeros_like(dof_r)
@@ -346,6 +405,11 @@ def optimize_robot_trajectory(
         root_rot_opt = root_rot_r.copy()
     else:
         # Per-group tracking scaling combined with adaptive beat-aware jerk penalties
+        basis = (
+            _build_bspline_basis(t, degree=cfg.bspline_degree, knot_interval_s=cfg.knot_interval_s)
+            if t_len > cfg.bspline_degree + 2
+            else None
+        )
         dof_opt = np.zeros_like(dof_r)
         dof_vel = np.zeros_like(dof_r)
         dof_acc = np.zeros_like(dof_r)
@@ -362,12 +426,14 @@ def optimize_robot_trajectory(
                 degree=cfg.bspline_degree,
                 knot_interval_s=cfg.knot_interval_s,
                 cutoff_hz=cfg.dof_cutoff_hz,
+                basis=basis,
             )
             dof_opt[:, cols] = p_g
             dof_vel[:, cols] = v_g
             dof_acc[:, cols] = a_g
 
         rw = cfg.group_weights.get("root_pos", 2.0)
+        rrw = cfg.group_weights.get("root_rot", rw)
         root_opt, _, _ = _solve_adaptive_bspline(
             t=t,
             y_ref=root_pos_r,
@@ -378,17 +444,19 @@ def optimize_robot_trajectory(
             degree=cfg.bspline_degree,
             knot_interval_s=cfg.knot_interval_s,
             cutoff_hz=cfg.root_pos_cutoff_hz,
+            basis=basis,
         )
         root_rot_opt = _smooth_root_rot_so3(
             t=t,
             root_rot_xyzw=root_rot_r,
-            track_weights=track_w * rw,
+            track_weights=track_w * rrw,
             jerk_weights=jerk_w,
             w_acc=cfg.weight_acc,
             w_jerk=cfg.weight_jerk,
             degree=cfg.bspline_degree,
             knot_interval_s=cfg.knot_interval_s,
             cutoff_hz=cfg.root_rot_cutoff_hz,
+            basis=basis,
         )
 
     # Resample retargeted flight-clearance schedule (if present) to output timestamps

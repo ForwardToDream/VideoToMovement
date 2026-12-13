@@ -10,6 +10,8 @@ import mujoco as mj
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
+from video_to_movement.common import quat_xyzw_to_wxyz
+
 from .config import RobotLimits, TrajectoryOptConfig
 
 
@@ -30,6 +32,8 @@ class _MujocoInspectContext:
 def _build_mujoco_context(
     mjcf_xml: Path,
     joint_names: List[str],
+    foot_l_bodies: Tuple[str, ...] = ("leg_l6_link", "toe_l6_front"),
+    foot_r_bodies: Tuple[str, ...] = ("leg_r6_link", "toe_r6_front"),
 ) -> _MujocoInspectContext:
     model = mj.MjModel.from_xml_path(str(mjcf_xml))
     data = mj.MjData(model)
@@ -50,8 +54,8 @@ def _build_mujoco_context(
         geoms = [g for g in robot_geoms if int(model.geom_bodyid[g]) in bids]
         return geoms if geoms else robot_geoms
 
-    foot_l_geoms = _body_coll_geoms(("leg_l6_link", "toe_l6_front"))
-    foot_r_geoms = _body_coll_geoms(("leg_r6_link", "toe_r6_front"))
+    foot_l_geoms = _body_coll_geoms(foot_l_bodies)
+    foot_r_geoms = _body_coll_geoms(foot_r_bodies)
     qpos_idx: List[int] = []
     dof_idx: List[int] = []
     for name in joint_names:
@@ -70,10 +74,6 @@ def _build_mujoco_context(
         qpos_idx=qpos_idx,
         dof_idx=dof_idx,
     )
-
-
-def _xyzw_to_wxyz(q_xyzw: np.ndarray) -> np.ndarray:
-    return q_xyzw[:, [3, 0, 1, 2]]
 
 
 def compute_effective_position_bounds(
@@ -175,13 +175,15 @@ def enforce_ground_non_penetration(
     target_clearance_m: np.ndarray | None = None,
     enforce_contact: bool = True,
     contact_smooth_sigma_frames: float = 1.5,
+    *,
+    _ctx: _MujocoInspectContext | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, int]:
     """Align robot collision sole to ground_height + target_clearance with zero floor penetration."""
-    ctx = _build_mujoco_context(mjcf_xml, joint_names)
+    ctx = _ctx if _ctx is not None else _build_mujoco_context(mjcf_xml, joint_names)
     t_len = dof_pos.shape[0]
     root_out = root_pos.astype(np.float64, copy=True)
     com_out = np.zeros((t_len, 3), dtype=np.float64)
-    q_wxyz = _xyzw_to_wxyz(root_rot_xyzw)
+    q_wxyz = quat_xyzw_to_wxyz(root_rot_xyzw)
 
     if ctx.floor_id < 0 or not ctx.robot_geoms:
         for t in range(t_len):
@@ -256,6 +258,8 @@ def audit_physical_constraints(
     limits: RobotLimits,
     cfg: TrajectoryOptConfig,
     target_clearance_m: np.ndarray | None = None,
+    *,
+    _ctx: _MujocoInspectContext | None = None,
 ) -> Dict[str, float]:
     """Compute kinematic, geometric (self-collision/floor/grounding), and upper-body ID stats."""
     t_len = dof_pos.shape[0]
@@ -283,17 +287,27 @@ def audit_physical_constraints(
     if limits.mjcf_xml is None or not Path(limits.mjcf_xml).is_file() or t_len == 0:
         return metrics
 
-    ctx = _build_mujoco_context(Path(limits.mjcf_xml), limits.joint_names)
+    ctx = (
+        _ctx
+        if _ctx is not None
+        else _build_mujoco_context(
+            Path(limits.mjcf_xml),
+            limits.joint_names,
+            foot_l_bodies=limits.foot_l_bodies,
+            foot_r_bodies=limits.foot_r_bodies,
+        )
+    )
     dt = 1.0 / max(float(fps), 1e-3)
     root_vel = np.gradient(root_pos, dt, axis=0) if t_len > 1 else np.zeros_like(root_pos)
     root_acc = np.gradient(root_vel, dt, axis=0) if t_len > 1 else np.zeros_like(root_pos)
-    q_wxyz = _xyzw_to_wxyz(root_rot_xyzw)
+    q_wxyz = quat_xyzw_to_wxyz(root_rot_xyzw)
 
     upper_indices = [
         i for i, grp in enumerate(limits.groups) if grp in {"waist", "left_arm", "right_arm"}
     ]
     if not upper_indices:
         upper_indices = list(range(len(limits.joint_names)))
+    upper_dof_idx = np.asarray(ctx.dof_idx, dtype=int)[upper_indices]
 
     can_check_ground = ctx.floor_id >= 0 and bool(ctx.robot_geoms)
     sc_frames = 0
@@ -308,7 +322,7 @@ def audit_physical_constraints(
         ctx.data.qpos[:3] = root_pos[t]
         ctx.data.qpos[3:7] = q_wxyz[t]
         ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
-        mj.mj_forward(ctx.model, ctx.data)
+        mj.mj_fwdPosition(ctx.model, ctx.data)
 
         has_sc = False
         for ci in range(ctx.data.ncon):
@@ -323,39 +337,38 @@ def audit_physical_constraints(
             sc_frames += 1
 
         if can_check_ground:
-            min_fd = min(
-                float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
+            geom_dists = {
+                g: float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
                 for g in ctx.robot_geoms
-            )
+            }
+            min_fd = min(geom_dists.values())
             pen_m = max(0.0, float(cfg.ground_height_m) - min_fd)
             if pen_m > 0.001:
                 gnd_pen_frames += 1
                 worst_gp_m = max(worst_gp_m, pen_m)
-            min_l = min(
-                float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
-                for g in ctx.foot_l_geoms
-            )
-            min_r = min(
-                float(mj.mj_geomDistance(ctx.model, ctx.data, ctx.floor_id, g, 2.0, None))
-                for g in ctx.foot_r_geoms
-            )
+            min_l = min(geom_dists[g] for g in ctx.foot_l_geoms)
+            min_r = min(geom_dists[g] for g in ctx.foot_r_geoms)
             min_foot_dist[t] = min(min_l, min_r) - float(cfg.ground_height_m)
 
     # Estimate upper-body torque with contacts disabled and a nonrotating base.
+    prev_disableflags = int(ctx.model.opt.disableflags)
     ctx.model.opt.disableflags |= mj.mjtDisableBit.mjDSBL_CONTACT
-    for t in range(t_len):
-        ctx.data.qpos[:3] = root_pos[t]
-        ctx.data.qpos[3:7] = q_wxyz[t]
-        ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
-        ctx.data.qvel[:3] = root_vel[t]
-        ctx.data.qvel[3:6] = 0.0
-        ctx.data.qvel[ctx.dof_idx] = dof_vel[t]
-        ctx.data.qacc[:3] = root_acc[t]
-        ctx.data.qacc[3:6] = 0.0
-        ctx.data.qacc[ctx.dof_idx] = dof_acc[t]
-        mj.mj_inverse(ctx.model, ctx.data)
-        tau_u = np.abs(ctx.data.qfrc_inverse[np.asarray(ctx.dof_idx)[upper_indices]])
-        upper_tau_ratios.append(tau_u / limits.torque_max[upper_indices])
+    try:
+        for t in range(t_len):
+            ctx.data.qpos[:3] = root_pos[t]
+            ctx.data.qpos[3:7] = q_wxyz[t]
+            ctx.data.qpos[ctx.qpos_idx] = dof_pos[t]
+            ctx.data.qvel[:3] = root_vel[t]
+            ctx.data.qvel[3:6] = 0.0
+            ctx.data.qvel[ctx.dof_idx] = dof_vel[t]
+            ctx.data.qacc[:3] = root_acc[t]
+            ctx.data.qacc[3:6] = 0.0
+            ctx.data.qacc[ctx.dof_idx] = dof_acc[t]
+            mj.mj_inverse(ctx.model, ctx.data)
+            tau_u = np.abs(ctx.data.qfrc_inverse[upper_dof_idx])
+            upper_tau_ratios.append(tau_u / limits.torque_max[upper_indices])
+    finally:
+        ctx.model.opt.disableflags = prev_disableflags
 
     upper_mat = np.asarray(upper_tau_ratios, dtype=np.float64)
     metrics.update(
@@ -431,11 +444,12 @@ def resolve_self_collisions(
     *,
     target_margin_m: float = 0.008,
     max_passes: int = 15,
+    _ctx: _MujocoInspectContext | None = None,
 ) -> Tuple[np.ndarray, int]:
     """Push colliding body pairs apart using damped MuJoCo contact-normal Jacobians."""
-    ctx = _build_mujoco_context(mjcf_xml, joint_names)
+    ctx = _ctx if _ctx is not None else _build_mujoco_context(mjcf_xml, joint_names)
     q = np.clip(dof_pos.astype(np.float64, copy=True), pos_lo[None, :], pos_hi[None, :])
-    qw = _xyzw_to_wxyz(root_rot_xyzw)
+    qw = quat_xyzw_to_wxyz(root_rot_xyzw)
     t_len = q.shape[0]
     jac1 = np.zeros((3, ctx.model.nv), dtype=np.float64)
     jac2 = np.zeros((3, ctx.model.nv), dtype=np.float64)
@@ -446,7 +460,7 @@ def resolve_self_collisions(
             ctx.data.qpos[:3] = root_pos[t]
             ctx.data.qpos[3:7] = qw[t]
             ctx.data.qpos[ctx.qpos_idx] = q[t]
-            mj.mj_forward(ctx.model, ctx.data)
+            mj.mj_fwdPosition(ctx.model, ctx.data)
 
             dq = np.zeros(len(ctx.dof_idx), dtype=np.float64)
             n_hit = 0
@@ -498,6 +512,16 @@ def enforce_physical_constraints(
             root_base[over, :2] *= (cfg.inplace_root_xy_bound_m / xy_norm[over])[:, None]
 
     has_mjcf = limits.mjcf_xml is not None and Path(limits.mjcf_xml).is_file()
+    shared_ctx = (
+        _build_mujoco_context(
+            Path(limits.mjcf_xml),
+            limits.joint_names,
+            foot_l_bodies=limits.foot_l_bodies,
+            foot_r_bodies=limits.foot_r_bodies,
+        )
+        if has_mjcf
+        else None
+    )
     acc_max_eff = limits.acc_max.astype(np.float64, copy=True)
 
     dof_out, proj_iters = project_kinematic_limits(
@@ -512,7 +536,7 @@ def enforce_physical_constraints(
     )
 
     sc_push_steps = 0
-    if cfg.enforce_self_collision_resolution and has_mjcf:
+    if cfg.enforce_self_collision_resolution and shared_ctx is not None:
         for _ in range(4):
             q_pushed, steps = resolve_self_collisions(
                 root_pos=root_base,
@@ -523,6 +547,7 @@ def enforce_physical_constraints(
                 mjcf_xml=Path(limits.mjcf_xml),
                 joint_names=limits.joint_names,
                 target_margin_m=cfg.self_collision_margin_m,
+                _ctx=shared_ctx,
             )
             sc_push_steps += steps
             if steps == 0:
@@ -553,7 +578,7 @@ def enforce_physical_constraints(
     com_out: np.ndarray | None = None
     max_lift_m = 0.0
     lifted_frames = 0
-    if cfg.enforce_ground_non_penetration and has_mjcf:
+    if cfg.enforce_ground_non_penetration and shared_ctx is not None:
         root_out, com_out, max_lift_m, lifted_frames = enforce_ground_non_penetration(
             root_pos=root_base,
             root_rot_xyzw=root_rot_xyzw,
@@ -565,6 +590,7 @@ def enforce_physical_constraints(
             target_clearance_m=target_clearance_m,
             enforce_contact=cfg.enforce_ground_contact,
             contact_smooth_sigma_frames=cfg.ground_contact_smooth_sigma_frames,
+            _ctx=shared_ctx,
         )
     else:
         root_out = root_base.copy()
@@ -579,6 +605,7 @@ def enforce_physical_constraints(
         limits=limits,
         cfg=cfg,
         target_clearance_m=target_clearance_m,
+        _ctx=shared_ctx,
     )
 
     upper_indices = [
@@ -587,7 +614,7 @@ def enforce_physical_constraints(
     if not upper_indices:
         upper_indices = list(range(len(limits.joint_names)))
 
-    if cfg.enforce_upper_body_torque_limit and has_mjcf and t_len >= 3:
+    if cfg.enforce_upper_body_torque_limit and shared_ctx is not None and t_len >= 3:
         for _ in range(3):
             peak_tau = float(audit.get("upper_body_peak_torque_ratio", 0.0))
             if peak_tau <= 1.0:
@@ -615,6 +642,7 @@ def enforce_physical_constraints(
                     mjcf_xml=Path(limits.mjcf_xml),
                     joint_names=limits.joint_names,
                     target_margin_m=cfg.self_collision_margin_m,
+                    _ctx=shared_ctx,
                 )
                 sc_push_steps += steps
                 if steps > 0:
@@ -642,6 +670,7 @@ def enforce_physical_constraints(
                     target_clearance_m=target_clearance_m,
                     enforce_contact=cfg.enforce_ground_contact,
                     contact_smooth_sigma_frames=cfg.ground_contact_smooth_sigma_frames,
+                    _ctx=shared_ctx,
                 )
             audit = audit_physical_constraints(
                 root_pos=root_out,
@@ -653,6 +682,7 @@ def enforce_physical_constraints(
                 limits=limits,
                 cfg=cfg,
                 target_clearance_m=target_clearance_m,
+                _ctx=shared_ctx,
             )
 
     audit["kinematic_projection_iters"] = float(proj_iters)

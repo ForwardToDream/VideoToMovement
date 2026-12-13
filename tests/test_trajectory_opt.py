@@ -348,3 +348,22 @@ def test_self_collision_resolution_eliminates_penetration_and_keeps_kinematic_li
     assert audit["vel_limit_violation_rate"] == 0.0
     assert audit["acc_limit_violation_rate"] == 0.0
     assert summarize_physical_feasibility(audit, cfg)["status"] == "passed"
+
+
+def test_unknown_optimization_method_rejected_and_config_defaults_preserved(tmp_path):
+    limits = replace(load_robot_limits("config/robots/roban_s17/robot_roban_s17.yaml"), mjcf_xml=None)
+    traj = _make_noisy_traj(t_len=20, fps=30.0)
+    with pytest.raises(ValueError, match="Unsupported trajectory_opt method"):
+        optimize_robot_trajectory(traj, limits=limits, cfg=TrajectoryOptConfig(method="min_jerk_qp"))
+
+    cfg_file = tmp_path / "opt.yaml"
+    cfg_file.write_text(
+        "trajectory_opt:\n"
+        "  weights:\n"
+        "    posture_tracking:\n"
+        "      root_rot: 3.5\n",
+        encoding="utf-8",
+    )
+    loaded = load_trajectory_opt_config(cfg_file)
+    assert loaded.group_weights["root_rot"] == pytest.approx(3.5)
+    assert loaded.feature_joints == TrajectoryOptConfig().feature_joints
