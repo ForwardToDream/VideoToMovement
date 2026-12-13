@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Sequence
 
 import numpy as np
 
-from video_to_movement.common import HumanMotionData, RobotTrajectoryData
+from video_to_movement.common import HumanMotionData, RobotTrajectoryData, slice_robot_trajectory
 
 
 def _highfreq_rms_mm(pos_1d_m: np.ndarray, fps: float, cutoff_hz: float = 2.0) -> float:
@@ -177,6 +177,128 @@ def compute_tracking_and_stability_metrics(
         "survived_steps": float(survived_steps),
         "total_steps": float(total_steps),
         "episode_survival_ratio": float(survived_steps / max(total_steps, 1)),
+    }
+
+
+def compute_rl_execution_metrics(
+    *,
+    ref_traj: RobotTrajectoryData,
+    sim_root_pos: np.ndarray,
+    sim_root_rot_xyzw: np.ndarray,
+    sim_dof_pos: np.ndarray,
+    sim_dof_vel: np.ndarray,
+    sim_com_pos: np.ndarray,
+    foot_pos_l: np.ndarray,
+    foot_pos_r: np.ndarray,
+    torque_saturation_rate: float,
+    survived_steps: int,
+    total_steps: int,
+    fell_at_step: int | None,
+    joint_groups: Sequence[str],
+    actions: np.ndarray | Sequence[np.ndarray] | None = None,
+    pos_min: np.ndarray | None = None,
+    pos_max: np.ndarray | None = None,
+    vel_max: np.ndarray | None = None,
+    acc_max: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute all RL tracking, smoothness, action-rate, and stability metrics strictly over survived frames."""
+    tracking = compute_tracking_and_stability_metrics(
+        ref_traj=ref_traj,
+        sim_root_pos=sim_root_pos,
+        sim_dof_pos=sim_dof_pos,
+        sim_com_pos=sim_com_pos,
+        foot_pos_l=foot_pos_l,
+        foot_pos_r=foot_pos_r,
+        torque_saturation_rate=torque_saturation_rate,
+        survived_steps=survived_steps,
+        total_steps=total_steps,
+    )
+    fps = float(ref_traj.fps)
+    n_ok = min(max(int(survived_steps), 0), len(ref_traj.dof_pos), len(sim_dof_pos))
+    survived_s = (
+        max((n_ok - 1) / fps, 0.0)
+        if fell_at_step is not None
+        else max((int(total_steps) - 1) / fps, 0.0)
+    )
+    upper_idx = [i for i, grp in enumerate(joint_groups) if grp in {"waist", "left_arm", "right_arm"}]
+    leg_idx = [i for i, grp in enumerate(joint_groups) if grp in {"left_leg", "right_leg"}]
+
+    if n_ok > 0:
+        q_err = sim_dof_pos[:n_ok] - ref_traj.dof_pos[:n_ok]
+        root_err = np.linalg.norm(sim_root_pos[:n_ok] - ref_traj.root_pos[:n_ok], axis=-1)
+        dof_rmse = tracking["dof_tracking_rmse_rad"]
+        upper_rmse: float | None = (
+            float(np.sqrt(np.mean(q_err[:, upper_idx] ** 2)))
+            if upper_idx
+            else (float(dof_rmse) if dof_rmse is not None else None)
+        )
+        leg_rmse: float | None = (
+            float(np.sqrt(np.mean(q_err[:, leg_idx] ** 2)))
+            if leg_idx
+            else (float(dof_rmse) if dof_rmse is not None else None)
+        )
+        root_pos_err: float | None = float(np.mean(root_err))
+        exec_traj = RobotTrajectoryData(
+            robot_name=ref_traj.robot_name,
+            fps=fps,
+            root_pos=sim_root_pos[:n_ok],
+            root_rot=sim_root_rot_xyzw[:n_ok],
+            dof_pos=sim_dof_pos[:n_ok],
+            joint_names=list(ref_traj.joint_names),
+            quat_order="xyzw",
+            dof_vel=sim_dof_vel[:n_ok],
+        )
+        smooth = compute_trajectory_metrics(
+            exec_traj,
+            pos_min=pos_min,
+            pos_max=pos_max,
+            vel_max=vel_max,
+            acc_max=acc_max,
+        )
+        ref_smooth = compute_trajectory_metrics(slice_robot_trajectory(ref_traj, 0, n_ok))
+        rms_jerk: float | None = float(smooth["rms_jerk_rad_s3"])
+        ref_rms_jerk: float | None = float(ref_smooth["rms_jerk_rad_s3"])
+        acc_gt6: float | None = float(smooth["acc_power_above_6hz_ratio"])
+        ref_acc_gt6: float | None = float(ref_smooth["acc_power_above_6hz_ratio"])
+        dt = 1.0 / fps
+        if n_ok >= 4:
+            jerk = np.diff(sim_dof_pos[:n_ok], n=3, axis=0) / (dt**3)
+            leg_jerk = float(np.sqrt(np.mean(jerk[:, leg_idx] ** 2))) if leg_idx else 0.0
+            upper_jerk = float(np.sqrt(np.mean(jerk[:, upper_idx] ** 2))) if upper_idx else 0.0
+        else:
+            leg_jerk, upper_jerk = 0.0, 0.0
+    else:
+        upper_rmse = leg_rmse = root_pos_err = None
+        rms_jerk = ref_rms_jerk = acc_gt6 = ref_acc_gt6 = None
+        leg_jerk = upper_jerk = None
+
+    action_da_rms: float | None = None
+    if actions is not None:
+        act_arr = np.asarray(actions, dtype=np.float64)
+        # With frame 0 = initial state, survived frames [0..n_ok-1] span n_ok-1 policy transitions.
+        n_act_ok = min(len(act_arr), max(n_ok - 1, 0))
+        if n_ok > 0:
+            action_da_rms = (
+                float(np.sqrt(np.mean(np.diff(act_arr[:n_act_ok], axis=0) ** 2)))
+                if n_act_ok >= 2
+                else 0.0
+            )
+
+    return {
+        **tracking,
+        "survived_s": float(survived_s),
+        "completed": fell_at_step is None,
+        "fell_at_step": fell_at_step,
+        "upper_body_dof_rmse_rad": upper_rmse,
+        "leg_dof_rmse_rad": leg_rmse,
+        "root_pos_err_m": root_pos_err,
+        "rms_jerk_rad_s3": rms_jerk,
+        "ref_rms_jerk_rad_s3": ref_rms_jerk,
+        "leg_rms_jerk_rad_s3": leg_jerk,
+        "upper_rms_jerk_rad_s3": upper_jerk,
+        "acc_power_above_6hz_ratio": acc_gt6,
+        "ref_acc_power_above_6hz_ratio": ref_acc_gt6,
+        "action_da_rms": action_da_rms,
     }
 
 

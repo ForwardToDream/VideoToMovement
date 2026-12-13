@@ -516,3 +516,83 @@ def test_rl_ledger_empty_zero_forearm_and_no_runpy_warning(tmp_path):
     assert "RuntimeWarning" not in proc.stderr
 
 
+def test_slice_robot_trajectory_and_post_fall_metric_invariance(tmp_path, monkeypatch):
+    import onnxruntime as ort
+    from dataclasses import replace
+    from video_to_movement.common import slice_robot_trajectory, validate_robot_trajectory
+    from video_to_movement.evaluation import compute_trajectory_metrics
+    from video_to_movement.pipeline.rl_eval import _rollout_eval
+
+    # 1) slice_robot_trajectory slices dof_acc & com_pos consistently so window spectra differ
+    t_len, fps = 100, 50.0
+    traj = _standing_traj(t_len=t_len, fps=fps)
+    t = np.arange(t_len, dtype=np.float64) / fps
+    dof_acc = np.zeros_like(traj.dof_pos)
+    dof_acc[:50, 0] = np.sin(2.0 * np.pi * 1.0 * t[:50])   # low-freq first half (<6Hz)
+    dof_acc[50:, 0] = np.sin(2.0 * np.pi * 12.0 * t[50:])  # high-freq second half (>6Hz)
+    traj = replace(traj, dof_vel=np.zeros_like(traj.dof_pos), dof_acc=dof_acc, com_pos=traj.root_pos.copy())
+
+    w1 = slice_robot_trajectory(traj, 0, 50)
+    w2 = slice_robot_trajectory(traj, 50, 100)
+    validate_robot_trajectory(w1)
+    validate_robot_trajectory(w2)
+    assert w1.dof_acc.shape == (50, 21) and w1.com_pos.shape == (50, 3)
+    m1 = compute_trajectory_metrics(w1)
+    m2 = compute_trajectory_metrics(w2)
+    assert m1["acc_power_above_6hz_ratio"] < 0.1
+    assert m2["acc_power_above_6hz_ratio"] > 0.8
+
+    # 2) Post-fall tail length must not change ANY survived RL quality metric (incl. action_da & torque_sat)
+    robot_cfg = load_robot_config("config/robots/roban_s17/robot_roban_s17.yaml")
+    ctrl_cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    _write_meta(tmp_path, ctrl_cfg)
+
+    class _AlternatingActionSession:
+        def __init__(self):
+            self.step = 0
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="obs")]
+
+        def get_outputs(self):
+            return [SimpleNamespace(name="action")]
+
+        def run(self, output_names, feed_dict):
+            # Force large alternating actions that trigger fall and vary action_da after fall
+            val = 12.0 if (self.step % 2 == 0) else -12.0
+            self.step += 1
+            return [np.full((1, 21), val, dtype=np.float32)]
+
+    # Use a low tilt threshold so the robot deterministically falls early within 60 frames
+    strict_cfg = replace(ctrl_cfg, fall_max_roll_pitch_rad=0.05)
+    long_traj = _standing_traj(t_len=80, fps=50.0)
+    short_traj = slice_robot_trajectory(long_traj, 0, 45)
+
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _AlternatingActionSession())
+    ctrl_long = RLMotionTrackingController.from_checkpoint(tmp_path / "policy.onnx", strict_cfg)
+    res_long, stats_long = _rollout_eval(ctrl_long, strict_cfg, robot_cfg, long_traj)
+
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _AlternatingActionSession())
+    ctrl_short = RLMotionTrackingController.from_checkpoint(tmp_path / "policy.onnx", strict_cfg)
+    res_short, stats_short = _rollout_eval(ctrl_short, strict_cfg, robot_cfg, short_traj)
+
+    assert res_long.fell_at_step is not None and res_long.fell_at_step < 40
+    assert res_long.survived_steps == res_short.survived_steps
+    for key in (
+        "survived_s",
+        "joint_rmse_rad",
+        "upper_body_rmse_rad",
+        "leg_rmse_rad",
+        "root_pos_err_m",
+        "rms_jerk_rad_s3",
+        "acc_power_above_6hz_ratio",
+        "action_da_rms",
+        "torque_saturation_rate",
+        "mean_foot_slip_per_step_m",
+    ):
+        assert stats_long[key] == pytest.approx(stats_short[key]), f"Post-fall contamination in {key}"
+
+

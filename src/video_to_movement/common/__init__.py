@@ -15,6 +15,7 @@ from .trajectory_io import (
     load_trajectory_pkl,
     save_robot_trajectory,
     save_trajectory_pkl,
+    slice_robot_trajectory,
     validate_robot_trajectory,
 )
 
@@ -38,6 +39,7 @@ __all__ = [
     "save_human_motion",
     "save_robot_trajectory",
     "save_trajectory_pkl",
+    "slice_robot_trajectory",
     "validate_human_motion",
     "validate_robot_trajectory",
 ]

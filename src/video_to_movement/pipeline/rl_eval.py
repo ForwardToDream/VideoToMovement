@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -18,29 +17,17 @@ from video_to_movement.common import (
     load_robot_config,
     load_robot_trajectory,
     save_robot_trajectory,
+    slice_robot_trajectory,
 )
 from video_to_movement.control import RLMotionTrackingController, load_control_config
 from video_to_movement.evaluation import (
     compute_motion_fidelity,
-    compute_tracking_and_stability_metrics,
-    compute_trajectory_metrics,
+    compute_rl_execution_metrics,
 )
 from video_to_movement.simulation import run_physics_rollout
 
 DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
 DEFAULT_CONTROL_CONFIG = Path("config/robots/roban_s17/control_roban_s17.yaml")
-
-
-def _slice_traj(traj: RobotTrajectoryData, start: int, length: int) -> RobotTrajectoryData:
-    end = start + length
-    return replace(
-        traj,
-        root_pos=traj.root_pos[start:end],
-        root_rot=traj.root_rot[start:end],
-        dof_pos=traj.dof_pos[start:end],
-        dof_vel=traj.dof_vel[start:end] if traj.dof_vel is not None else None,
-        foot_contact=traj.foot_contact[start:end] if traj.foot_contact is not None else None,
-    )
 
 
 def _mean_finite(values: Sequence[float | None]) -> float | None:
@@ -97,98 +84,39 @@ def _rollout_eval(
         init_qvel_from_traj=True,
         foot_bodies=foot_bodies,
     )
-    survived_s = (
-        (res.survived_steps - 1) / traj.fps
-        if res.fell_at_step is not None
-        else (res.total_steps - 1) / traj.fps
-    )
-    n_ok = min(max(int(res.survived_steps), 0), len(traj.dof_pos), len(res.sim_dof_pos))
-    upper_idx = [
-        i
-        for i, j in enumerate(robot_cfg.joints)
-        if j.get("group") in {"waist", "left_arm", "right_arm"}
-    ]
-    leg_idx = [
-        i
-        for i, j in enumerate(robot_cfg.joints)
-        if j.get("group") in {"left_leg", "right_leg"}
-    ]
-    metrics = compute_tracking_and_stability_metrics(
+    metrics = compute_rl_execution_metrics(
         ref_traj=traj,
         sim_root_pos=res.sim_root_pos,
+        sim_root_rot_xyzw=res.sim_root_rot_xyzw,
         sim_dof_pos=res.sim_dof_pos,
+        sim_dof_vel=res.sim_dof_vel,
         sim_com_pos=res.sim_com_pos,
         foot_pos_l=res.foot_pos_l,
         foot_pos_r=res.foot_pos_r,
         torque_saturation_rate=res.torque_saturation_rate,
         survived_steps=res.survived_steps,
         total_steps=res.total_steps,
+        fell_at_step=res.fell_at_step,
+        joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
+        actions=actions,
     )
-
-    if n_ok > 0:
-        q_err = res.sim_dof_pos[:n_ok] - traj.dof_pos[:n_ok]
-        root_err = np.linalg.norm(res.sim_root_pos[:n_ok] - traj.root_pos[:n_ok], axis=-1)
-        joint_rmse: float | None = float(np.sqrt(np.mean(q_err**2)))
-        upper_rmse: float | None = (
-            float(np.sqrt(np.mean(q_err[:, upper_idx] ** 2))) if upper_idx else joint_rmse
-        )
-        leg_rmse: float | None = (
-            float(np.sqrt(np.mean(q_err[:, leg_idx] ** 2))) if leg_idx else joint_rmse
-        )
-        root_pos_err: float | None = float(np.mean(root_err))
-        exec_traj = RobotTrajectoryData(
-            robot_name=ctrl_cfg.robot,
-            fps=float(res.fps),
-            root_pos=res.sim_root_pos[:n_ok],
-            root_rot=res.sim_root_rot_xyzw[:n_ok],
-            dof_pos=res.sim_dof_pos[:n_ok],
-            joint_names=list(traj.joint_names),
-            quat_order="xyzw",
-            dof_vel=res.sim_dof_vel[:n_ok],
-        )
-        smooth = compute_trajectory_metrics(exec_traj)
-        ref_smooth = compute_trajectory_metrics(_slice_traj(traj, 0, n_ok))
-        rms_jerk: float | None = float(smooth["rms_jerk_rad_s3"])
-        ref_rms_jerk: float | None = float(ref_smooth["rms_jerk_rad_s3"])
-        acc_gt6: float | None = float(smooth["acc_power_above_6hz_ratio"])
-        ref_acc_gt6: float | None = float(ref_smooth["acc_power_above_6hz_ratio"])
-    else:
-        joint_rmse = upper_rmse = leg_rmse = root_pos_err = None
-        rms_jerk = ref_rms_jerk = acc_gt6 = ref_acc_gt6 = None
-
-    act_arr = np.asarray(actions, dtype=np.float64)
-    action_da_rms = (
-        float(np.sqrt(np.mean(np.diff(act_arr, axis=0) ** 2)))
-        if len(act_arr) >= 2
-        else 0.0
-    )
-
-    dt = 1.0 / float(res.fps)
-    if n_ok >= 4:
-        jerk = np.diff(res.sim_dof_pos[:n_ok], n=3, axis=0) / (dt**3)
-        leg_jerk = float(np.sqrt(np.mean(jerk[:, leg_idx] ** 2))) if leg_idx else 0.0
-        upper_jerk = float(np.sqrt(np.mean(jerk[:, upper_idx] ** 2))) if upper_idx else 0.0
-    else:
-        leg_jerk, upper_jerk = 0.0, 0.0
-
-    slip_val = metrics.get("mean_foot_slip_per_step_m")
     return res, {
-        "survived_s": float(max(survived_s, 0.0)),
-        "completed": res.fell_at_step is None,
+        "survived_s": metrics["survived_s"],
+        "completed": metrics["completed"],
         "episode_survival_ratio": float(metrics["episode_survival_ratio"]),
-        "joint_rmse_rad": joint_rmse,
-        "upper_body_rmse_rad": upper_rmse,
-        "leg_rmse_rad": leg_rmse,
-        "root_pos_err_m": root_pos_err,
-        "rms_jerk_rad_s3": rms_jerk,
-        "ref_rms_jerk_rad_s3": ref_rms_jerk,
-        "leg_rms_jerk_rad_s3": leg_jerk,
-        "upper_rms_jerk_rad_s3": upper_jerk,
-        "acc_power_above_6hz_ratio": acc_gt6,
-        "ref_acc_power_above_6hz_ratio": ref_acc_gt6,
-        "action_da_rms": action_da_rms,
-        "mean_foot_slip_per_step_m": float(slip_val) if slip_val is not None else None,
-        "torque_saturation_rate": float(res.torque_saturation_rate),
+        "joint_rmse_rad": metrics["dof_tracking_rmse_rad"],
+        "upper_body_rmse_rad": metrics["upper_body_dof_rmse_rad"],
+        "leg_rmse_rad": metrics["leg_dof_rmse_rad"],
+        "root_pos_err_m": metrics["root_pos_err_m"],
+        "rms_jerk_rad_s3": metrics["rms_jerk_rad_s3"],
+        "ref_rms_jerk_rad_s3": metrics["ref_rms_jerk_rad_s3"],
+        "leg_rms_jerk_rad_s3": metrics["leg_rms_jerk_rad_s3"],
+        "upper_rms_jerk_rad_s3": metrics["upper_rms_jerk_rad_s3"],
+        "acc_power_above_6hz_ratio": metrics["acc_power_above_6hz_ratio"],
+        "ref_acc_power_above_6hz_ratio": metrics["ref_acc_power_above_6hz_ratio"],
+        "action_da_rms": metrics["action_da_rms"],
+        "mean_foot_slip_per_step_m": metrics["mean_foot_slip_per_step_m"],
+        "torque_saturation_rate": float(metrics["torque_saturation_rate"]),
     }
 
 
@@ -217,9 +145,10 @@ def _evaluate_clip_full(
     )
     save_robot_trajectory(executed, out_clip / "rl_executed.npz")
     vision_path = clip_dir / "vision/motion.npz"
-    if vision_path.is_file():
+    if vision_path.is_file() and res.survived_steps > 0:
         human = load_human_motion(vision_path)
-        fid = compute_motion_fidelity(human, None, executed, robot_cfg_path)
+        executed_survived = slice_robot_trajectory(executed, 0, int(res.survived_steps))
+        fid = compute_motion_fidelity(human, None, executed_survived, robot_cfg_path)
         if fid.get("status") == "measured":
             opt = fid["optimized"]
             fl = ((opt.get("left") or {}).get("forearm_direction_error_deg") or {}).get("mean")
@@ -260,7 +189,7 @@ def evaluate_rl_run_cpu(
         t_len = len(traj.root_pos)
         win_steps = min(round(window_s * traj.fps), t_len - 1)
         for start in np.unique(np.linspace(0, t_len - 1 - win_steps, windows_per_clip, dtype=int)):
-            sub = _slice_traj(traj, int(start), win_steps + 1)
+            sub = slice_robot_trajectory(traj, int(start), int(start) + win_steps + 1)
             _, stats = _rollout_eval(ctrl, ctrl_cfg, robot_cfg, sub)
             windows.append({"clip": row["clip"], "start": int(start), **stats})
         if full_clips:

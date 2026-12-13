@@ -21,6 +21,7 @@ from video_to_movement.common import (
     load_robot_config,
     save_robot_trajectory,
     save_trajectory_pkl,
+    slice_robot_trajectory,
 )
 from video_to_movement.control import (
     JointPDController,
@@ -29,6 +30,7 @@ from video_to_movement.control import (
 )
 from video_to_movement.evaluation import (
     compute_motion_fidelity,
+    compute_rl_execution_metrics,
     compute_tracking_and_stability_metrics,
     compute_trajectory_metrics,
     compute_vision_metrics,
@@ -317,6 +319,7 @@ def _build_rl_execution_summary(
     optimized_traj: RobotTrajectoryData,
     rl_sim,
     rl_ctrl: RLMotionTrackingController,
+    rl_actions: list[np.ndarray],
     ctrl_cfg,
     robot_cfg,
     limits,
@@ -324,72 +327,43 @@ def _build_rl_execution_summary(
     resolved_rl_policy: Path,
     human_rl_fid: dict[str, Any] | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Compute RL tracking, smoothness, and quality verdict over survived frames."""
-    rl_metrics = compute_tracking_and_stability_metrics(
+    """Compute RL tracking, smoothness, and quality verdict via unified evaluation metrics."""
+    rl_metrics = compute_rl_execution_metrics(
         ref_traj=optimized_traj,
         sim_root_pos=rl_sim.sim_root_pos,
+        sim_root_rot_xyzw=rl_sim.sim_root_rot_xyzw,
         sim_dof_pos=rl_sim.sim_dof_pos,
+        sim_dof_vel=rl_sim.sim_dof_vel,
         sim_com_pos=rl_sim.sim_com_pos,
         foot_pos_l=rl_sim.foot_pos_l,
         foot_pos_r=rl_sim.foot_pos_r,
         torque_saturation_rate=rl_sim.torque_saturation_rate,
         survived_steps=rl_sim.survived_steps,
         total_steps=rl_sim.total_steps,
+        fell_at_step=rl_sim.fell_at_step,
+        joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
+        actions=rl_actions,
+        pos_min=limits.pos_min,
+        pos_max=limits.pos_max,
+        vel_max=limits.vel_max,
+        acc_max=limits.acc_max,
     )
-    n_ok = min(max(int(rl_sim.survived_steps), 0), len(optimized_traj.dof_pos), len(rl_sim.sim_dof_pos))
-    if n_ok > 0:
-        survived_traj = RobotTrajectoryData(
-            robot_name=ctrl_cfg.robot,
-            fps=float(rl_sim.fps),
-            root_pos=rl_sim.sim_root_pos[:n_ok],
-            root_rot=rl_sim.sim_root_rot_xyzw[:n_ok],
-            dof_pos=rl_sim.sim_dof_pos[:n_ok],
-            joint_names=list(optimized_traj.joint_names),
-            quat_order="xyzw",
-            dof_vel=rl_sim.sim_dof_vel[:n_ok],
-        )
-        rl_traj_metrics = compute_trajectory_metrics(
-            survived_traj,
-            pos_min=limits.pos_min,
-            pos_max=limits.pos_max,
-            vel_max=limits.vel_max,
-            acc_max=limits.acc_max,
-        )
-        rms_jerk: float | None = float(rl_traj_metrics["rms_jerk_rad_s3"])
-        acc_gt6: float | None = float(rl_traj_metrics["acc_power_above_6hz_ratio"])
-    else:
-        rms_jerk = None
-        acc_gt6 = None
-
-    upper_idx = [
-        i
-        for i, j in enumerate(robot_cfg.joints)
-        if j.get("group") in {"waist", "left_arm", "right_arm"}
-    ]
     dof_rmse = rl_metrics["dof_tracking_rmse_rad"]
-    upper_rmse: float | None = (
-        float(
-            np.sqrt(
-                np.mean(
-                    (rl_sim.sim_dof_pos[:n_ok, upper_idx] - optimized_traj.dof_pos[:n_ok, upper_idx])
-                    ** 2
-                )
-            )
-        )
-        if upper_idx and n_ok > 0
-        else (float(dof_rmse) if dof_rmse is not None else None)
-    )
+    upper_rmse = rl_metrics["upper_body_dof_rmse_rad"]
+    rms_jerk = rl_metrics["rms_jerk_rad_s3"]
+    acc_gt6 = rl_metrics["acc_power_above_6hz_ratio"]
+    slip_val = rl_metrics.get("mean_foot_slip_per_step_m")
+
     eq = ctrl_cfg.rl_tracker.execution_quality
     quality_violations: list[str] = []
     if dof_rmse is not None and float(dof_rmse) > eq.max_dof_tracking_rmse_rad:
         quality_violations.append("dof_tracking_rmse_rad")
-    if upper_rmse is not None and upper_rmse > eq.max_upper_body_rmse_rad:
+    if upper_rmse is not None and float(upper_rmse) > eq.max_upper_body_rmse_rad:
         quality_violations.append("upper_body_dof_rmse_rad")
-    if rms_jerk is not None and rms_jerk > eq.max_rms_jerk_rad_s3:
+    if rms_jerk is not None and float(rms_jerk) > eq.max_rms_jerk_rad_s3:
         quality_violations.append("rms_jerk_rad_s3")
-    if acc_gt6 is not None and acc_gt6 > eq.max_acc_power_above_6hz_ratio:
+    if acc_gt6 is not None and float(acc_gt6) > eq.max_acc_power_above_6hz_ratio:
         quality_violations.append("acc_power_above_6hz_ratio")
-    slip_val = rl_metrics.get("mean_foot_slip_per_step_m")
     if slip_val is not None and float(slip_val) > eq.max_foot_slip_per_step_m:
         quality_violations.append("mean_foot_slip_per_step_m")
     if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
@@ -402,10 +376,6 @@ def _build_rl_execution_summary(
     )
     rl_metrics_report: dict[str, Any] = {
         **rl_metrics,
-        "upper_body_dof_rmse_rad": upper_rmse,
-        "rms_jerk_rad_s3": rms_jerk,
-        "acc_power_above_6hz_ratio": acc_gt6,
-        "fell_at_step": rl_sim.fell_at_step,
         "sim_dt_s": ctrl_cfg.sim_dt,
         "control_dt_s": ctrl_cfg.control_dt,
         "policy_dt_s": policy_dt,
@@ -426,6 +396,7 @@ def _build_rl_execution_summary(
         "upper_body_dof_rmse_rad": upper_rmse,
         "rms_jerk_rad_s3": rms_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
+        "action_da_rms": rl_metrics["action_da_rms"],
         "mean_foot_slip_per_step_m": slip_val,
         "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
         "quality_violations": quality_violations,
@@ -543,15 +514,25 @@ def _run_stages(
             shutil.copyfile(kin_sim.preview_image_path, dst_prev)
             kin_sim.preview_image_path = dst_prev
 
+        rl_actions: list[np.ndarray] = []
         if resolved_rl_policy is not None:
             rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
             rl_ctrl.reset(optimized_traj)
             policy_dt = 1.0 / rl_ctrl.control_freq_hz
             rl_out_dir = tmp_render_dir if render_video else sim_dir
+
+            def _rl_state_ctrl(qpos, qvel, frame_idx, update_policy=True):
+                tau, sat = rl_ctrl.compute_torques_from_state(
+                    qpos, qvel, frame_idx, update_policy=update_policy
+                )
+                if update_policy:
+                    rl_actions.append(rl_ctrl.last_action)
+                return tau, sat
+
             rl_sim = run_physics_rollout(
                 traj=optimized_traj,
                 mjcf_xml=ctrl_cfg.mjcf_xml,
-                state_ctrl_fn=rl_ctrl.compute_torques_from_state,
+                state_ctrl_fn=_rl_state_ctrl,
                 sim_dt=ctrl_cfg.sim_dt,
                 control_dt=ctrl_cfg.control_dt,
                 policy_dt=policy_dt,
@@ -597,24 +578,40 @@ def _run_stages(
                 out_path=sim_dir / "comparison.mp4",
             )
 
-    # 5. Quantitative evaluation (single MuJoCo model load for all fidelity stages)
+    # 5. Quantitative evaluation (only evaluate RL fidelity over survived frames)
+    rl_survived_full = (
+        rl_exec_traj is not None
+        and rl_sim is not None
+        and rl_sim.survived_steps >= len(rl_exec_traj.dof_pos)
+    )
     fidelity_all = compute_motion_fidelity(
         human_motion,
         retargeted_traj,
         optimized_traj,
         cfgs["robot"],
-        extra={"rl_executed": rl_exec_traj} if rl_exec_traj is not None else None,
+        extra={"rl_executed": rl_exec_traj} if rl_survived_full else None,
     )
-    human_rl_fid = (
-        fidelity_all.pop("rl_executed", None)
-        if fidelity_all.get("status") == "measured"
-        else None
-    )
+    if rl_survived_full:
+        human_rl_fid = (
+            fidelity_all.pop("rl_executed", None)
+            if fidelity_all.get("status") == "measured"
+            else None
+        )
+    elif rl_exec_traj is not None and rl_sim is not None and rl_sim.survived_steps > 0:
+        rl_surv_traj = slice_robot_trajectory(rl_exec_traj, 0, int(rl_sim.survived_steps))
+        rl_fid_only = compute_motion_fidelity(human_motion, None, rl_surv_traj, cfgs["robot"])
+        human_rl_fid = (
+            rl_fid_only["optimized"] if rl_fid_only.get("status") == "measured" else None
+        )
+    else:
+        human_rl_fid = None
+
     if rl_sim is not None and rl_ctrl is not None and resolved_rl_policy is not None:
         rl_metrics_report, physical_execution = _build_rl_execution_summary(
             optimized_traj=optimized_traj,
             rl_sim=rl_sim,
             rl_ctrl=rl_ctrl,
+            rl_actions=rl_actions,
             ctrl_cfg=ctrl_cfg,
             robot_cfg=robot_cfg,
             limits=limits,

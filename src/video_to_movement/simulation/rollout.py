@@ -399,6 +399,8 @@ def run_physics_rollout(
         for t in range(t_len - 1):
             q_des = traj.dof_pos[t + 1]
             qd_des = qd_ref[t + 1]
+            interval_sat = 0
+            interval_ctrl = 0
             # Schedule against cumulative time so noninteger periods do not drift.
             frame_end_step = round((t + 1) * sim_steps_per_ref)
             while physics_step < frame_end_step:
@@ -423,14 +425,18 @@ def run_physics_rollout(
                             qd_des,
                         )
                     data.ctrl[:] = ctrl
-                    sat_count += int(np.sum(sat))
-                    total_ctrl_elements += int(sat.size)
+                    interval_sat += int(np.sum(sat))
+                    interval_ctrl += int(sat.size)
                     control_updates += 1
                     next_control_step = round(control_updates * sim_steps_per_control)
                 mj.mj_step(model, data)
                 physics_step += 1
 
             _record_frame(t + 1)
+            # Only accumulate torque saturation over survived intervals (exclude post-fall steps).
+            if fell_at_step is None:
+                sat_count += interval_sat
+                total_ctrl_elements += interval_ctrl
     finally:
         capture.close()
 

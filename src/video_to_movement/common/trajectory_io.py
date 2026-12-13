@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import pickle
 from pathlib import Path
@@ -58,6 +59,29 @@ def validate_robot_trajectory(traj: RobotTrajectoryData) -> None:
             raise ValueError(f"{opt_name} must have shape {expected}, got {arr.shape}")
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"Non-finite values in {opt_name}")
+
+
+def slice_robot_trajectory(
+    traj: RobotTrajectoryData,
+    start: int,
+    end: int | None = None,
+) -> RobotTrajectoryData:
+    """Slice every per-frame field of RobotTrajectoryData consistently."""
+    t_len = int(traj.root_pos.shape[0])
+    s = max(0, int(start))
+    e = t_len if end is None else min(t_len, int(end))
+    if e <= s:
+        raise ValueError(f"Empty trajectory slice [{start}:{end}] for length {t_len}")
+    return replace(
+        traj,
+        root_pos=traj.root_pos[s:e],
+        root_rot=traj.root_rot[s:e],
+        dof_pos=traj.dof_pos[s:e],
+        dof_vel=traj.dof_vel[s:e] if traj.dof_vel is not None else None,
+        dof_acc=traj.dof_acc[s:e] if traj.dof_acc is not None else None,
+        foot_contact=traj.foot_contact[s:e] if traj.foot_contact is not None else None,
+        com_pos=traj.com_pos[s:e] if traj.com_pos is not None else None,
+    )
 
 
 def save_trajectory_pkl(traj: RobotTrajectoryData, path: str | Path) -> Path:
