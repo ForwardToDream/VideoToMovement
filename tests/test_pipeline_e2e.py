@@ -313,3 +313,22 @@ def test_evaluation_edge_cases_survival_slicing_and_pooled_foot_slip():
     )
     assert res0["dof_tracking_rmse_rad"] is None
     assert res0["root_tracking_rmse_m"] is None
+
+
+def test_simulation_edge_cases_one_frame_and_missing_foot_body(tmp_path):
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    one = _standing_traj(t_len=1, fps=50.0)
+    kin = run_kinematic_playback(
+        one, cfg.mjcf_xml, output_dir=tmp_path, render_preview=False, render_video=True, transcode_h264=False
+    )
+    assert kin.survived_steps == 1
+    assert kin.sim_dof_vel.shape == (1, 21)
+    assert kin.video_path is not None and kin.video_path.is_file()
+
+    with pytest.raises(ValueError, match="Foot body names"):
+        run_kinematic_playback(
+            one, cfg.mjcf_xml, render_preview=False, foot_bodies=("nonexistent_l", "nonexistent_r")
+        )

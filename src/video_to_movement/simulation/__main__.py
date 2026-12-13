@@ -8,12 +8,8 @@ from typing import Optional
 
 from video_to_movement.common import load_human_motion, load_robot_config, load_trajectory_pkl
 
-from .mujoco_sim import (
-    launch_interactive_viewer,
-    render_side_by_side_comparison,
-    render_three_panel_comparison,
-    run_kinematic_playback,
-)
+from .rollout import launch_interactive_viewer, run_kinematic_playback
+from .video import render_side_by_side_comparison, render_three_panel_comparison
 
 DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
 
