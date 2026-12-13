@@ -130,11 +130,36 @@ def test_physics_and_control_clocks_track_30hz_reference(control_dt, expected_up
         return np.zeros(21), np.zeros(21, dtype=bool)
 
     result = run_physics_rollout(
-        _standing_traj(t_len=30, fps=30.0), cfg.mjcf_xml, control,
+        _standing_traj(t_len=31, fps=30.0), cfg.mjcf_xml, control,
         sim_dt=0.002, control_dt=control_dt, render_preview=False,
     )
-    assert result.total_steps == 30
+    assert result.total_steps == 31
     assert updates == expected_updates
+
+
+def test_physics_rollout_frame_zero_records_initial_state_without_one_frame_lead():
+    """With 1.0 m/s initial horizontal velocity in free flight, sim[k] must align with ref[k]."""
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    t_len, fps = 5, 50.0
+    traj = _standing_traj(t_len=t_len, fps=fps)
+    # Place robot high in the air with 1.0 m/s constant +X velocity (no ground contact)
+    traj.root_pos[:, 0] = np.arange(t_len, dtype=np.float64) / fps
+    traj.root_pos[:, 2] = 2.0
+
+    res = run_physics_rollout(
+        traj,
+        cfg.mjcf_xml,
+        compute_ctrl_fn=lambda *a: (np.zeros(21), np.zeros(21, dtype=bool)),
+        sim_dt=0.002,
+        control_dt=0.002,
+        render_preview=False,
+        init_qvel_from_traj=True,
+    )
+    np.testing.assert_allclose(res.sim_root_pos[0], traj.root_pos[0], atol=1e-9)
+    np.testing.assert_allclose(res.sim_root_pos[:, 0], traj.root_pos[:, 0], atol=1e-3)
 
 
 @pytest.mark.parametrize("contacts", [None, np.zeros((3, 2))])

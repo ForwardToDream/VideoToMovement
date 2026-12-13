@@ -197,6 +197,8 @@ def run_kinematic_playback(
     l_foot_bid, r_foot_bid = _resolve_foot_body_ids(model, foot_bodies)
 
     t_len = traj.root_pos.shape[0]
+    if t_len < 1:
+        raise ValueError("Trajectory must have at least one frame")
     n_dof = traj.dof_pos.shape[1]
     com_pos = np.zeros((t_len, 3), dtype=np.float64)
     foot_l = np.zeros((t_len, 3), dtype=np.float64)
@@ -310,6 +312,8 @@ def run_physics_rollout(
     l_foot_bid, r_foot_bid = _resolve_foot_body_ids(model, foot_bodies)
 
     t_len = traj.root_pos.shape[0]
+    if t_len < 1:
+        raise ValueError("Trajectory must have at least one frame")
     n_dof = traj.dof_pos.shape[1]
     ref_dt = 1.0 / float(traj.fps)
     sim_steps_per_ref = ref_dt / sim_dt
@@ -371,10 +375,30 @@ def run_physics_rollout(
     policy_updates = 0
     next_policy_step = 0
 
+    def _record_frame(frame_idx: int) -> None:
+        nonlocal fell_at_step, survived_steps
+        sim_root_pos[frame_idx] = data.qpos[:3].copy()
+        sim_root_rot[frame_idx] = data.qpos[[4, 5, 6, 3]].copy()
+        sim_dof_pos[frame_idx] = data.qpos[7 : 7 + n_dof].copy()
+        sim_dof_vel[frame_idx] = data.qvel[6 : 6 + n_dof].copy()
+        sim_com_pos[frame_idx] = data.subtree_com[0].copy()
+        foot_l[frame_idx] = data.xpos[l_foot_bid].copy()
+        foot_r[frame_idx] = data.xpos[r_foot_bid].copy()
+
+        tilt = _base_tilt_rad(data.qpos[3:7])
+        if fell_at_step is None:
+            if data.qpos[2] < fall_min_base_height_m or tilt > fall_max_roll_pitch_rad:
+                fell_at_step = frame_idx
+            else:
+                survived_steps += 1
+        capture.capture(data, frame_idx, data.qpos[:2])
+
     try:
-        for t in range(t_len):
-            q_des = traj.dof_pos[t]
-            qd_des = qd_ref[t]
+        # Frame 0 records the exact initial state at t=0 before stepping [0, dt_ref].
+        _record_frame(0)
+        for t in range(t_len - 1):
+            q_des = traj.dof_pos[t + 1]
+            qd_des = qd_ref[t + 1]
             # Schedule against cumulative time so noninteger periods do not drift.
             frame_end_step = round((t + 1) * sim_steps_per_ref)
             while physics_step < frame_end_step:
@@ -406,22 +430,7 @@ def run_physics_rollout(
                 mj.mj_step(model, data)
                 physics_step += 1
 
-            sim_root_pos[t] = data.qpos[:3].copy()
-            sim_root_rot[t] = data.qpos[[4, 5, 6, 3]].copy()
-            sim_dof_pos[t] = data.qpos[7 : 7 + n_dof].copy()
-            sim_dof_vel[t] = data.qvel[6 : 6 + n_dof].copy()
-            sim_com_pos[t] = data.subtree_com[0].copy()
-            foot_l[t] = data.xpos[l_foot_bid].copy()
-            foot_r[t] = data.xpos[r_foot_bid].copy()
-
-            tilt = _base_tilt_rad(data.qpos[3:7])
-            if fell_at_step is None:
-                if data.qpos[2] < fall_min_base_height_m or tilt > fall_max_roll_pitch_rad:
-                    fell_at_step = t
-                else:
-                    survived_steps += 1
-
-            capture.capture(data, t, data.qpos[:2])
+            _record_frame(t + 1)
     finally:
         capture.close()
 

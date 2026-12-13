@@ -194,9 +194,9 @@ def test_run_physics_rollout_stateful_policy_and_pd_clocks(tmp_path, monkeypatch
     )
     assert res.mode == "physics_rl"
     assert res.total_steps == 15
-    assert policy_ticks == 15
-    assert pd_ticks == 150
-    assert len(recorder.calls) == 15
+    assert policy_ticks == 14
+    assert pd_ticks == 140
+    assert len(recorder.calls) == 14
     assert (tmp_path / "sim_physics_rl_preview.jpg").is_file()
 
 
