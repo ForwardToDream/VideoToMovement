@@ -689,3 +689,56 @@ def test_rl_training_archive_is_self_contained_and_reproducible(tmp_path, monkey
     assert len(res["full"]) == 1 and res["full"][0]["clip"] == "clip_a"
 
 
+def test_failed_fall_does_not_export_physical_motion_and_reports_limit_violations(tmp_path, monkeypatch):
+    import onnxruntime as ort
+    from video_to_movement.common import HumanMotionData, load_robot_trajectory, save_human_motion
+    from video_to_movement.pipeline import runner
+
+    motion = HumanMotionData(
+        fps=50.0,
+        model_type="smpl",
+        root_transl=np.tile([0.0, 0.0, 0.9], (10, 1)).astype(np.float32),
+        global_orient=np.zeros((10, 3), dtype=np.float32),
+        body_pose=np.zeros((10, 63), dtype=np.float32),
+        foot_contact=np.ones((10, 2), dtype=np.float32),
+        keypoints_3d=np.zeros((10, 24, 3), dtype=np.float32),
+        metadata={"backend": "sam3dbody"},
+    )
+    m_path = save_human_motion(motion, tmp_path / "clip" / "motion.npz")
+    # Drop root_pos z=0.20 so frame 0 immediately triggers a fall (< 0.45 m)
+    traj = _standing_traj(t_len=10, fps=50.0)
+    traj.root_pos[:, 2] = 0.20
+    traj.metadata["physical_feasibility"] = {"status": "passed", "violations": [], "unchecked": []}
+
+    monkeypatch.setattr(runner, "retarget_human_motion", lambda **kw: traj)
+    monkeypatch.setattr(runner, "optimize_trajectory", lambda **kw: traj)
+
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    _write_meta(ckpt_dir, cfg)
+    monkeypatch.setattr(ort, "InferenceSession", lambda *a, **kw: _RecordingOrtSession(0.0))
+
+    rep = runner.run_pipeline(
+        motion_path=m_path,
+        runs_dir=tmp_path / "runs",
+        experiment="rl_fall_gate",
+        render_video=False,
+        rl_policy=ckpt_dir / "policy.onnx",
+    )
+    run_dir = Path(rep["run_dir"])
+    assert rep["physical_execution"]["status"] == "failed_fall"
+    assert rep["physical_execution"]["fell"] is True
+    assert "acc_limit_violation_rate" in rep["physical_execution"]
+    assert rep["outputs"]["final_motion_npz"] is None
+    assert rep["outputs"]["final_motion_pkl"] is None
+    assert not (run_dir / "simulation" / "physical_motion.npz").exists()
+    raw_rel = rep["outputs"]["rl_rollout_raw_npz"]
+    assert raw_rel is not None and (run_dir / raw_rel).is_file()
+    raw_loaded = load_robot_trajectory(run_dir / raw_rel)
+    assert raw_loaded.metadata["physical_execution"]["status"] == "failed_fall"
+
+

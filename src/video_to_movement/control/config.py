@@ -22,6 +22,9 @@ class ExecutionQualityThresholds:
     max_acc_power_above_6hz_ratio: float = 0.30
     max_foot_slip_per_step_m: float = 0.025
     max_torque_saturation_rate: float = 0.05
+    max_joint_limit_violation_rate: float = 0.0
+    max_vel_limit_violation_rate: float = 0.0
+    max_acc_limit_violation_rate: float = 0.01
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,9 @@ def load_control_config(
         max_acc_power_above_6hz_ratio=float(eq.get("max_acc_power_above_6hz_ratio", 0.30)),
         max_foot_slip_per_step_m=float(eq.get("max_foot_slip_per_step_m", 0.025)),
         max_torque_saturation_rate=float(eq.get("max_torque_saturation_rate", 0.05)),
+        max_joint_limit_violation_rate=float(eq.get("max_joint_limit_violation_rate", 0.0)),
+        max_vel_limit_violation_rate=float(eq.get("max_vel_limit_violation_rate", 0.0)),
+        max_acc_limit_violation_rate=float(eq.get("max_acc_limit_violation_rate", 0.01)),
     )
     rl_tracker = RLTrackerConfig(
         backend=str(rl.get("backend", "supermimic_gencoord")),

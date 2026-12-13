@@ -87,6 +87,18 @@ def _rollout_eval(
         init_qvel_from_traj=True,
         foot_bodies=foot_bodies,
     )
+    pos_min = np.array([j["pos_limit_rad"][0] for j in robot_cfg.joints], dtype=np.float64)
+    pos_max = np.array([j["pos_limit_rad"][1] for j in robot_cfg.joints], dtype=np.float64)
+    vel_max = (
+        np.array([j["vel_limit_rad_s"] for j in robot_cfg.joints], dtype=np.float64)
+        if all("vel_limit_rad_s" in j for j in robot_cfg.joints)
+        else None
+    )
+    acc_max = (
+        np.array([j["acc_limit_rad_s2"] for j in robot_cfg.joints], dtype=np.float64)
+        if all("acc_limit_rad_s2" in j for j in robot_cfg.joints)
+        else None
+    )
     metrics = compute_rl_execution_metrics(
         ref_traj=traj,
         sim_root_pos=res.sim_root_pos,
@@ -103,6 +115,10 @@ def _rollout_eval(
         joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
         sim_foot_contact=res.sim_foot_contact,
         actions=actions,
+        pos_min=pos_min,
+        pos_max=pos_max,
+        vel_max=vel_max,
+        acc_max=acc_max,
     )
     return res, {
         "survived_s": metrics["survived_s"],
@@ -123,6 +139,9 @@ def _rollout_eval(
         "foot_contact_source": metrics["foot_contact_source"],
         "foot_contact_agreement_rate": metrics["foot_contact_agreement_rate"],
         "torque_saturation_rate": float(metrics["torque_saturation_rate"]),
+        "joint_limit_violation_rate": metrics["joint_limit_violation_rate"],
+        "vel_limit_violation_rate": metrics["vel_limit_violation_rate"],
+        "acc_limit_violation_rate": metrics["acc_limit_violation_rate"],
     }
 
 

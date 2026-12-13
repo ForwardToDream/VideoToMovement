@@ -287,6 +287,17 @@ def compute_rl_execution_metrics(
         ref_rms_jerk: float | None = float(ref_smooth["rms_jerk_rad_s3"])
         acc_gt6: float | None = float(smooth["acc_power_above_6hz_ratio"])
         ref_acc_gt6: float | None = float(ref_smooth["acc_power_above_6hz_ratio"])
+        pos_viol: float | None = (
+            float(smooth["joint_limit_violation_rate"])
+            if (pos_min is not None and pos_max is not None)
+            else None
+        )
+        vel_viol: float | None = (
+            float(smooth["vel_limit_violation_rate"]) if vel_max is not None else None
+        )
+        acc_viol: float | None = (
+            float(smooth["acc_limit_violation_rate"]) if acc_max is not None else None
+        )
         dt = 1.0 / fps
         if n_ok >= 4:
             jerk = np.diff(sim_dof_pos[:n_ok], n=3, axis=0) / (dt**3)
@@ -297,6 +308,7 @@ def compute_rl_execution_metrics(
     else:
         upper_rmse = leg_rmse = root_pos_err = None
         rms_jerk = ref_rms_jerk = acc_gt6 = ref_acc_gt6 = None
+        pos_viol = vel_viol = acc_viol = None
         leg_jerk = upper_jerk = None
 
     action_da_rms: float | None = None
@@ -325,6 +337,9 @@ def compute_rl_execution_metrics(
         "upper_rms_jerk_rad_s3": upper_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
         "ref_acc_power_above_6hz_ratio": ref_acc_gt6,
+        "joint_limit_violation_rate": pos_viol,
+        "vel_limit_violation_rate": vel_viol,
+        "acc_limit_violation_rate": acc_viol,
         "action_da_rms": action_da_rms,
     }
 

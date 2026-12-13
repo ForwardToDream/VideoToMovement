@@ -410,6 +410,15 @@ def _build_rl_execution_summary(
         quality_violations.append("mean_foot_slip_per_step_m")
     if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
         quality_violations.append("torque_saturation_rate")
+    pos_viol = rl_metrics.get("joint_limit_violation_rate")
+    vel_viol = rl_metrics.get("vel_limit_violation_rate")
+    acc_viol = rl_metrics.get("acc_limit_violation_rate")
+    if pos_viol is not None and float(pos_viol) > eq.max_joint_limit_violation_rate:
+        quality_violations.append("joint_limit_violation_rate")
+    if vel_viol is not None and float(vel_viol) > eq.max_vel_limit_violation_rate:
+        quality_violations.append("vel_limit_violation_rate")
+    if acc_viol is not None and float(acc_viol) > eq.max_acc_limit_violation_rate:
+        quality_violations.append("acc_limit_violation_rate")
 
     exec_status = (
         "failed_fall"
@@ -443,6 +452,9 @@ def _build_rl_execution_summary(
         "foot_contact_source": rl_metrics["foot_contact_source"],
         "foot_contact_agreement_rate": rl_metrics["foot_contact_agreement_rate"],
         "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
+        "joint_limit_violation_rate": pos_viol,
+        "vel_limit_violation_rate": vel_viol,
+        "acc_limit_violation_rate": acc_viol,
         "quality_violations": quality_violations,
         "policy_checkpoint": str(resolved_rl_policy),
     }
@@ -519,6 +531,7 @@ def _run_stages(
     policy_dt = 0.0
     final_motion_npz: Path | None = None
     final_motion_pkl: Path | None = None
+    rl_rollout_raw_npz: Path | None = None
     comparison_video_path: Path | None = None
     rl_metrics_report: Dict[str, Any] | None = None
     physical_execution: Dict[str, Any] = {"controller": "none", "status": "skipped"}
@@ -610,8 +623,6 @@ def _run_stages(
                 foot_contact=rl_sim.sim_foot_contact,
                 metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
             )
-            final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
-            final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
 
         if render_video and kin_sim.video_path is not None:
             comparison_video_path = render_four_panel_comparison(
@@ -650,7 +661,7 @@ def _run_stages(
     else:
         human_rl_fid = None
 
-    if rl_sim is not None and rl_ctrl is not None and resolved_rl_policy is not None:
+    if rl_sim is not None and rl_ctrl is not None and resolved_rl_policy is not None and rl_exec_traj is not None:
         rl_metrics_report, physical_execution = _build_rl_execution_summary(
             optimized_traj=optimized_traj,
             rl_sim=rl_sim,
@@ -663,6 +674,15 @@ def _run_stages(
             resolved_rl_policy=resolved_rl_policy,
             human_rl_fid=human_rl_fid,
         )
+        rl_exec_traj.metadata["physical_execution"] = dict(physical_execution)
+        if rl_sim.fell_at_step is None:
+            final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
+            final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
+        else:
+            # Never export a fallen rollout as physical_motion; keep diagnostic rollout separately.
+            rl_rollout_raw_npz = save_robot_trajectory(
+                rl_exec_traj, sim_dir / "rl_rollout_failed.npz"
+            )
 
     vision_metrics = compute_vision_metrics(human_motion)
     retarget_metrics = compute_trajectory_metrics(
@@ -713,6 +733,7 @@ def _run_stages(
         "comparison_video": comparison_video_path,
         "final_motion_npz": final_motion_npz,
         "final_motion_pkl": final_motion_pkl,
+        "rl_rollout_raw_npz": rl_rollout_raw_npz,
     }
     missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]
     if missing_outputs:
