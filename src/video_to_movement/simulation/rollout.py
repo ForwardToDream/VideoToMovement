@@ -366,8 +366,11 @@ def run_physics_rollout(
     init_qvel_from_traj: bool = False,
     foot_bodies: Tuple[str, str] = ("leg_l6_link", "leg_r6_link"),
     transcode_h264: bool = True,
+    observe_joints: Callable[[np.ndarray, np.ndarray, float], None] | None = None,
 ) -> SimulationResult:
-    """Track trajectory samples with periodic PD or closed-loop whole-body RL control."""
+    """Track a reference. observe_joints receives borrowed (q, qd, dt) batches at physics rate,
+    including t=0 and only intervals ending in a survived frame.
+    """
     if compute_ctrl_fn is None and state_ctrl_fn is None:
         raise ValueError("Provide either compute_ctrl_fn or state_ctrl_fn")
     control_dt = sim_dt if control_dt is None else control_dt
@@ -394,6 +397,10 @@ def run_physics_rollout(
     n_dof = traj.dof_pos.shape[1]
     ref_dt = 1.0 / float(traj.fps)
     sim_steps_per_ref = ref_dt / sim_dt
+    samples = (
+        np.empty((int(np.ceil(sim_steps_per_ref)) + 1, 2, n_dof))
+        if observe_joints is not None else None
+    )
     sim_steps_per_control = control_dt / sim_dt
     eff_policy_dt = ref_dt if policy_dt is None else float(policy_dt)
     sim_steps_per_policy = eff_policy_dt / sim_dt
@@ -478,6 +485,8 @@ def run_physics_rollout(
     try:
         # Frame 0 records the exact initial state at t=0 before stepping [0, dt_ref].
         _record_frame(0)
+        if survived_steps and observe_joints is not None:
+            observe_joints(sim_dof_pos[:1], sim_dof_vel[:1], sim_dt)
         worst_depth = _self_penetration(model, data) if survived_steps else 0.0
         for t in range(t_len - 1):
             q_des = traj.dof_pos[t + 1]
@@ -485,6 +494,7 @@ def run_physics_rollout(
             interval_sat = 0
             interval_ctrl = 0
             interval_depth = 0.0
+            start_step = physics_step
             # Schedule against cumulative time so noninteger periods do not drift.
             frame_end_step = round((t + 1) * sim_steps_per_ref)
             while physics_step < frame_end_step:
@@ -518,12 +528,19 @@ def run_physics_rollout(
                 # mj_step leaves contacts at the start of this substep.
                 if fell_at_step is None:
                     interval_depth = max(interval_depth, _self_penetration(model, data))
+                    if samples is not None:
+                        sample = samples[physics_step - start_step - 1]
+                        sample[0] = data.qpos[7:]
+                        sample[1] = data.qvel[6:]
 
             # Align contacts, foot positions and CoM with the integrated qpos.
             mj.mj_fwdPosition(model, data)
             _record_frame(t + 1)
             # Only accumulate torque saturation over survived intervals (exclude post-fall steps).
             if fell_at_step is None:
+                if samples is not None and observe_joints is not None and physics_step > start_step:
+                    batch = samples[:physics_step - start_step]
+                    observe_joints(batch[:, 0], batch[:, 1], sim_dt)
                 worst_depth = max(worst_depth, interval_depth, _self_penetration(model, data))
                 sat_count += interval_sat
                 total_ctrl_elements += interval_ctrl

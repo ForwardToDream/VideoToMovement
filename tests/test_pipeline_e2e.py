@@ -9,10 +9,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from video_to_movement.common import save_human_motion, save_trajectory_pkl
+from video_to_movement.common import load_robot_config, save_human_motion, save_trajectory_pkl
 from video_to_movement.common.schemas import HumanMotionData, RobotTrajectoryData
 from video_to_movement.control import JointPDController, load_control_config
 from video_to_movement.evaluation import (
+    PhysicsLimitAudit,
     compute_tracking_and_stability_metrics,
     compute_trajectory_metrics,
     compute_vision_metrics,
@@ -357,6 +358,32 @@ def test_simulation_edge_cases_one_frame_and_missing_foot_body(tmp_path):
         run_kinematic_playback(
             one, cfg.mjcf_xml, render_preview=False, foot_bodies=("nonexistent_l", "nonexistent_r")
         )
+
+
+def test_joint_audit_counts_each_physics_step_including_frame_boundaries():
+    robot = load_robot_config("config/robots/roban_s17/robot_roban_s17.yaml")
+    audit = PhysicsLimitAudit(robot)
+    velocities = []
+
+    def pulse(q, v, frame, update):
+        velocities.append(v[6:].copy())
+        torque = np.zeros(21)
+        if len(velocities) in (10, 11):
+            torque[-1] = 20.0 if len(velocities) == 10 else -20.0
+        return torque, np.zeros(21, dtype=bool)
+
+    traj = _standing_traj(t_len=3, fps=50.0)
+    traj.root_pos[:, 2] = 1.5
+    res = run_physics_rollout(
+        traj, robot.mjcf_xml, state_ctrl_fn=pulse, sim_dt=0.002,
+        render_preview=False, observe_joints=audit.observe,
+    )
+    velocities.append(res.sim_dof_vel[-1])
+    assert len(velocities) == 21
+    acc = np.diff(velocities, axis=0) / 0.002
+    bounds = np.array([j["acc_limit_rad_s2"] for j in robot.joints])
+    expected = np.mean(np.abs(acc) > bounds + 1e-2)
+    assert expected > 0 and audit.rates()["acc_limit_violation_rate"] == pytest.approx(expected)
 
 
 def test_real_mujoco_foot_contact_detection_and_slip_evaluation():

@@ -24,6 +24,7 @@ from video_to_movement.control import (
     load_motion_dataset_from_archive,
 )
 from video_to_movement.evaluation import (
+    PhysicsLimitAudit,
     compute_motion_fidelity,
     compute_rl_execution_metrics,
 )
@@ -70,6 +71,7 @@ def _rollout_eval(
         if robot_cfg.pose_landmarks is not None
         else ("leg_l6_link", "leg_r6_link")
     )
+    audit = PhysicsLimitAudit(robot_cfg)
     res = run_physics_rollout(
         traj,
         ctrl_cfg.mjcf_xml,
@@ -85,19 +87,8 @@ def _rollout_eval(
         mode="physics_rl",
         artifact_prefix="sim_physics_rl",
         init_qvel_from_traj=True,
+        observe_joints=audit.observe,
         foot_bodies=foot_bodies,
-    )
-    pos_min = np.array([j["pos_limit_rad"][0] for j in robot_cfg.joints], dtype=np.float64)
-    pos_max = np.array([j["pos_limit_rad"][1] for j in robot_cfg.joints], dtype=np.float64)
-    vel_max = (
-        np.array([j["vel_limit_rad_s"] for j in robot_cfg.joints], dtype=np.float64)
-        if all("vel_limit_rad_s" in j for j in robot_cfg.joints)
-        else None
-    )
-    acc_max = (
-        np.array([j["acc_limit_rad_s2"] for j in robot_cfg.joints], dtype=np.float64)
-        if all("acc_limit_rad_s2" in j for j in robot_cfg.joints)
-        else None
     )
     metrics = compute_rl_execution_metrics(
         ref_traj=traj,
@@ -115,10 +106,7 @@ def _rollout_eval(
         joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
         sim_foot_contact=res.sim_foot_contact,
         actions=actions,
-        pos_min=pos_min,
-        pos_max=pos_max,
-        vel_max=vel_max,
-        acc_max=acc_max,
+        physics_audit=audit,
     )
     return res, {
         "survived_s": metrics["survived_s"],

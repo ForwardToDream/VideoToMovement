@@ -29,6 +29,7 @@ from video_to_movement.control import (
     load_control_config,
 )
 from video_to_movement.evaluation import (
+    PhysicsLimitAudit,
     compute_motion_fidelity,
     compute_rl_execution_metrics,
     compute_tracking_and_stability_metrics,
@@ -368,6 +369,7 @@ def _build_rl_execution_summary(
     policy_dt: float,
     resolved_rl_policy: Path,
     human_rl_fid: dict[str, Any] | None,
+    physics_audit: PhysicsLimitAudit | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compute RL tracking, smoothness, and quality verdict via unified evaluation metrics."""
     rl_metrics = compute_rl_execution_metrics(
@@ -386,6 +388,7 @@ def _build_rl_execution_summary(
         joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
         sim_foot_contact=rl_sim.sim_foot_contact,
         actions=rl_actions,
+        physics_audit=physics_audit,
         pos_min=limits.pos_min,
         pos_max=limits.pos_max,
         vel_max=limits.vel_max,
@@ -612,6 +615,7 @@ def _run_stages(
             kin_sim.preview_image_path = dst_prev
 
         rl_actions: list[np.ndarray] = []
+        rl_audit = PhysicsLimitAudit(robot_cfg)
         if resolved_rl_policy is not None:
             rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
             rl_ctrl.reset(optimized_traj)
@@ -643,6 +647,7 @@ def _run_stages(
                 artifact_prefix="sim_physics_rl",
                 hud_label="4. RL Physics",
                 init_qvel_from_traj=True,
+                observe_joints=rl_audit.observe,
                 foot_bodies=foot_bodies,
                 transcode_h264=False,
             )
@@ -713,6 +718,7 @@ def _run_stages(
             policy_dt=policy_dt,
             resolved_rl_policy=resolved_rl_policy,
             human_rl_fid=human_rl_fid,
+            physics_audit=rl_audit,
         )
         rl_exec_traj.metadata["physical_execution"] = dict(physical_execution)
         if rl_sim.fell_at_step is None:

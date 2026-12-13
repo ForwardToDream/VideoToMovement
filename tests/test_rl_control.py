@@ -595,6 +595,10 @@ def test_slice_robot_trajectory_and_post_fall_metric_invariance(tmp_path, monkey
     assert res_long.fell_at_step is not None and res_long.fell_at_step < 40
     assert res_long.survived_steps == res_short.survived_steps
     for key in (
+        "joint_limit_violation_rate",
+        "vel_limit_violation_rate",
+        "acc_limit_violation_rate",
+        "worst_self_collision_mm",
         "survived_s",
         "joint_rmse_rad",
         "upper_body_rmse_rad",

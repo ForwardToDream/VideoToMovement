@@ -10,6 +10,7 @@ import numpy as np
 
 from video_to_movement.common import (
     HumanMotionData,
+    RobotConfig,
     RobotTrajectoryData,
     quat_wxyz_to_xyzw,
     slice_robot_trajectory,
@@ -67,6 +68,48 @@ def compute_vision_metrics(motion: HumanMotionData) -> Dict[str, float]:
     }
 
 
+def _limit_counts(q, qd, qdd, pos_min, pos_max, vel_max, acc_max):
+    return (
+        np.count_nonzero((q < pos_min - 1e-4) | (q > pos_max + 1e-4))
+        if pos_min is not None and pos_max is not None else 0,
+        np.count_nonzero(np.abs(qd) > vel_max + 1e-3) if vel_max is not None else 0,
+        np.count_nonzero(np.abs(qdd) > acc_max + 1e-2) if acc_max is not None else 0,
+    )
+
+
+class PhysicsLimitAudit:
+    """Accumulate per-joint violations at simulation rate, independent of output FPS."""
+
+    def __init__(self, robot: RobotConfig):
+        joints = robot.joints
+        self._lo, self._hi = np.asarray([j["pos_limit_rad"] for j in joints]).T
+        self._vel = (np.array([j["vel_limit_rad_s"] for j in joints])
+                     if all("vel_limit_rad_s" in j for j in joints) else None)
+        self._acc = (np.array([j["acc_limit_rad_s2"] for j in joints])
+                     if all("acc_limit_rad_s2" in j for j in joints) else None)
+        self._last_vel = None
+        self._samples = 0
+        self._counts = np.zeros(3, dtype=np.int64)
+
+    def observe(self, q: np.ndarray, qd: np.ndarray, dt: float) -> None:
+        # One acceleration per integrated step, including across output frame boundaries.
+        velocities = qd if self._last_vel is None else np.vstack((self._last_vel, qd))
+        qdd = np.diff(velocities, axis=0) / dt
+        self._counts += _limit_counts(q, qd, qdd, self._lo, self._hi, self._vel, self._acc)
+        self._samples += len(q)
+        self._last_vel = qd[-1].copy()
+
+    def rates(self) -> dict[str, float | None]:
+        states = self._samples * len(self._lo)
+        intervals = max(self._samples - 1, 0) * len(self._lo)
+        pos, vel, acc = self._counts.tolist()
+        return {
+            "joint_limit_violation_rate": pos / states if states else None,
+            "vel_limit_violation_rate": vel / states if states and self._vel is not None else None,
+            "acc_limit_violation_rate": acc / intervals if intervals and self._acc is not None else None,
+        }
+
+
 def compute_trajectory_metrics(
     traj: RobotTrajectoryData,
     pos_min: np.ndarray | None = None,
@@ -92,6 +135,7 @@ def compute_trajectory_metrics(
         qdd = np.zeros_like(qd)
     jerk = np.diff(q, n=3, axis=0) / (dt ** 3) if q.shape[0] >= 4 else np.zeros((1, q.shape[1]))
 
+    pos, vel, acc = _limit_counts(q, qd, qdd, pos_min, pos_max, vel_max, acc_max)
     metrics: Dict[str, float] = {
         "num_frames": float(q.shape[0]),
         "fps": float(traj.fps),
@@ -101,19 +145,10 @@ def compute_trajectory_metrics(
         "peak_joint_acc_rad_s2": float(np.max(np.abs(qdd))),
         "acc_power_above_6hz_ratio": _acc_power_above_hz_ratio(qdd, float(traj.fps), cutoff_hz=6.0),
         "root_hf_shake_x_mm": _highfreq_rms_mm(rp[:, 0], float(traj.fps), cutoff_hz=2.0),
-        "joint_limit_violation_rate": 0.0,
-        "vel_limit_violation_rate": 0.0,
-        "acc_limit_violation_rate": 0.0,
+        "joint_limit_violation_rate": pos / q.size,
+        "vel_limit_violation_rate": vel / qd.size,
+        "acc_limit_violation_rate": acc / qdd.size,
     }
-    if pos_min is not None and pos_max is not None:
-        viol = (q < pos_min[None, :] - 1e-4) | (q > pos_max[None, :] + 1e-4)
-        metrics["joint_limit_violation_rate"] = float(np.mean(viol))
-    if vel_max is not None:
-        v_viol = np.abs(qd) > vel_max[None, :] + 1e-3
-        metrics["vel_limit_violation_rate"] = float(np.mean(v_viol))
-    if acc_max is not None:
-        a_viol = np.abs(qdd) > acc_max[None, :] + 1e-2
-        metrics["acc_limit_violation_rate"] = float(np.mean(a_viol))
     return metrics
 
 
@@ -225,6 +260,7 @@ def compute_rl_execution_metrics(
     total_steps: int,
     fell_at_step: int | None,
     joint_groups: Sequence[str],
+    physics_audit: PhysicsLimitAudit | None = None,
     sim_foot_contact: np.ndarray | None = None,
     actions: np.ndarray | Sequence[np.ndarray] | None = None,
     pos_min: np.ndarray | None = None,
@@ -295,28 +331,19 @@ def compute_rl_execution_metrics(
             dof_vel=sim_dof_vel[:n_ok],
         )
         smooth = compute_trajectory_metrics(
-            exec_traj,
-            pos_min=pos_min,
-            pos_max=pos_max,
-            vel_max=vel_max,
-            acc_max=acc_max,
+            exec_traj, pos_min=pos_min, pos_max=pos_max, vel_max=vel_max, acc_max=acc_max,
         )
         ref_smooth = compute_trajectory_metrics(slice_robot_trajectory(ref_traj, 0, n_ok))
         rms_jerk: float | None = float(smooth["rms_jerk_rad_s3"])
         ref_rms_jerk: float | None = float(ref_smooth["rms_jerk_rad_s3"])
         acc_gt6: float | None = float(smooth["acc_power_above_6hz_ratio"])
         ref_acc_gt6: float | None = float(ref_smooth["acc_power_above_6hz_ratio"])
-        pos_viol: float | None = (
-            float(smooth["joint_limit_violation_rate"])
-            if (pos_min is not None and pos_max is not None)
-            else None
-        )
-        vel_viol: float | None = (
-            float(smooth["vel_limit_violation_rate"]) if vel_max is not None else None
-        )
-        acc_viol: float | None = (
-            float(smooth["acc_limit_violation_rate"]) if acc_max is not None else None
-        )
+        rates = physics_audit.rates() if physics_audit is not None else {
+            "joint_limit_violation_rate": smooth["joint_limit_violation_rate"]
+            if pos_min is not None and pos_max is not None else None,
+            "vel_limit_violation_rate": smooth["vel_limit_violation_rate"] if vel_max is not None else None,
+            "acc_limit_violation_rate": smooth["acc_limit_violation_rate"] if acc_max is not None else None,
+        }
         dt = 1.0 / fps
         if n_ok >= 4:
             jerk = np.diff(sim_dof_pos[:n_ok], n=3, axis=0) / (dt**3)
@@ -327,7 +354,11 @@ def compute_rl_execution_metrics(
     else:
         upper_rmse = leg_rmse = root_pos_err = final_root_xy_err = root_ori_err_deg = None
         rms_jerk = ref_rms_jerk = acc_gt6 = ref_acc_gt6 = None
-        pos_viol = vel_viol = acc_viol = None
+        rates = {
+            "joint_limit_violation_rate": None,
+            "vel_limit_violation_rate": None,
+            "acc_limit_violation_rate": None,
+        }
         leg_jerk = upper_jerk = None
 
     action_da_rms: float | None = None
@@ -358,9 +389,7 @@ def compute_rl_execution_metrics(
         "upper_rms_jerk_rad_s3": upper_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
         "ref_acc_power_above_6hz_ratio": ref_acc_gt6,
-        "joint_limit_violation_rate": pos_viol,
-        "vel_limit_violation_rate": vel_viol,
-        "acc_limit_violation_rate": acc_viol,
+        **rates,
         "action_da_rms": action_da_rms,
     }
 
