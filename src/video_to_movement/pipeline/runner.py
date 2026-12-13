@@ -383,6 +383,7 @@ def _build_rl_execution_summary(
         total_steps=rl_sim.total_steps,
         fell_at_step=rl_sim.fell_at_step,
         joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
+        sim_foot_contact=rl_sim.sim_foot_contact,
         actions=rl_actions,
         pos_min=limits.pos_min,
         pos_max=limits.pos_max,
@@ -439,6 +440,8 @@ def _build_rl_execution_summary(
         "acc_power_above_6hz_ratio": acc_gt6,
         "action_da_rms": rl_metrics["action_da_rms"],
         "mean_foot_slip_per_step_m": slip_val,
+        "foot_contact_source": rl_metrics["foot_contact_source"],
+        "foot_contact_agreement_rate": rl_metrics["foot_contact_agreement_rate"],
         "torque_saturation_rate": float(rl_metrics["torque_saturation_rate"]),
         "quality_violations": quality_violations,
         "policy_checkpoint": str(resolved_rl_policy),
@@ -604,7 +607,7 @@ def _run_stages(
                 joint_names=list(optimized_traj.joint_names),
                 quat_order="xyzw",
                 dof_vel=rl_sim.sim_dof_vel,
-                foot_contact=optimized_traj.foot_contact,
+                foot_contact=rl_sim.sim_foot_contact,
                 metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
             )
             final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
@@ -697,6 +700,7 @@ def _run_stages(
         torque_saturation_rate=phys_sim.torque_saturation_rate,
         survived_steps=phys_sim.survived_steps,
         total_steps=phys_sim.total_steps,
+        sim_foot_contact=phys_sim.sim_foot_contact,
     )
 
     sim_preview_path = (

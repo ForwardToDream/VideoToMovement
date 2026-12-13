@@ -43,6 +43,7 @@ class SimulationResult:
     survived_steps: int
     total_steps: int
     fell_at_step: Optional[int]
+    sim_foot_contact: Optional[np.ndarray] = None  # (T, 2) binary physical floor contact
     preview_image_path: Optional[Path] = None
     video_path: Optional[Path] = None
 
@@ -93,6 +94,60 @@ def _resolve_foot_body_ids(
             f"(resolved ids: left={l_bid}, right={r_bid})."
         )
     return l_bid, r_bid
+
+
+def _foot_subtree_collision_geoms(
+    model: mj.MjModel,
+    root_bid: int,
+    floor_id: int,
+) -> set[int]:
+    """Collect all collision geoms on root_bid and its descendant bodies (e.g. ankle + toe)."""
+    subtree = {int(root_bid)}
+    for b in range(model.nbody):
+        cur = b
+        while cur > 0:
+            if cur in subtree:
+                subtree.add(b)
+                break
+            cur = int(model.body_parentid[cur])
+    return {
+        g
+        for g in range(model.ngeom)
+        if g != floor_id
+        and int(model.geom_bodyid[g]) in subtree
+        and (model.geom_contype[g] > 0 or model.geom_conaffinity[g] > 0)
+    }
+
+
+def _detect_floor_foot_contacts(
+    data: mj.MjData,
+    floor_id: int,
+    l_geoms: set[int],
+    r_geoms: set[int],
+    dist_tol_m: float = 0.002,
+) -> Tuple[float, float]:
+    """Read active MuJoCo floor contacts for left and right foot collision subtrees."""
+    if floor_id < 0:
+        return 0.0, 0.0
+    l_hit = False
+    r_hit = False
+    for ci in range(data.ncon):
+        c = data.contact[ci]
+        if c.dist > dist_tol_m:
+            continue
+        if c.geom1 == floor_id:
+            other = int(c.geom2)
+        elif c.geom2 == floor_id:
+            other = int(c.geom1)
+        else:
+            continue
+        if other in l_geoms:
+            l_hit = True
+        elif other in r_geoms:
+            r_hit = True
+        if l_hit and r_hit:
+            break
+    return (1.0 if l_hit else 0.0), (1.0 if r_hit else 0.0)
 
 
 class _OffscreenCapture:
@@ -195,6 +250,9 @@ def run_kinematic_playback(
     model = _load_playback_model(mjcf_xml, traj)
     data = mj.MjData(model)
     l_foot_bid, r_foot_bid = _resolve_foot_body_ids(model, foot_bodies)
+    floor_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
+    l_foot_geoms = _foot_subtree_collision_geoms(model, l_foot_bid, floor_id)
+    r_foot_geoms = _foot_subtree_collision_geoms(model, r_foot_bid, floor_id)
 
     t_len = traj.root_pos.shape[0]
     if t_len < 1:
@@ -203,6 +261,7 @@ def run_kinematic_playback(
     com_pos = np.zeros((t_len, 3), dtype=np.float64)
     foot_l = np.zeros((t_len, 3), dtype=np.float64)
     foot_r = np.zeros((t_len, 3), dtype=np.float64)
+    sim_foot_contact = np.zeros((t_len, 2), dtype=np.float32) if floor_id >= 0 else None
 
     rr_wxyz = (
         quat_xyzw_to_wxyz(traj.root_rot) if traj.quat_order == "xyzw" else traj.root_rot
@@ -231,6 +290,10 @@ def run_kinematic_playback(
             com_pos[t] = data.subtree_com[0].copy()
             foot_l[t] = data.xpos[l_foot_bid].copy()
             foot_r[t] = data.xpos[r_foot_bid].copy()
+            if sim_foot_contact is not None:
+                sim_foot_contact[t] = _detect_floor_foot_contacts(
+                    data, floor_id, l_foot_geoms, r_foot_geoms
+                )
             capture.capture(data, t, traj.root_pos[t, :2])
     finally:
         capture.close()
@@ -261,6 +324,7 @@ def run_kinematic_playback(
         survived_steps=t_len,
         total_steps=t_len,
         fell_at_step=None,
+        sim_foot_contact=sim_foot_contact,
         preview_image_path=preview_path,
         video_path=vid_path,
     )
@@ -310,6 +374,9 @@ def run_physics_rollout(
     model.opt.timestep = float(sim_dt)
     data = mj.MjData(model)
     l_foot_bid, r_foot_bid = _resolve_foot_body_ids(model, foot_bodies)
+    floor_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
+    l_foot_geoms = _foot_subtree_collision_geoms(model, l_foot_bid, floor_id)
+    r_foot_geoms = _foot_subtree_collision_geoms(model, r_foot_bid, floor_id)
 
     t_len = traj.root_pos.shape[0]
     if t_len < 1:
@@ -348,6 +415,7 @@ def run_physics_rollout(
     sim_com_pos = np.zeros((t_len, 3), dtype=np.float64)
     foot_l = np.zeros((t_len, 3), dtype=np.float64)
     foot_r = np.zeros((t_len, 3), dtype=np.float64)
+    sim_foot_contact = np.zeros((t_len, 2), dtype=np.float32) if floor_id >= 0 else None
 
     label = hud_label or ("Physics RL" if mode == "physics_rl" else "Physics PD")
     capture = _OffscreenCapture(
@@ -384,6 +452,10 @@ def run_physics_rollout(
         sim_com_pos[frame_idx] = data.subtree_com[0].copy()
         foot_l[frame_idx] = data.xpos[l_foot_bid].copy()
         foot_r[frame_idx] = data.xpos[r_foot_bid].copy()
+        if sim_foot_contact is not None:
+            sim_foot_contact[frame_idx] = _detect_floor_foot_contacts(
+                data, floor_id, l_foot_geoms, r_foot_geoms
+            )
 
         tilt = _base_tilt_rad(data.qpos[3:7])
         if fell_at_step is None:
@@ -455,6 +527,7 @@ def run_physics_rollout(
         survived_steps=survived_steps,
         total_steps=t_len,
         fell_at_step=fell_at_step,
+        sim_foot_contact=sim_foot_contact,
         preview_image_path=preview_path,
         video_path=vid_path,
     )

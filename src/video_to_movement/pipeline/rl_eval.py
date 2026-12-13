@@ -101,6 +101,7 @@ def _rollout_eval(
         total_steps=res.total_steps,
         fell_at_step=res.fell_at_step,
         joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
+        sim_foot_contact=res.sim_foot_contact,
         actions=actions,
     )
     return res, {
@@ -119,6 +120,8 @@ def _rollout_eval(
         "ref_acc_power_above_6hz_ratio": metrics["ref_acc_power_above_6hz_ratio"],
         "action_da_rms": metrics["action_da_rms"],
         "mean_foot_slip_per_step_m": metrics["mean_foot_slip_per_step_m"],
+        "foot_contact_source": metrics["foot_contact_source"],
+        "foot_contact_agreement_rate": metrics["foot_contact_agreement_rate"],
         "torque_saturation_rate": float(metrics["torque_saturation_rate"]),
     }
 
@@ -144,7 +147,7 @@ def _evaluate_clip_full(
         joint_names=list(traj.joint_names),
         quat_order="xyzw",
         dof_vel=res.sim_dof_vel,
-        foot_contact=traj.foot_contact,
+        foot_contact=res.sim_foot_contact,
     )
     save_robot_trajectory(executed, out_clip / "rl_executed.npz")
     if vision_path is not None and vision_path.is_file() and res.survived_steps > 0:

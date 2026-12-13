@@ -357,3 +357,46 @@ def test_simulation_edge_cases_one_frame_and_missing_foot_body(tmp_path):
         run_kinematic_playback(
             one, cfg.mjcf_xml, render_preview=False, foot_bodies=("nonexistent_l", "nonexistent_r")
         )
+
+
+def test_real_mujoco_foot_contact_detection_and_slip_evaluation():
+    """Physics rollout records real MuJoCo floor contacts independent of reference contact labels."""
+    cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    pd = JointPDController.from_config(cfg)
+
+    # 1) Grounded standing robot with deliberately wrong all-zero reference contact labels
+    grounded = replace(_standing_traj(t_len=20, fps=50.0), foot_contact=np.zeros((20, 2), dtype=np.float32))
+    res_g = run_physics_rollout(
+        grounded, cfg.mjcf_xml, compute_ctrl_fn=pd.compute_torques, sim_dt=cfg.sim_dt, render_preview=False
+    )
+    assert res_g.sim_foot_contact is not None and res_g.sim_foot_contact.shape == (20, 2)
+    assert float(np.mean(np.any(res_g.sim_foot_contact > 0.5, axis=1))) > 0.7
+
+    m = compute_tracking_and_stability_metrics(
+        grounded,
+        res_g.sim_root_pos,
+        res_g.sim_dof_pos,
+        res_g.sim_com_pos,
+        res_g.foot_pos_l,
+        res_g.foot_pos_r,
+        res_g.torque_saturation_rate,
+        res_g.survived_steps,
+        res_g.total_steps,
+        sim_foot_contact=res_g.sim_foot_contact,
+    )
+    assert m["foot_contact_source"] == "simulation"
+    assert m["support_frame_count"] > 10
+    assert m["mean_foot_slip_per_step_m"] is not None
+    assert m["foot_contact_agreement_rate"] is not None and m["foot_contact_agreement_rate"] < 0.3
+
+    # 2) Airborne robot at z=2.0 m must report zero physical foot contact
+    airborne = _standing_traj(t_len=5, fps=50.0)
+    airborne.root_pos[:, 2] = 2.0
+    res_a = run_physics_rollout(
+        airborne, cfg.mjcf_xml, compute_ctrl_fn=pd.compute_torques, sim_dt=cfg.sim_dt, render_preview=False
+    )
+    assert res_a.sim_foot_contact is not None
+    assert float(np.max(res_a.sim_foot_contact)) == 0.0

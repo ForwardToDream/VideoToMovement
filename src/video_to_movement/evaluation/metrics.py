@@ -122,8 +122,10 @@ def compute_tracking_and_stability_metrics(
     torque_saturation_rate: float,
     survived_steps: int,
     total_steps: int,
-) -> dict[str, float | int | None]:
-    """Compute tracking and support metrics over survived frames using reference contacts."""
+    *,
+    sim_foot_contact: np.ndarray | None = None,
+) -> dict[str, float | int | str | None]:
+    """Compute tracking and support metrics over survived frames, preferring physical contacts."""
     n_total = min(len(ref_traj.dof_pos), len(sim_dof_pos), len(sim_root_pos))
     n_ok = min(max(int(survived_steps), 0), n_total)
     if n_ok > 0:
@@ -137,16 +139,24 @@ def compute_tracking_and_stability_metrics(
         dof_rmse = None
         root_rmse = None
 
+    active_contact_full: np.ndarray | None = None
+    contact_source = "none"
+    if sim_foot_contact is not None:
+        active_contact_full = np.asarray(sim_foot_contact)
+        contact_source = "simulation"
+    elif ref_traj.foot_contact is not None:
+        active_contact_full = np.asarray(ref_traj.foot_contact)
+        contact_source = "reference"
+
     mean_slip: float | None = None
     stance_transitions = 0
     com_dist = np.empty(0)
-    if ref_traj.foot_contact is not None and n_ok > 0:
-        contact_full = np.asarray(ref_traj.foot_contact)
-        if contact_full.shape != (len(foot_pos_l), 2):
+    if active_contact_full is not None and n_ok > 0:
+        if active_contact_full.shape != (len(foot_pos_l), 2):
             raise ValueError(
-                f"foot_contact must have shape {(len(foot_pos_l), 2)}, got {contact_full.shape}"
+                f"foot_contact must have shape {(len(foot_pos_l), 2)}, got {active_contact_full.shape}"
             )
-        contact = contact_full[:n_ok]
+        contact = active_contact_full[:n_ok]
         feet = np.stack((foot_pos_l[:n_ok, :2], foot_pos_r[:n_ok, :2]), axis=1)
         stance = np.isfinite(contact) & (contact > 0.5) & np.all(np.isfinite(feet), axis=2)
 
@@ -165,6 +175,18 @@ def compute_tracking_and_stability_metrics(
         support_mid = planted.sum(axis=1) / labelled_feet.sum(axis=1, keepdims=True)
         com_dist = np.linalg.norm(com_xy[supported] - support_mid, axis=1)
 
+    contact_agreement: float | None = None
+    sim_contact_ratio: float | None = None
+    if sim_foot_contact is not None and n_ok > 0:
+        sim_c = np.asarray(sim_foot_contact)[:n_ok]
+        sim_bin = np.isfinite(sim_c) & (sim_c > 0.5)
+        sim_contact_ratio = float(np.mean(np.any(sim_bin, axis=1)))
+        if ref_traj.foot_contact is not None:
+            ref_c = np.asarray(ref_traj.foot_contact)[:n_ok]
+            valid = np.isfinite(sim_c) & np.isfinite(ref_c)
+            if np.any(valid):
+                contact_agreement = float(np.mean((sim_c[valid] > 0.5) == (ref_c[valid] > 0.5)))
+
     return {
         "dof_tracking_rmse_rad": dof_rmse,
         "root_tracking_rmse_m": root_rmse,
@@ -173,6 +195,9 @@ def compute_tracking_and_stability_metrics(
         "mean_com_to_support_dist_m": float(np.mean(com_dist)) if com_dist.size else None,
         "max_com_to_support_dist_m": float(np.max(com_dist)) if com_dist.size else None,
         "support_frame_count": int(com_dist.size),
+        "foot_contact_source": contact_source,
+        "sim_foot_contact_ratio": sim_contact_ratio,
+        "foot_contact_agreement_rate": contact_agreement,
         "torque_saturation_rate": float(torque_saturation_rate),
         "survived_steps": float(survived_steps),
         "total_steps": float(total_steps),
@@ -195,6 +220,7 @@ def compute_rl_execution_metrics(
     total_steps: int,
     fell_at_step: int | None,
     joint_groups: Sequence[str],
+    sim_foot_contact: np.ndarray | None = None,
     actions: np.ndarray | Sequence[np.ndarray] | None = None,
     pos_min: np.ndarray | None = None,
     pos_max: np.ndarray | None = None,
@@ -212,6 +238,7 @@ def compute_rl_execution_metrics(
         torque_saturation_rate=torque_saturation_rate,
         survived_steps=survived_steps,
         total_steps=total_steps,
+        sim_foot_contact=sim_foot_contact,
     )
     fps = float(ref_traj.fps)
     n_ok = min(max(int(survived_steps), 0), len(ref_traj.dof_pos), len(sim_dof_pos))
