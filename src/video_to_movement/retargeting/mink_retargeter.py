@@ -13,7 +13,9 @@ from scipy.optimize import least_squares
 from video_to_movement.common import (
     HumanMotionData,
     RobotTrajectoryData,
+    align_quat_hemisphere,
     estimate_smpl24_flight_clearance,
+    quat_wxyz_to_xyzw,
 )
 
 from .config import RetargetingConfig, RobotSpec
@@ -78,6 +80,15 @@ class MinkHumanRetargeter:
             mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_JOINT, self.model.dof_jntid[i])
             for i in range(6, self.model.nv)
         ]
+        if self.joint_names != list(robot_spec.xml_order):
+            raise ValueError(
+                f"MJCF joint order {self.joint_names} does not match robot_spec.xml_order {robot_spec.xml_order}"
+            )
+        self._joint_vel_limits = {
+            j.name: min(j.vel_limit_rad_s, self.cfg.max_joint_vel_rad_s)
+            for j in self.robot_spec.joints
+        }
+        self._scratch_data = mj.MjData(self.model)
 
         # Extract neutral robot reference heights & link positions
         self._init_neutral_pose(apply_knee_flex=False)
@@ -91,22 +102,11 @@ class MinkHumanRetargeter:
                     )
         self.robot_ref_pos = self._read_body_positions(
             (
-                "base_link",
                 "waist_yaw_link",
                 "site_left_shoulder",
-                "site_right_shoulder",
                 "leg_l3_link",
-                "leg_l4_link",
                 "leg_l6_link",
                 "toe_l6_front",
-                "leg_r3_link",
-                "leg_r4_link",
-                "leg_r6_link",
-                "toe_r6_front",
-                "zarm_l3_link",
-                "zarm_l4_link",
-                "zarm_r3_link",
-                "zarm_r4_link",
             )
         )
         self.robot_hip_to_ankle_h = float(
@@ -114,9 +114,6 @@ class MinkHumanRetargeter:
         )
         self.robot_torso_h = float(
             self.robot_ref_pos["site_left_shoulder"][2] - self.robot_ref_pos["waist_yaw_link"][2]
-        )
-        self.robot_shoulder_half_w = float(
-            abs(self.robot_ref_pos["site_left_shoulder"][1])
         )
         self.robot_ankle_z = float(self.robot_ref_pos["leg_l6_link"][2])
         self.robot_toe_z = float(self.robot_ref_pos["toe_l6_front"][2])
@@ -163,7 +160,7 @@ class MinkHumanRetargeter:
                 self.configuration.data.qpos[padr] = float(np.clip(0.0, lo, hi))
         if apply_knee_flex and self.cfg.initial_knee_flexion_fraction > 0.0:
             frac = float(np.clip(self.cfg.initial_knee_flexion_fraction, 0.0, 1.0))
-            for kname in ("leg_l4_joint", "leg_r4_joint"):
+            for kname in self.cfg.knee_joints:
                 jid = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_JOINT, kname)
                 if jid >= 0:
                     lo, hi = self.model.jnt_range[jid]
@@ -382,13 +379,15 @@ class MinkHumanRetargeter:
             ):
                 continue
             best, best_score, changed = fit.x.copy(), score, True
+            if best_score < 0.05:
+                break
         data.qpos[indices] = best
         mj.mj_kinematics(model, data)
         return best, self._arm_direction_error_rad(data, side, targets), changed
 
     def _seed_arms(self, targets: Dict[str, mink.SE3]) -> None:
         """Find each first-frame arm direction from several bounded initial poses."""
-        data = mj.MjData(self.model)
+        data = self._scratch_data
         data.qpos[:] = self.configuration.data.qpos
         for side, *_ in _ARM_SIDES:
             self._solve_arm_branch(data, side, targets, continuity_weight=0.01)
@@ -402,8 +401,20 @@ class MinkHumanRetargeter:
         dt_ik: float = 0.0,
     ) -> bool:
         """Escape shoulder gimbal-lock / inverted-roll local minima when arm error spikes."""
-        data = mj.MjData(self.model)
-        data.qpos[:] = self.configuration.data.qpos
+        cur_data = self.configuration.data
+        needed: list[tuple[str, float]] = []
+        for side, *_ in _ARM_SIDES:
+            curr_err = self._arm_direction_error_rad(cur_data, side, targets)
+            roll_jid = self.model.joint(f"zarm_{side}2_joint").id
+            roll_val = float(cur_data.qpos[self.model.jnt_qposadr[roll_jid]])
+            in_inverted_roll = abs(roll_val) > 2.0
+            if curr_err >= np.deg2rad(45.0) or (in_inverted_roll and curr_err > np.deg2rad(18.0)):
+                needed.append((side, curr_err))
+        if not needed:
+            return False
+
+        data = self._scratch_data
+        data.qpos[:] = cur_data.qpos
         mj.mj_kinematics(self.model, data)
         recovered = False
         enforce_arm_vlim = (
@@ -412,23 +423,21 @@ class MinkHumanRetargeter:
             and prev_frame_q is not None
             and dt_ik > 0.0
         )
-        for side, *_ in _ARM_SIDES:
-            curr_err = self._arm_direction_error_rad(data, side, targets)
-            roll_jid = self.model.joint(f"zarm_{side}2_joint").id
-            roll_val = float(data.qpos[self.model.jnt_qposadr[roll_jid]])
-            in_inverted_roll = abs(roll_val) > 2.0
-            if curr_err < np.deg2rad(45.0) and not (in_inverted_roll and curr_err > np.deg2rad(18.0)):
-                continue
+        for side, curr_err in needed:
             prev_q = data.qpos.copy()
             best_arm, new_err, changed = self._solve_arm_branch(
                 data, side, targets, continuity_weight=0.03
             )
             if changed and new_err < min(curr_err * 0.65, curr_err - np.deg2rad(12.0)):
                 if enforce_arm_vlim:
-                    ids = [self.model.joint(f"zarm_{side}{n}_joint").id for n in range(1, 5)]
+                    jnames = [f"zarm_{side}{n}_joint" for n in range(1, 5)]
+                    ids = [self.model.joint(name).id for name in jnames]
                     indices = self.model.jnt_qposadr[ids]
-                    max_step = self.cfg.max_joint_vel_rad_s * dt_ik
-                    delta = np.clip(best_arm - prev_frame_q[indices], -max_step, max_step)
+                    max_steps = np.array(
+                        [self._joint_vel_limits.get(name, self.cfg.max_joint_vel_rad_s) * dt_ik for name in jnames],
+                        dtype=np.float64,
+                    )
+                    delta = np.clip(best_arm - prev_frame_q[indices], -max_steps, max_steps)
                     data.qpos[indices] = prev_frame_q[indices] + delta
                     mj.mj_kinematics(self.model, data)
                 recovered = True
@@ -606,6 +615,9 @@ class MinkHumanRetargeter:
         qpos_seq = np.zeros((t_len, self.model.nq), dtype=np.float64)
         com_seq = np.zeros((t_len, 3), dtype=np.float64)
         ik_errors = np.zeros(t_len, dtype=np.float64)
+        use_geom_floor = self._floor_id >= 0 and bool(self._robot_collision_geoms)
+        min_dist = np.zeros(t_len, dtype=np.float64)
+        min_ank_z = np.zeros(t_len, dtype=np.float64)
 
         for t in range(t_len):
             targets = self._build_frame_targets(
@@ -678,18 +690,20 @@ class MinkHumanRetargeter:
             mj.mj_forward(self.model, self.configuration.data)
             qpos_seq[t] = self.configuration.data.qpos.copy()
             com_seq[t] = self.configuration.data.subtree_com[0].copy()
-            ik_errors[t] = prev_err
-
-        # Per-frame FK floor distance alignment preserving airborne arcs with strict non-penetration
-        if self._floor_id >= 0 and self._robot_collision_geoms:
-            min_dist = np.zeros(t_len, dtype=np.float64)
-            for t in range(t_len):
-                self.configuration.data.qpos[:] = qpos_seq[t]
-                mj.mj_kinematics(self.model, self.configuration.data)
+            ik_errors[t] = self._error_norm()
+            if use_geom_floor:
                 min_dist[t] = min(
                     float(mj.mj_geomDistance(self.model, self.configuration.data, self._floor_id, g, 2.0, None))
                     for g in self._robot_collision_geoms
                 )
+            else:
+                min_ank_z[t] = min(
+                    float(self.configuration.data.xpos[l_foot_bid, 2]),
+                    float(self.configuration.data.xpos[r_foot_bid, 2]),
+                )
+
+        # Per-frame FK floor distance alignment preserving airborne arcs with strict non-penetration
+        if use_geom_floor:
             dz_raw = (ground_z + target_clearance) - min_dist
             dz_smooth = (
                 gaussian_filter1d(dz_raw, sigma=1.0, mode="nearest") if t_len >= 5 else dz_raw
@@ -698,26 +712,12 @@ class MinkHumanRetargeter:
             qpos_seq[:, 2] += dz
             com_seq[:, 2] += dz
         else:
-            min_ank_z = []
-            for t in range(t_len):
-                self.configuration.data.qpos[:] = qpos_seq[t]
-                mj.mj_forward(self.model, self.configuration.data)
-                min_ank_z.append(
-                    min(
-                        float(self.configuration.data.xpos[l_foot_bid, 2]),
-                        float(self.configuration.data.xpos[r_foot_bid, 2]),
-                    )
-                )
             z_offset = (ground_z + self.robot_ankle_above_sole) - float(np.percentile(min_ank_z, 5.0))
             qpos_seq[:, 2] += z_offset
             com_seq[:, 2] += z_offset
 
         root_pos = qpos_seq[:, :3].copy()
-        # Convert MuJoCo wxyz -> xyzw (aligned to continuous hemisphere)
-        root_rot = qpos_seq[:, [4, 5, 6, 3]].copy()
-        for t in range(1, t_len):
-            if np.dot(root_rot[t], root_rot[t - 1]) < 0.0:
-                root_rot[t] = -root_rot[t]
+        root_rot = align_quat_hemisphere(quat_wxyz_to_xyzw(qpos_seq[:, 3:7]))
         dof_pos = qpos_seq[:, 7:].copy()
 
         return RobotTrajectoryData(

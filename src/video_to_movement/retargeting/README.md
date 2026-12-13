@@ -21,5 +21,3 @@
 ```
 
 输出 `retargeted.pkl` 与 `retargeted.csv`。
-
-[Leju-GMR 源码与接口分析](leju_gmr_analysis.md)
