@@ -12,6 +12,8 @@ from video_to_movement.common import (
     HumanMotionData,
     RobotTrajectoryData,
     load_robot_config,
+    quat_wxyz_to_xyzw,
+    quat_xyzw_to_wxyz,
     require_joint_order,
 )
 
@@ -58,11 +60,12 @@ def _robot_landmarks(mj, model, config, traj, times):
     qpos_indices = model.jnt_qposadr[joint_ids]
     rotations = traj.root_rot
     if traj.quat_order == "wxyz":
-        rotations = rotations[:, [1, 2, 3, 0]]
+        rotations = quat_wxyz_to_xyzw(rotations)
     if len(rotations) > 1:
         rotations = Slerp(np.arange(len(rotations)) / traj.fps, Rotation.from_quat(rotations))(times).as_quat()
     else:
         rotations = np.repeat(rotations, len(times), axis=0)
+    rotations_wxyz = quat_xyzw_to_wxyz(rotations)
 
     def body_ids(names):
         return [model.body(name).id for name in names]
@@ -85,11 +88,11 @@ def _robot_landmarks(mj, model, config, traj, times):
     torso_up = []
     foot_vectors = []
     clearance = np.full((len(times), 2), np.nan)
-    for idx, (position, rotation, joints) in enumerate(zip(
-        _resample(traj.root_pos, traj.fps, times), rotations, _resample(traj.dof_pos, traj.fps, times)
+    for idx, (position, rotation_wxyz, joints) in enumerate(zip(
+        _resample(traj.root_pos, traj.fps, times), rotations_wxyz, _resample(traj.dof_pos, traj.fps, times)
     )):
         data.qpos[:3] = position
-        data.qpos[3:7] = rotation[[3, 0, 1, 2]]
+        data.qpos[3:7] = rotation_wxyz
         data.qpos[qpos_indices] = joints
         mj.mj_kinematics(model, data)
         forearm = data.xmat[elbow].reshape(-1, 3, 3) @ landmarks.wrist_offset_local_m
@@ -110,11 +113,13 @@ def _robot_landmarks(mj, model, config, traj, times):
 
 def compute_motion_fidelity(
     human: HumanMotionData,
-    retargeted: RobotTrajectoryData,
+    retargeted: RobotTrajectoryData | None,
     optimized: RobotTrajectoryData,
     robot_config_path: str | Path,
+    *,
+    extra: dict[str, RobotTrajectoryData] | None = None,
 ) -> dict:
-    """Compare both robot trajectories to cached SMPL-24 at shared output timestamps."""
+    """Compare robot trajectories to cached SMPL-24 at shared output timestamps."""
     points = human.keypoints_3d
     if points is None or points.ndim != 3 or not len(points) or points.shape[1] < 24:
         return {"status": "unavailable", "reason": "SMPL-24 keypoints unavailable"}
@@ -124,14 +129,22 @@ def compute_motion_fidelity(
 
     import mujoco as mj
 
+    stages: list[tuple[str, RobotTrajectoryData]] = []
+    if retargeted is not None:
+        stages.append(("retargeted", retargeted))
+    stages.append(("optimized", optimized))
+    if extra:
+        stages.extend(extra.items())
+
     model = mj.MjModel.from_xml_path(str(config.mjcf_xml))
     duration = min(
-        (len(points) - 1) / human.fps,
-        (len(retargeted.dof_pos) - 1) / retargeted.fps,
-        (len(optimized.dof_pos) - 1) / optimized.fps,
+        [(len(points) - 1) / human.fps]
+        + [(len(tr.dof_pos) - 1) / tr.fps for _, tr in stages]
     )
     times = np.arange(len(optimized.dof_pos)) / optimized.fps
     times = times[times <= duration]
+    if not len(times):
+        return {"status": "unavailable", "reason": "No overlapping timestamps"}
     h = _resample(points, human.fps, times)
     forearm = h[:, [20, 21]] - h[:, [18, 19]]
     length = np.linalg.norm(forearm, axis=-1) + np.linalg.norm(h[:, [18, 19]] - h[:, [16, 17]], axis=-1)
@@ -140,9 +153,10 @@ def compute_motion_fidelity(
     pitch = _pitch_deg(h[:, [10, 11]] - h[:, [7, 8]])
     contact = None
     if human.foot_contact is not None and human.foot_contact.shape == (len(points), 2):
-        contact = human.foot_contact[np.rint(times * human.fps).astype(int)] > 0.5
+        idx_h = np.clip(np.rint(times * human.fps).astype(int), 0, len(points) - 1)
+        contact = human.foot_contact[idx_h] > 0.5
     result = {"status": "measured", "fps": optimized.fps, "sample_count": int(len(times))}
-    for name, trajectory in (("retargeted", retargeted), ("optimized", optimized)):
+    for name, trajectory in stages:
         r_wrist, r_forearm, r_torso, r_foot, clearance = _robot_landmarks(mj, model, config, trajectory, times)
         angles = _angle_deg(forearm, r_forearm)
         wrist_error = np.linalg.norm(wrist - r_wrist, axis=-1)

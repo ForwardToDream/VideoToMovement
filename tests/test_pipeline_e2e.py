@@ -281,3 +281,35 @@ def test_mujoco_video_render_and_side_by_side(tmp_path):
     assert vm["num_frames"] == 10.0
     assert "pelvis_hf_shake_x_mm" in vm
     assert "human_acc_power_above_4hz_ratio" in vm
+
+
+def test_evaluation_edge_cases_survival_slicing_and_pooled_foot_slip():
+    # 1-frame trajectory must not crash np.gradient
+    one = _standing_traj(t_len=1, fps=50.0)
+    tm1 = compute_trajectory_metrics(one)
+    assert tm1["peak_joint_vel_rad_s"] == 0.0
+    assert tm1["rms_jerk_rad_s3"] == 0.0
+
+    # Post-fall frames must be excluded and foot slip pooled across all transitions
+    traj = _standing_traj(t_len=5, fps=50.0)
+    # Left foot has 3 stance transitions (slip=0.01 each); right foot has 1 stance transition (slip=0.05)
+    # Pooled mean = (3 * 0.01 + 1 * 0.05) / 4 = 0.02 (unweighted per-foot mean would have been 0.03)
+    contacts = np.array([[1, 1], [1, 1], [1, 0], [1, 0], [1, 1]], dtype=np.float32)
+    traj = replace(traj, foot_contact=contacts)
+    sim_dof = traj.dof_pos.copy()
+    sim_dof[4] += 10.0  # post-fall garbage at step 4
+    left = np.column_stack((np.arange(5) * 0.01, np.zeros((5, 2))))
+    right = np.column_stack((np.array([0.0, 0.05, 0.05, 0.05, 9.9]), np.zeros((5, 2))))
+    res = compute_tracking_and_stability_metrics(
+        traj, traj.root_pos, sim_dof, traj.root_pos, left, right, 0.0, survived_steps=4, total_steps=5
+    )
+    assert res["dof_tracking_rmse_rad"] == pytest.approx(0.0)
+    assert res["stance_transition_count"] == 4
+    assert res["mean_foot_slip_per_step_m"] == pytest.approx(0.02)
+
+    # Zero survived steps yields None tracking metrics rather than 0.0
+    res0 = compute_tracking_and_stability_metrics(
+        traj, traj.root_pos, sim_dof, traj.root_pos, left, right, 0.0, survived_steps=0, total_steps=5
+    )
+    assert res0["dof_tracking_rmse_rad"] is None
+    assert res0["root_tracking_rmse_m"] is None

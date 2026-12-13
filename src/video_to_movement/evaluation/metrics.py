@@ -41,15 +41,15 @@ def compute_vision_metrics(motion: HumanMotionData) -> Dict[str, float]:
     """Compute high-frequency shake & spectral jitter diagnostics on Z-up HumanMotionData."""
     fps = float(motion.fps)
     dt = 1.0 / max(fps, 1e-3)
-    if motion.keypoints_3d is not None and motion.keypoints_3d.shape[0] > 4:
+    if motion.keypoints_3d is not None and motion.keypoints_3d.shape[0] >= 4:
         pts = np.asarray(motion.keypoints_3d, dtype=np.float64)
         pelvis = pts[:, 0, :]
         acc = np.diff(pts, n=2, axis=0) / (dt ** 2)
         jerk = np.diff(pts, n=3, axis=0) / (dt ** 3)
     else:
         pelvis = np.asarray(motion.root_transl, dtype=np.float64)
-        acc = np.diff(pelvis, n=2, axis=0) / (dt ** 2) if pelvis.shape[0] > 3 else np.zeros((1, 3))
-        jerk = np.diff(pelvis, n=3, axis=0) / (dt ** 3) if pelvis.shape[0] > 4 else np.zeros((1, 3))
+        acc = np.diff(pelvis, n=2, axis=0) / (dt ** 2) if pelvis.shape[0] >= 3 else np.zeros((1, 3))
+        jerk = np.diff(pelvis, n=3, axis=0) / (dt ** 3) if pelvis.shape[0] >= 4 else np.zeros((1, 3))
 
     return {
         "num_frames": float(pelvis.shape[0]),
@@ -73,17 +73,19 @@ def compute_trajectory_metrics(
     dt = 1.0 / float(traj.fps)
     q = np.asarray(traj.dof_pos, dtype=np.float64)
     rp = np.asarray(traj.root_pos, dtype=np.float64)
-    qd = (
-        np.asarray(traj.dof_vel, dtype=np.float64)
-        if traj.dof_vel is not None
-        else np.gradient(q, dt, axis=0)
-    )
-    qdd = (
-        np.asarray(traj.dof_acc, dtype=np.float64)
-        if traj.dof_acc is not None
-        else np.gradient(qd, dt, axis=0)
-    )
-    jerk = np.diff(q, n=3, axis=0) / (dt ** 3) if q.shape[0] > 4 else np.zeros((1, q.shape[1]))
+    if traj.dof_vel is not None:
+        qd = np.asarray(traj.dof_vel, dtype=np.float64)
+    elif q.shape[0] >= 2:
+        qd = np.gradient(q, dt, axis=0)
+    else:
+        qd = np.zeros_like(q)
+    if traj.dof_acc is not None:
+        qdd = np.asarray(traj.dof_acc, dtype=np.float64)
+    elif qd.shape[0] >= 2:
+        qdd = np.gradient(qd, dt, axis=0)
+    else:
+        qdd = np.zeros_like(qd)
+    jerk = np.diff(q, n=3, axis=0) / (dt ** 3) if q.shape[0] >= 4 else np.zeros((1, q.shape[1]))
 
     metrics: Dict[str, float] = {
         "num_frames": float(q.shape[0]),
@@ -121,29 +123,42 @@ def compute_tracking_and_stability_metrics(
     survived_steps: int,
     total_steps: int,
 ) -> dict[str, float | int | None]:
-    """Compute tracking and support metrics with coverage from reference contact labels."""
-    dof_rmse = float(np.sqrt(np.mean((sim_dof_pos - ref_traj.dof_pos) ** 2)))
-    root_rmse = float(np.sqrt(np.mean((sim_root_pos - ref_traj.root_pos) ** 2)))
+    """Compute tracking and support metrics over survived frames using reference contacts."""
+    n_total = min(len(ref_traj.dof_pos), len(sim_dof_pos), len(sim_root_pos))
+    n_ok = min(max(int(survived_steps), 0), n_total)
+    if n_ok > 0:
+        dof_rmse: float | None = float(
+            np.sqrt(np.mean((sim_dof_pos[:n_ok] - ref_traj.dof_pos[:n_ok]) ** 2))
+        )
+        root_rmse: float | None = float(
+            np.sqrt(np.mean((sim_root_pos[:n_ok] - ref_traj.root_pos[:n_ok]) ** 2))
+        )
+    else:
+        dof_rmse = None
+        root_rmse = None
 
-    slip_means = []
+    mean_slip: float | None = None
     stance_transitions = 0
     com_dist = np.empty(0)
-    if ref_traj.foot_contact is not None:
-        contact = np.asarray(ref_traj.foot_contact)
-        feet = np.stack((foot_pos_l[:, :2], foot_pos_r[:, :2]), axis=1)
-        if contact.shape != feet.shape[:2]:
-            raise ValueError(f"foot_contact must have shape {feet.shape[:2]}, got {contact.shape}")
+    if ref_traj.foot_contact is not None and n_ok > 0:
+        contact_full = np.asarray(ref_traj.foot_contact)
+        if contact_full.shape != (len(foot_pos_l), 2):
+            raise ValueError(
+                f"foot_contact must have shape {(len(foot_pos_l), 2)}, got {contact_full.shape}"
+            )
+        contact = contact_full[:n_ok]
+        feet = np.stack((foot_pos_l[:n_ok, :2], foot_pos_r[:n_ok, :2]), axis=1)
         stance = np.isfinite(contact) & (contact > 0.5) & np.all(np.isfinite(feet), axis=2)
 
-        transitions = stance[:-1] & stance[1:]
-        displacement = np.linalg.norm(np.diff(feet, axis=0), axis=2)
-        for side in range(2):
-            values = displacement[transitions[:, side], side]
-            if values.size:
-                stance_transitions += values.size
-                slip_means.append(float(np.mean(values)))
+        if n_ok >= 2:
+            transitions = stance[:-1] & stance[1:]
+            displacement = np.linalg.norm(np.diff(feet, axis=0), axis=2)
+            slip_values = displacement[transitions]
+            stance_transitions = int(slip_values.size)
+            if stance_transitions > 0:
+                mean_slip = float(np.mean(slip_values))
 
-        com_xy = sim_com_pos[:, :2]
+        com_xy = sim_com_pos[:n_ok, :2]
         supported = np.any(stance, axis=1) & np.all(np.isfinite(com_xy), axis=1)
         labelled_feet = stance[supported]
         planted = np.where(labelled_feet[:, :, None], feet[supported], 0.0)
@@ -153,11 +168,11 @@ def compute_tracking_and_stability_metrics(
     return {
         "dof_tracking_rmse_rad": dof_rmse,
         "root_tracking_rmse_m": root_rmse,
-        "mean_foot_slip_per_step_m": float(np.mean(slip_means)) if slip_means else None,
+        "mean_foot_slip_per_step_m": mean_slip,
         "stance_transition_count": stance_transitions,
         "mean_com_to_support_dist_m": float(np.mean(com_dist)) if com_dist.size else None,
         "max_com_to_support_dist_m": float(np.max(com_dist)) if com_dist.size else None,
-        "support_frame_count": com_dist.size,
+        "support_frame_count": int(com_dist.size),
         "torque_saturation_rate": float(torque_saturation_rate),
         "survived_steps": float(survived_steps),
         "total_steps": float(total_steps),
