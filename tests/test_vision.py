@@ -302,6 +302,25 @@ Frame Time: 0.0333333
     assert fc.shape == (6, 2)
     assert np.all(fc > 0.5)  # stationary feet are planted
 
+    # Verify real CPU repostprocess_cached_bvh produces a valid Layer-2 motion.npz with version stamp
+    from video_to_movement.vision import (
+        VISION_POSTPROCESS_VERSION,
+        is_postprocess_current,
+        load_cached_vision_motion,
+        repostprocess_cached_bvh,
+    )
+
+    entry = tmp_path / "cache_entry"
+    entry.mkdir()
+    (entry / "motion_lafan1.bvh").write_text(bvh_text, encoding="utf-8")
+    dummy_vid = tmp_path / "dummy.mp4"
+    dummy_vid.write_bytes(b"fake")
+    refreshed = repostprocess_cached_bvh(entry, dummy_vid, config_path=None, render_preview=False)
+    assert refreshed.metadata["postprocess_version"] == VISION_POSTPROCESS_VERSION
+    assert is_postprocess_current(refreshed)
+    assert (entry / "motion.npz").is_file()
+    assert (entry / "meta.json").is_file()
+
 
 def test_stabilize_smpl24_suppresses_depth_shake_and_preserves_arm_wave():
     from video_to_movement.vision.config import FootContactConfig, PostprocessConfig
@@ -456,26 +475,85 @@ def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch
     assert len(discover_vision_motions(store_dir)) == 2
     assert discover_vision_motions(store_dir, backend="gvhmr") == [ext_dir / "motion.npz"]
 
-    # Historical entries remain readable, while raw-video runs refresh obsolete preprocessing.
+    # Historical entries remain readable, while raw-video runs refresh obsolete preprocessing or postprocess.
+    from video_to_movement.vision import (
+        VISION_POSTPROCESS_VERSION,
+        load_cached_vision_bvh,
+        load_vision_config,
+        vision_postprocess_fingerprint,
+    )
+
+    default_vcfg = load_vision_config("config/robots/roban_s17/vision.yaml")
     save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
     assert load_cached_vision_motion(
         vid_a, store_root=store_dir, raw_videos_root=raw_dir, require_current_preprocessing=True
     ) is None
     motion.metadata["inference_padding"] = "black_square"
     save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
+    # Missing postprocess_version must invalidate Layer-2 cache
+    assert load_cached_vision_motion(
+        vid_a,
+        store_root=store_dir,
+        raw_videos_root=raw_dir,
+        require_current_preprocessing=True,
+        require_current_postprocess=True,
+        vision_config=default_vcfg,
+    ) is None
+
+    # Adding a cached Layer-1 BVH enables CPU repostprocessing without rerunning GPU extraction
+    bvh_stub = mirrored / "motion_lafan1.bvh"
+    bvh_stub.write_text("cached-bvh", encoding="utf-8")
+    save_vision_cache_entry(mirrored, vid_a, motion, bvh_path=bvh_stub, backend="sam3dbody")
+    assert load_cached_vision_bvh(
+        vid_a, store_root=store_dir, raw_videos_root=raw_dir, require_current_preprocessing=True
+    ) == (bvh_stub, mirrored)
+
+    reproc_calls = []
+
+    def fake_repostprocess(entry_dir, video_path, config_path=None, *, render_preview=False):
+        reproc_calls.append(Path(video_path).name)
+        fresh = HumanMotionData(
+            **{
+                **motion.__dict__,
+                "metadata": {
+                    **motion.metadata,
+                    "postprocess_version": VISION_POSTPROCESS_VERSION,
+                    "postprocess_fingerprint": vision_postprocess_fingerprint(default_vcfg),
+                },
+            }
+        )
+        save_vision_cache_entry(entry_dir, video_path, fresh, bvh_path=entry_dir / "motion_lafan1.bvh", backend="sam3dbody")
+        return fresh
+
     calls = []
 
     def fake_extract(video_path, config_path=None, output_dir=None, export_bvh=True, render_preview=True, render_video=False, *, artifacts=None):
         calls.append(Path(video_path).name)
-        save_vision_cache_entry(output_dir, video_path, motion, backend="sam3dbody")
+        fresh = HumanMotionData(
+            **{
+                **motion.__dict__,
+                "metadata": {
+                    **motion.metadata,
+                    "postprocess_version": VISION_POSTPROCESS_VERSION,
+                    "postprocess_fingerprint": vision_postprocess_fingerprint(default_vcfg),
+                },
+            }
+        )
+        save_vision_cache_entry(output_dir, video_path, fresh, backend="sam3dbody")
         if artifacts is not None:
             artifacts["human_motion_npz"] = Path(output_dir) / "motion.npz"
-        return motion
+        return fresh
 
+    monkeypatch.setattr(runner, "repostprocess_cached_bvh", fake_repostprocess)
     monkeypatch.setattr(runner, "extract_human_motion", fake_extract)
     res1 = extract_vision_batch(short_dir, store_root=store_dir, raw_videos_root=raw_dir)
-    assert [r["status"] for r in res1] == ["extracted", "cached"]
+    assert [r["status"] for r in res1] == ["extracted", "repostprocessed"]
     assert calls == ["lock-short.mp4"]
+    assert reproc_calls == ["pop-short.mp4"]
+
+    # Second run hits Layer-2 cache for both without GPU extraction or repostprocessing
+    res_hit = extract_vision_batch(short_dir, store_root=store_dir, raw_videos_root=raw_dir)
+    assert [r["status"] for r in res_hit] == ["cached", "cached"]
 
     res2 = extract_vision_batch(short_dir, store_root=store_dir, raw_videos_root=raw_dir, force=True)
     assert [r["status"] for r in res2] == ["extracted", "extracted"]

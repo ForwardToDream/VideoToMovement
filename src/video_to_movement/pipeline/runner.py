@@ -53,9 +53,13 @@ from video_to_movement.vision import (
     discover_videos,
     discover_vision_motions,
     extract_human_motion,
+    is_postprocess_current,
+    load_cached_vision_bvh,
     load_cached_vision_motion,
     load_human_motion,
+    load_vision_config,
     read_vision_meta,
+    repostprocess_cached_bvh,
     resolve_source_video_for_motion,
     save_vision_cache_entry,
     vision_entry_dir,
@@ -230,15 +234,23 @@ def _run_vision_stage(
     artifacts: dict[str, Path],
 ):
     """Load cached/direct vision motion or extract from RGB video."""
+    vision_cfg = load_vision_config(cfgs["vision"]) if cfgs.get("vision") and cfgs["vision"].is_file() else None
     if motion_path is not None:
         human_motion = load_human_motion(motion_path)
         _materialize_vision_artifacts(motion_path, motion_path.parent, human_dir, artifacts)
         resolved_video = resolve_source_video_for_motion(motion_path, human_motion)
+        backend = str((human_motion.metadata or {}).get("backend", "unknown"))
         vision_source = {
             "mode": "motion",
-            "backend": str((human_motion.metadata or {}).get("backend", "unknown")),
+            "backend": backend,
             "entry_dir": str(motion_path.parent),
             "motion_path": str(motion_path),
+            "postprocess_version": (human_motion.metadata or {}).get("postprocess_version"),
+            "postprocess_current": (
+                is_postprocess_current(human_motion, vision_cfg)
+                if backend == SAM3DBODY_BACKEND
+                else None
+            ),
         }
         return human_motion, resolved_video, vision_source
 
@@ -250,6 +262,8 @@ def _run_vision_stage(
             backend=SAM3DBODY_BACKEND,
             store_root=vision_store,
             require_current_preprocessing=True,
+            require_current_postprocess=True,
+            vision_config=vision_cfg,
         )
     if cached is not None:
         human_motion, entry_dir = cached
@@ -258,8 +272,35 @@ def _run_vision_stage(
             "mode": "cache",
             "backend": SAM3DBODY_BACKEND,
             "entry_dir": str(entry_dir),
+            "postprocess_version": (human_motion.metadata or {}).get("postprocess_version"),
+            "postprocess_current": True,
         }
         return human_motion, src_video, vision_source
+
+    if vision_store is not None and not refresh_vision:
+        cached_bvh = load_cached_vision_bvh(
+            src_video,
+            backend=SAM3DBODY_BACKEND,
+            store_root=vision_store,
+            require_current_preprocessing=True,
+        )
+        if cached_bvh is not None:
+            _, entry_dir = cached_bvh
+            human_motion = repostprocess_cached_bvh(
+                entry_dir=entry_dir,
+                video_path=src_video,
+                config_path=cfgs["vision"],
+                render_preview=False,
+            )
+            _materialize_vision_artifacts(entry_dir / "motion.npz", entry_dir, human_dir, artifacts)
+            vision_source = {
+                "mode": "repostprocess_bvh",
+                "backend": SAM3DBODY_BACKEND,
+                "entry_dir": str(entry_dir),
+                "postprocess_version": (human_motion.metadata or {}).get("postprocess_version"),
+                "postprocess_current": True,
+            }
+            return human_motion, src_video, vision_source
 
     human_motion = extract_human_motion(
         video_path=src_video,

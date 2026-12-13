@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+import hashlib
+import json
 from pathlib import Path
 
 import yaml
 
 SAM3DBODY_BACKEND = "sam3dbody"
 SAM3DBODY_INPUT_PADDING = "black_square"
+VISION_POSTPROCESS_VERSION = 2
 DEFAULT_SAM_BINARY = "runtime/sam3dbody/build/offline_sam_3dbody_render"
 DEFAULT_SAM_ORT_LIB = "runtime/sam3dbody/onnxruntime-gpu-1.32.0/lib"
 
@@ -63,6 +66,18 @@ class VisionConfig:
     sam3dbody: SAM3DBodyConfig = field(default_factory=SAM3DBodyConfig)
     postprocess: PostprocessConfig = field(default_factory=PostprocessConfig)
     foot_contact: FootContactConfig = field(default_factory=FootContactConfig)
+
+
+def vision_postprocess_fingerprint(cfg: VisionConfig | None = None) -> str:
+    """Deterministic digest of the postprocess algorithm version and active config parameters."""
+    resolved = cfg if cfg is not None else VisionConfig()
+    payload = {
+        "version": VISION_POSTPROCESS_VERSION,
+        "postprocess": asdict(resolved.postprocess),
+        "foot_contact": asdict(resolved.foot_contact),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def load_vision_config(path: str | Path) -> VisionConfig:

@@ -10,7 +10,14 @@ import numpy as np
 from video_to_movement.common import HumanMotionData, estimate_smpl24_flight_clearance
 
 from .backends.sam3dbody import SAM3DBodyBackend, lafan_bvh_to_smpl24_zup
-from .config import SAM3DBODY_BACKEND, SAM3DBODY_INPUT_PADDING, VisionConfig, load_vision_config
+from .config import (
+    SAM3DBODY_BACKEND,
+    SAM3DBODY_INPUT_PADDING,
+    VISION_POSTPROCESS_VERSION,
+    VisionConfig,
+    load_vision_config,
+    vision_postprocess_fingerprint,
+)
 from .io import save_human_motion
 from .postprocess import stabilize_smpl24_zup
 from .preprocess import pad_video_to_square, probe_video, resample_video_to_fps
@@ -19,6 +26,8 @@ from .store import (
     DEFAULT_RAW_VIDEOS_DIR,
     DEFAULT_VISION_STORE,
     discover_videos,
+    file_sha256,
+    load_cached_vision_bvh,
     load_cached_vision_motion,
     save_vision_cache_entry,
     vision_entry_dir,
@@ -26,6 +35,100 @@ from .store import (
 from .visualize import render_preview_sheet, render_preview_video
 
 DEFAULT_CONFIG_PATH = Path("config/robots/roban_s17/vision.yaml")
+
+
+def postprocess_lafan_bvh(
+    bvh_path: str | Path,
+    cfg: VisionConfig,
+    *,
+    source_video: str | Path | None = None,
+    source_fps: float | None = None,
+    processed_video: str | None = None,
+    bvh_file_name: str | None = "motion_lafan1.bvh",
+) -> HumanMotionData:
+    """Layer-2 CPU postprocessing: convert a raw SAM3DBody LAFAN1 BVH into standardized HumanMotionData."""
+    bvh = Path(bvh_path)
+    smpl24_raw, bvh_fps, _ = lafan_bvh_to_smpl24_zup(bvh, cfg.postprocess)
+    smpl24, foot_contact, root_transl = stabilize_smpl24_zup(
+        smpl24_raw, fps=bvh_fps, post_cfg=cfg.postprocess, fc_cfg=cfg.foot_contact
+    )
+    flight_clr, is_air, _ = estimate_smpl24_flight_clearance(smpl24, fps=bvh_fps)
+    global_orient, body_pose = compute_smpl24_orientations(smpl24)
+    return HumanMotionData(
+        fps=float(bvh_fps),
+        model_type="smpl",
+        root_transl=root_transl.astype(np.float32),
+        global_orient=global_orient.astype(np.float32),
+        body_pose=body_pose.astype(np.float32),
+        betas=np.zeros((10,), dtype=np.float32),
+        foot_contact=foot_contact.astype(np.float32),
+        keypoints_3d=smpl24.astype(np.float32),
+        metadata={
+            "backend": SAM3DBODY_BACKEND,
+            "smoothing": cfg.sam3dbody.smoothing,
+            "bw_cutoff_hz": float(cfg.sam3dbody.bw_cutoff),
+            "refined_pose": bool(cfg.sam3dbody.refined_pose),
+            "source_video": str(source_video) if source_video is not None else None,
+            "source_fps": float(source_fps) if source_fps is not None else float(bvh_fps),
+            "processed_video": processed_video,
+            "inference_padding": SAM3DBODY_INPUT_PADDING,
+            "bvh_sha256": file_sha256(bvh) if bvh.is_file() else None,
+            "postprocess_version": VISION_POSTPROCESS_VERSION,
+            "postprocess_fingerprint": vision_postprocess_fingerprint(cfg),
+            "coord_frame": "z_up",
+            "keypoint_names": list(SMPL_24_JOINT_NAMES),
+            "bvh_file": bvh_file_name,
+            "flight_clearance_m": flight_clr.astype(np.float64).tolist(),
+            "airborne_frame_ratio": float(np.mean(is_air)),
+        },
+    )
+
+
+def repostprocess_cached_bvh(
+    entry_dir: str | Path,
+    video_path: str | Path,
+    config_path: str | Path | None = DEFAULT_CONFIG_PATH,
+    *,
+    render_preview: bool = False,
+) -> HumanMotionData:
+    """Refresh Layer-2 motion.npz from a valid cached Layer-1 BVH without rerunning GPU inference."""
+    entry = Path(entry_dir)
+    bvh_file = entry / "motion_lafan1.bvh"
+    if not bvh_file.is_file():
+        raise FileNotFoundError(f"Cached BVH not found: {bvh_file}")
+    cfg = load_vision_config(config_path) if config_path else VisionConfig()
+    src_video = Path(video_path)
+    src_fps: float | None = None
+    if src_video.is_file():
+        try:
+            src_fps = probe_video(src_video).fps
+        except (OSError, RuntimeError):
+            src_fps = None
+    motion = postprocess_lafan_bvh(
+        bvh_file,
+        cfg,
+        source_video=src_video,
+        source_fps=src_fps,
+        bvh_file_name=bvh_file.name,
+    )
+    preview_path: Path | None = entry / "preview_2d3d.jpg"
+    if render_preview and src_video.is_file():
+        preview_path = render_preview_sheet(
+            video_path=src_video,
+            motion=motion,
+            out_image_path=entry / "preview_2d3d.jpg",
+        )
+    elif not preview_path.is_file():
+        preview_path = None
+    save_vision_cache_entry(
+        entry_dir=entry,
+        video_path=src_video,
+        motion=motion,
+        bvh_path=bvh_file,
+        preview_path=preview_path,
+        backend=SAM3DBODY_BACKEND,
+    )
+    return motion
 
 
 def extract_human_motion(
@@ -64,39 +167,16 @@ def extract_human_motion(
             proc_video, Path(directory) / "inference_input.mp4", (meta_in.width, meta_in.height),
         )
         backend.extract_bvh(inference_video, temporary_bvh)
-        smpl24_raw, bvh_fps, _ = lafan_bvh_to_smpl24_zup(temporary_bvh, cfg.postprocess)
+        motion = postprocess_lafan_bvh(
+            temporary_bvh,
+            cfg,
+            source_video=src_video,
+            source_fps=meta_in.fps,
+            processed_video=processed_video,
+            bvh_file_name=bvh_path.name if export_bvh else None,
+        )
         if export_bvh:
             temporary_bvh.replace(bvh_path)
-    smpl24, foot_contact, root_transl = stabilize_smpl24_zup(
-        smpl24_raw, fps=bvh_fps, post_cfg=cfg.postprocess, fc_cfg=cfg.foot_contact
-    )
-    flight_clr, is_air, _ = estimate_smpl24_flight_clearance(smpl24, fps=bvh_fps)
-    global_orient, body_pose = compute_smpl24_orientations(smpl24)
-    motion = HumanMotionData(
-        fps=float(bvh_fps),
-        model_type="smpl",
-        root_transl=root_transl.astype(np.float32),
-        global_orient=global_orient.astype(np.float32),
-        body_pose=body_pose.astype(np.float32),
-        betas=np.zeros((10,), dtype=np.float32),
-        foot_contact=foot_contact.astype(np.float32),
-        keypoints_3d=smpl24.astype(np.float32),
-        metadata={
-            "backend": SAM3DBODY_BACKEND,
-            "smoothing": cfg.sam3dbody.smoothing,
-            "bw_cutoff_hz": float(cfg.sam3dbody.bw_cutoff),
-            "refined_pose": bool(cfg.sam3dbody.refined_pose),
-            "source_video": str(src_video),
-            "source_fps": meta_in.fps,
-            "processed_video": processed_video,
-            "inference_padding": SAM3DBODY_INPUT_PADDING,
-            "coord_frame": "z_up",
-            "keypoint_names": list(SMPL_24_JOINT_NAMES),
-            "bvh_file": bvh_path.name if export_bvh else None,
-            "flight_clearance_m": flight_clr.astype(np.float64).tolist(),
-            "airborne_frame_ratio": float(np.mean(is_air)),
-        },
-    )
 
     written = {"human_motion_npz": save_human_motion(motion, out_root / "motion.npz")}
     if export_bvh:
@@ -141,6 +221,7 @@ def extract_vision_batch(
     if not videos:
         raise ValueError("No videos found to extract.")
 
+    cfg = load_vision_config(config_path) if config_path else VisionConfig()
     results: list[dict[str, str]] = []
     for video in videos:
         entry_dir = vision_entry_dir(
@@ -156,6 +237,8 @@ def extract_vision_batch(
                 store_root=store_root,
                 raw_videos_root=raw_videos_root,
                 require_current_preprocessing=True,
+                require_current_postprocess=True,
+                vision_config=cfg,
             )
             if cached is not None:
                 results.append(
@@ -167,6 +250,44 @@ def extract_vision_batch(
                     }
                 )
                 continue
+
+            cached_bvh = load_cached_vision_bvh(
+                video_path=video,
+                backend=SAM3DBODY_BACKEND,
+                store_root=store_root,
+                raw_videos_root=raw_videos_root,
+                require_current_preprocessing=True,
+            )
+            if cached_bvh is not None:
+                try:
+                    repostprocess_cached_bvh(
+                        entry_dir=cached_bvh[1],
+                        video_path=video,
+                        config_path=config_path,
+                        render_preview=False,
+                    )
+                    results.append(
+                        {
+                            "video": str(video),
+                            "entry_dir": str(entry_dir),
+                            "motion_npz": str(entry_dir / "motion.npz"),
+                            "status": "repostprocessed",
+                        }
+                    )
+                    continue
+                except Exception as exc:
+                    if not continue_on_error:
+                        raise
+                    results.append(
+                        {
+                            "video": str(video),
+                            "entry_dir": str(entry_dir),
+                            "motion_npz": "",
+                            "status": "failed",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    continue
 
         try:
             written: dict[str, Path] = {}
