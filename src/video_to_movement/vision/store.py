@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import shutil
@@ -21,7 +20,8 @@ from .config import (
     SAM3DBODY_INPUT_PADDING,
     VISION_POSTPROCESS_VERSION,
     VisionConfig,
-    vision_inference_fingerprint,
+    file_sha256,
+    inference_params_fingerprint,
     vision_inference_params,
     vision_postprocess_fingerprint,
 )
@@ -31,15 +31,6 @@ DEFAULT_RAW_VIDEOS_DIR = Path("data/raw_videos")
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi", ".mkv")
 
 _BACKEND_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
-
-
-def file_sha256(path: str | Path) -> str:
-    """Compute hex SHA-256 of a file using streaming 1 MiB reads."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _safe_backend_name(backend: str) -> str:
@@ -164,43 +155,28 @@ def is_postprocess_current(
     return meta.get("postprocess_fingerprint") == expected_fp
 
 
-def _entry_inference_matches(
-    entry_dir: Path,
-    meta: dict[str, Any] | None,
-    motion_meta: dict[str, Any] | None,
-    vision_config: VisionConfig | None,
+def cache_hashes_match(
+    video: Path, bvh: Path, meta: dict[str, Any], motion_meta: dict[str, Any],
 ) -> bool:
-    """Verify Layer-1 preprocessing & inference settings match the requested VisionConfig."""
-    m_meta = motion_meta
-    if m_meta is None and (entry_dir / "motion.npz").is_file():
-        m_meta = load_human_motion(entry_dir / "motion.npz").metadata or {}
-    m_meta = m_meta or {}
+    """Check both provenance records before reusing or regenerating a cached motion."""
+    if not video.is_file() or meta.get("source_sha256") != file_sha256(video):
+        return False
+    if not bvh.is_file():
+        return not meta.get("bvh_file")  # Allow NPZ-only exports.
+    digest = meta.get("bvh_sha256")
+    return bool(digest and digest == motion_meta.get("bvh_sha256", digest) == file_sha256(bvh))
 
-    padding = (meta or {}).get("inference_padding") or m_meta.get("inference_padding")
-    if padding != SAM3DBODY_INPUT_PADDING:
-        return False
 
-    if vision_config is None:
-        return True
-
-    expected_fp = vision_inference_fingerprint(vision_config)
-    recorded_fp = (meta or {}).get("inference_fingerprint") or m_meta.get("inference_fingerprint")
-    if recorded_fp is not None:
-        return recorded_fp == expected_fp
-
-    # Legacy v1 cache entries lack inference_fingerprint: only accept if config matches default
-    # SAM3DBody settings AND recorded legacy fields (smoothing/bw_cutoff_hz/refined_pose).
-    default_params = vision_inference_params(VisionConfig())
-    expected_params = vision_inference_params(vision_config)
-    if expected_params != default_params:
+def _entry_inference_matches(
+    meta: dict[str, Any], motion_meta: dict[str, Any], vision_config: VisionConfig | None,
+) -> bool:
+    if meta.get("inference_padding") != SAM3DBODY_INPUT_PADDING:
         return False
-    if "smoothing" in m_meta and m_meta["smoothing"] != expected_params["smoothing"]:
+    params = vision_inference_params(vision_config)
+    if meta.get("inference_params") != params:
         return False
-    if "bw_cutoff_hz" in m_meta and abs(float(m_meta["bw_cutoff_hz"]) - float(expected_params["bw_cutoff"])) > 1e-6:
-        return False
-    if "refined_pose" in m_meta and bool(m_meta["refined_pose"]) != bool(expected_params["refined_pose"]):
-        return False
-    return True
+    expected = inference_params_fingerprint(params)
+    return meta.get("inference_fingerprint") == expected == motion_meta.get("inference_fingerprint", expected)
 
 
 def load_cached_vision_bvh(
@@ -224,17 +200,12 @@ def load_cached_vision_bvh(
     if not bvh_file.is_file():
         return None
 
-    meta = read_vision_meta(entry_dir)
-    if verify_sha256:
-        src_video = Path(video_path)
-        if meta is None or not src_video.is_file():
-            return None
-        if meta.get("source_sha256") != file_sha256(src_video):
-            return None
-
-    if require_current_preprocessing and not _entry_inference_matches(
-        entry_dir, meta, None, vision_config
-    ):
+    meta = read_vision_meta(entry_dir) or {}
+    motion_file = entry_dir / "motion.npz"
+    motion_meta = (load_human_motion(motion_file).metadata or {}) if motion_file.is_file() else {}
+    if verify_sha256 and not cache_hashes_match(Path(video_path), bvh_file, meta, motion_meta):
+        return None
+    if require_current_preprocessing and not _entry_inference_matches(meta, motion_meta, vision_config):
         return None
     return bvh_file, entry_dir
 
@@ -261,26 +232,17 @@ def load_cached_vision_motion(
     if not motion_file.is_file():
         return None
 
-    meta = read_vision_meta(entry_dir)
-    if verify_sha256:
-        src_video = Path(video_path)
-        if meta is None or not src_video.is_file():
-            return None
-        if meta.get("source_sha256") != file_sha256(src_video):
-            return None
-
+    meta = read_vision_meta(entry_dir) or {}
     motion = load_human_motion(motion_file)
-    if require_current_preprocessing and not _entry_inference_matches(
-        entry_dir, meta, motion.metadata, vision_config
+    motion_meta = motion.metadata or {}
+    if verify_sha256 and not cache_hashes_match(
+        Path(video_path), entry_dir / "motion_lafan1.bvh", meta, motion_meta
     ):
         return None
-    if require_current_postprocess:
-        if not is_postprocess_current(motion, vision_config):
-            return None
-        bvh_file = entry_dir / "motion_lafan1.bvh"
-        recorded_bvh_sha = (motion.metadata or {}).get("bvh_sha256")
-        if bvh_file.is_file() and recorded_bvh_sha and file_sha256(bvh_file) != recorded_bvh_sha:
-            return None
+    if require_current_preprocessing and not _entry_inference_matches(meta, motion_meta, vision_config):
+        return None
+    if require_current_postprocess and not is_postprocess_current(motion, vision_config):
+        return None
     return motion, entry_dir
 
 

@@ -15,8 +15,9 @@ from .config import (
     SAM3DBODY_INPUT_PADDING,
     VISION_POSTPROCESS_VERSION,
     VisionConfig,
+    file_sha256,
+    inference_params_fingerprint,
     load_vision_config,
-    vision_inference_fingerprint,
     vision_inference_params,
     vision_postprocess_fingerprint,
 )
@@ -27,8 +28,8 @@ from .skeleton import SMPL_24_JOINT_NAMES, compute_smpl24_orientations
 from .store import (
     DEFAULT_RAW_VIDEOS_DIR,
     DEFAULT_VISION_STORE,
+    cache_hashes_match,
     discover_videos,
-    file_sha256,
     load_cached_vision_bvh,
     load_cached_vision_motion,
     read_vision_meta,
@@ -60,11 +61,9 @@ def postprocess_lafan_bvh(
     flight_clr, is_air, _ = estimate_smpl24_flight_clearance(smpl24, fps=bvh_fps)
     global_orient, body_pose = compute_smpl24_orientations(smpl24)
     inf_params = dict(inference_params) if inference_params is not None else vision_inference_params(cfg)
-    inf_fp = (
-        inference_fingerprint
-        if inference_fingerprint is not None
-        else vision_inference_fingerprint(cfg)
-    )
+    inf_fp = inference_params_fingerprint(inf_params)
+    if inference_fingerprint is not None and inference_fingerprint != inf_fp:
+        raise ValueError("Inconsistent BVH inference provenance")
     return HumanMotionData(
         fps=float(bvh_fps),
         model_type="smpl",
@@ -116,27 +115,14 @@ def repostprocess_cached_bvh(
     old_mmeta: dict[str, object] = {}
     if (entry / "motion.npz").is_file():
         old_mmeta = load_human_motion(entry / "motion.npz").metadata or {}
+    src_video = Path(video_path)
+    if not cache_hashes_match(src_video, bvh_file, old_meta, old_mmeta):
+        raise ValueError("Cached video or BVH SHA-256 mismatch")
     preserved_params = old_meta.get("inference_params") or old_mmeta.get("inference_params")
     preserved_fp = old_meta.get("inference_fingerprint") or old_mmeta.get("inference_fingerprint")
-    if preserved_params is None:
-        # Reconstruct exact legacy v1 inference provenance from stored metadata + default SAM3DBody params.
-        preserved_params = vision_inference_params(VisionConfig())
-        if "smoothing" in old_mmeta:
-            preserved_params["smoothing"] = str(old_mmeta["smoothing"])
-        if "bw_cutoff_hz" in old_mmeta:
-            preserved_params["bw_cutoff"] = float(old_mmeta["bw_cutoff_hz"])
-        if "refined_pose" in old_mmeta:
-            preserved_params["refined_pose"] = bool(old_mmeta["refined_pose"])
-        if "inference_padding" in old_mmeta:
-            preserved_params["inference_padding"] = str(old_mmeta["inference_padding"])
-        import hashlib
-        import json
+    if not preserved_params or not preserved_fp:
+        raise ValueError("Missing cached inference provenance")
 
-        preserved_fp = hashlib.sha256(
-            json.dumps(preserved_params, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
-
-    src_video = Path(video_path)
     src_fps: float | None = None
     if old_mmeta.get("source_fps") is not None:
         src_fps = float(old_mmeta["source_fps"])
@@ -153,7 +139,7 @@ def repostprocess_cached_bvh(
         source_fps=src_fps,
         bvh_file_name=bvh_file.name,
         inference_params=preserved_params,
-        inference_fingerprint=str(preserved_fp) if preserved_fp is not None else None,
+        inference_fingerprint=str(preserved_fp),
     )
     preview_path: Path | None = entry / "preview_2d3d.jpg"
     if render_preview and src_video.is_file():
@@ -210,12 +196,16 @@ def extract_human_motion(
         inference_video = pad_video_to_square(
             proc_video, Path(directory) / "inference_input.mp4", (meta_in.width, meta_in.height),
         )
+        params = vision_inference_params(cfg)
         backend.extract_bvh(inference_video, temporary_bvh)
+        if params != vision_inference_params(cfg):
+            raise RuntimeError("SAM3DBody assets changed during inference")
         motion = postprocess_lafan_bvh(
             temporary_bvh,
             cfg,
             source_video=src_video,
             source_fps=meta_in.fps,
+            inference_params=params,
             processed_video=processed_video,
             bvh_file_name=bvh_path.name if export_bvh else None,
         )

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -68,6 +69,41 @@ class VisionConfig:
     foot_contact: FootContactConfig = field(default_factory=FootContactConfig)
 
 
+def file_sha256(path: str | Path) -> str:
+    """Compute hex SHA-256 of a file using streaming 1 MiB reads."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@lru_cache(maxsize=256)
+def _asset_hash(path: Path, identity: tuple[int, ...]) -> str:
+    # Reuse large weight digests across a batch only while file identity is unchanged.
+    return file_sha256(path)
+
+
+def _inference_assets_hash(sam: SAM3DBodyConfig) -> str:
+    root = Path(sam.onnx_dir)
+    assets = {
+        f"models/{p.name}": p for p in root.glob("*")
+        if p.suffix in {".onnx", ".data", ".gguf", ".bin", ".lbs"}
+        and not p.name.startswith("backbone")
+    }
+    assets["backbone"] = root / sam.backbone_name
+    assets["backbone_data"] = root / (sam.backbone_name + ".data")
+    assets["binary"] = Path(sam.binary_path)
+    assets["template"] = Path(sam.bvh_template)
+    hashes = {}
+    for name, path in assets.items():
+        if path.is_file():
+            st = path.stat()
+            identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            hashes[name] = _asset_hash(path.resolve(), identity)
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+
+
 def vision_inference_params(cfg: VisionConfig | None = None) -> dict[str, object]:
     """Return canonical Layer-1 inference settings that determine raw SAM3DBody BVH output."""
     resolved = cfg if cfg is not None else VisionConfig()
@@ -76,6 +112,7 @@ def vision_inference_params(cfg: VisionConfig | None = None) -> dict[str, object
         "inference_padding": SAM3DBODY_INPUT_PADDING,
         "target_fps": float(resolved.target_fps),
         "backbone_name": str(sam.backbone_name),
+        "assets_sha256": _inference_assets_hash(sam),
         "refined_pose": bool(sam.refined_pose),
         "smoothing": str(sam.smoothing),
         "bw_cutoff": float(sam.bw_cutoff),
@@ -86,12 +123,14 @@ def vision_inference_params(cfg: VisionConfig | None = None) -> dict[str, object
     }
 
 
+def inference_params_fingerprint(params: dict[str, object]) -> str:
+    raw = json.dumps(params, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def vision_inference_fingerprint(cfg: VisionConfig | None = None) -> str:
     """Deterministic digest of Layer-1 inference settings affecting raw BVH generation."""
-    raw = json.dumps(
-        vision_inference_params(cfg), sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:16]
+    return inference_params_fingerprint(vision_inference_params(cfg))
 
 
 def vision_postprocess_fingerprint(cfg: VisionConfig | None = None) -> str:

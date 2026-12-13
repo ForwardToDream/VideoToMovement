@@ -15,7 +15,7 @@ data/vision_motions/
 
 ## 常用命令
 
-批量提取并缓存目录下所有视频。源文件 SHA-256 和推理预处理均匹配时复用缓存，重跑加 `--force`。
+`--video` 校验源视频、BVH、推理配置与模型资源指纹。仅后处理变化时复用 BVH，旧缓存缺少资源指纹时重新推理。强制重跑加 `--force`。
 
 ```bash
 .venv/bin/python -m video_to_movement.vision --video data/raw_videos

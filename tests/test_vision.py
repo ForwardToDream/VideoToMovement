@@ -305,9 +305,11 @@ Frame Time: 0.0333333
     # Verify real CPU repostprocess_cached_bvh produces a valid Layer-2 motion.npz with version stamp
     from video_to_movement.vision import (
         VISION_POSTPROCESS_VERSION,
+        VisionConfig,
         is_postprocess_current,
-        load_cached_vision_motion,
+        postprocess_lafan_bvh,
         repostprocess_cached_bvh,
+        save_vision_cache_entry,
     )
 
     entry = tmp_path / "cache_entry"
@@ -315,7 +317,11 @@ Frame Time: 0.0333333
     (entry / "motion_lafan1.bvh").write_text(bvh_text, encoding="utf-8")
     dummy_vid = tmp_path / "dummy.mp4"
     dummy_vid.write_bytes(b"fake")
+    raw = entry / "motion_lafan1.bvh"
+    original = postprocess_lafan_bvh(raw, VisionConfig(target_fps=60.0))
+    save_vision_cache_entry(entry, dummy_vid, original, bvh_path=raw)
     refreshed = repostprocess_cached_bvh(entry, dummy_vid, config_path=None, render_preview=False)
+    assert refreshed.metadata["inference_fingerprint"] == original.metadata["inference_fingerprint"]
     assert refreshed.metadata["postprocess_version"] == VISION_POSTPROCESS_VERSION
     assert is_postprocess_current(refreshed)
     assert (entry / "motion.npz").is_file()
@@ -480,6 +486,8 @@ def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch
         VISION_POSTPROCESS_VERSION,
         load_cached_vision_bvh,
         load_vision_config,
+        vision_inference_fingerprint,
+        vision_inference_params,
         vision_postprocess_fingerprint,
     )
 
@@ -488,7 +496,11 @@ def test_vision_store_roundtrip_sha_invalidation_and_batch(tmp_path, monkeypatch
     assert load_cached_vision_motion(
         vid_a, store_root=store_dir, raw_videos_root=raw_dir, require_current_preprocessing=True
     ) is None
-    motion.metadata["inference_padding"] = "black_square"
+    motion.metadata.update(
+        inference_padding="black_square",
+        inference_params=vision_inference_params(default_vcfg),
+        inference_fingerprint=vision_inference_fingerprint(default_vcfg),
+    )
     save_vision_cache_entry(mirrored, vid_a, motion, backend="sam3dbody")
     # Missing postprocess_version must invalidate Layer-2 cache
     assert load_cached_vision_motion(
@@ -611,6 +623,7 @@ def test_vision_layer1_bvh_cache_invalidates_on_inference_config_changes_and_pre
         VisionConfig,
         load_cached_vision_bvh,
         load_cached_vision_motion,
+        repostprocess_cached_bvh,
         save_vision_cache_entry,
         vision_entry_dir,
         vision_inference_fingerprint,
@@ -629,6 +642,9 @@ def test_vision_layer1_bvh_cache_invalidates_on_inference_config_changes_and_pre
     bvh.write_text("dummy-bvh", encoding="utf-8")
 
     cfg_30 = VisionConfig()
+    cfg_30.sam3dbody.onnx_dir = str(tmp_path)
+    weights = tmp_path / (cfg_30.sam3dbody.backbone_name + ".data")
+    weights.write_bytes(b"weights-A")
     motion = HumanMotionData(
         fps=30.0,
         model_type="smpl",
@@ -694,3 +710,20 @@ def test_vision_layer1_bvh_cache_invalidates_on_inference_config_changes_and_pre
     assert load_cached_vision_bvh(
         vid, store_root=store_dir, raw_videos_root=raw_dir, vision_config=cfg_post
     ) == (bvh, entry)
+
+    # Same filename and size, different external ONNX weights.
+    lookup = {"store_root": store_dir, "raw_videos_root": raw_dir, "vision_config": cfg_30}
+    weights.write_bytes(b"weights-B")
+    assert load_cached_vision_bvh(vid, **lookup) is None
+    assert load_cached_vision_motion(vid, **lookup, require_current_preprocessing=True) is None
+    weights.write_bytes(b"weights-A")
+    assert load_cached_vision_bvh(vid, **lookup) == (bvh, entry)
+
+    # A swapped BVH must never be promoted to a trusted NPZ by the fallback path.
+    before = (entry / "meta.json").read_bytes()
+    bvh.write_text("another dance")
+    assert load_cached_vision_motion(vid, **lookup, require_current_postprocess=True) is None
+    assert load_cached_vision_bvh(vid, **lookup) is None
+    with pytest.raises(ValueError, match="SHA-256"):
+        repostprocess_cached_bvh(entry, vid, config_path=None)
+    assert (entry / "meta.json").read_bytes() == before
