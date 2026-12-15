@@ -9,8 +9,8 @@ from urllib import request
 
 import pytest
 
-
 SETUP_DIR = Path(__file__).resolve().parents[1] / "scripts" / "setup"
+MANIFEST = SETUP_DIR.parent / "resources.json"
 CATALOG_PATH = SETUP_DIR.parents[1] / "data" / "raw_videos" / "catalog.json"
 
 
@@ -18,6 +18,7 @@ CATALOG_PATH = SETUP_DIR.parents[1] / "data" / "raw_videos" / "catalog.json"
 def run_setup_script(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     shutil.copytree(SETUP_DIR, repo / "scripts" / "setup")
+    shutil.copyfile(MANIFEST, repo / "scripts" / MANIFEST.name)
     catalog = repo / "data" / "raw_videos" / CATALOG_PATH.name
     catalog.parent.mkdir(parents=True)
     shutil.copyfile(CATALOG_PATH, catalog)
@@ -45,21 +46,50 @@ def test_papers_download_into_reference_and_are_reused(run_setup_script, monkeyp
     monkeypatch.setattr("time.sleep", lambda _: None)
     for _ in range(2):
         run("download_papers.py")
-    papers = list((repo / "reference" / "papers").rglob("*.pdf"))
-    assert papers and len(papers) == len(downloaded_urls)
+    groups = json.loads(MANIFEST.read_text())["papers"]
+    papers = repo / "reference" / "papers"
+    assert sorted(downloaded_urls) == sorted(item["url"] for items in groups.values() for item in items)
+    assert {p.relative_to(papers) for p in papers.rglob("*.pdf")} == {
+        Path(group, item["filename"]) for group, items in groups.items() for item in items
+    }
     assert not (repo / "scripts" / "papers").exists()
+
+
+def test_clone_reuses_manifest_snapshots_and_reports_conflicts(run_setup_script, monkeypatch):
+    repo, _ = run_setup_script
+    groups = json.loads(MANIFEST.read_text())["repositories"]
+    markers = []
+    for group, items in groups.items():
+        for item in items:
+            dest = repo / "reference" / "third_party" / group / item["name"]
+            dest.mkdir(parents=True)
+            marker = dest / ".upstream-source"
+            marker.write_text(f"{item['url']}\n{'a' * 40}\n")
+            markers.append(marker)
+
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    command = ["bash", str(repo / "scripts" / "setup" / "clone_repos.sh")]
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=10)
+    assert result.stdout.count("[SKIP]") == len(markers)
+    markers[0].write_text("unrecognized")
+    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and "Failed    : 1" in result.stdout
+    assert markers[0].read_text() == "unrecognized"
 
 
 @pytest.mark.parametrize(
     ("situation", "folder", "duration"),
-    [("sBM", "short", 12), ("sFM", "long", 48)],
+    [("sBM", "short", 12), ("sFM", "long", 48), ("all", "both", 48)],
 )
 def test_video_group_download_and_reuse(
     run_setup_script, monkeypatch, situation, folder, duration
 ):
     repo, run = run_setup_script
     catalog = json.loads(CATALOG_PATH.read_text())
-    clips = {entry["file"]: entry["id"] for entry in catalog["aist++"] if f"_{situation}_" in entry["id"]}
+    clips = {
+        entry["file"]: entry["id"] for entry in catalog["aist++"]
+        if situation == "all" or f"_{situation}_" in entry["id"]
+    }
     raw = repo / "data" / "raw_videos"
     old_short_video = raw / "short" / "ballet_jazz_gJB_sBM_c01_d07_mJB0_ch01.mp4"
     if folder == "short":
@@ -68,7 +98,7 @@ def test_video_group_download_and_reuse(
     requests = []
 
     def download(url_request, *, timeout):
-        requests.append(Path(url_request.full_url).stem)
+        requests.append(url_request.full_url)
         return io.BytesIO(bytes(500_000))
 
     def probe(command, **kwargs):
@@ -85,9 +115,11 @@ def test_video_group_download_and_reuse(
         expected_downloads.remove("gJB_sBM_c01_d07_mJB0_ch01")
         assert not old_short_video.exists()
         assert (raw / "aistpp/ballet-jazz.mp4").read_bytes() == b"a" * 500_000
-    assert sorted(requests) == sorted(expected_downloads)
+    base_url = json.loads(MANIFEST.read_text())["aist++"]["base_url"]
+    expected_urls = sorted(f"{base_url}/{clip}.mp4" for clip in expected_downloads)
+    assert sorted(requests) == expected_urls
     run("download_dance_videos.py", "--situation", situation)
-    assert sorted(requests) == sorted(expected_downloads)
+    assert sorted(requests) == expected_urls
     assert {p.relative_to(raw).as_posix() for p in raw.rglob("*.mp4")} == set(clips)
 
 

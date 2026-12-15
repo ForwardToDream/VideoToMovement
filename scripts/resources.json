@@ -1,0 +1,285 @@
+{
+  "repositories": {
+    "retargeting": [
+      {"name": "leju-gmr", "url": "https://gitee.com/leju-robot/leju-gmr.git", "lfs": true},
+      {"name": "GMR", "url": "https://github.com/YanjieZe/GMR.git"},
+      {"name": "pyroki", "url": "https://github.com/chungmin99/pyroki.git"},
+      {"name": "mink", "url": "https://github.com/kevinzakka/mink.git"},
+      {"name": "UMR", "url": "https://github.com/hanyang9/UMR.git"},
+      {"name": "CoRe", "url": "https://github.com/tmjeong1103/CoRe.git"},
+      {"name": "holosoma", "url": "https://github.com/amazon-far/holosoma.git"},
+      {"name": "PHUMA", "url": "https://github.com/DAVIAN-Robotics/PHUMA.git"},
+      {"name": "spider", "url": "https://github.com/facebookresearch/spider.git"},
+      {"name": "KDMR", "url": "https://github.com/jojozero1/KDMR.git"},
+      {"name": "FRDV", "url": "https://github.com/DARoSLab/FRDV.git"},
+      {"name": "footskate_reducer", "url": "https://github.com/vt-vl-lab/footskate_reducer.git"}
+    ],
+    "vision": [
+      {"name": "SAM3DBody-cpp", "url": "https://github.com/AmmarkoV/SAM3DBody-cpp.git"},
+      {"name": "toyxyz_RGBMocap", "url": "https://github.com/toyxyz/toyxyz_RGBMocap.git"},
+      {"name": "GVHMR", "url": "https://github.com/zju3dv/GVHMR.git"},
+      {"name": "WHAM", "url": "https://github.com/yohanshin/WHAM.git"},
+      {"name": "ViTPose", "url": "https://github.com/ViTAE-Transformer/ViTPose.git"},
+      {"name": "mmpose", "url": "https://github.com/open-mmlab/mmpose.git"},
+      {"name": "smplx", "url": "https://github.com/vchoutas/smplx.git"}
+    ],
+    "dynamics_and_opt": [
+      {"name": "pinocchio", "url": "https://github.com/stack-of-tasks/pinocchio.git"},
+      {"name": "crocoddyl", "url": "https://github.com/loco-3d/crocoddyl.git"},
+      {"name": "tsid", "url": "https://github.com/stack-of-tasks/tsid.git"},
+      {"name": "mujoco_mpc", "url": "https://github.com/google-deepmind/mujoco_mpc.git"},
+      {"name": "hydrax", "url": "https://github.com/vincekurtz/hydrax.git"},
+      {"name": "judo", "url": "https://github.com/rai-opensource/judo.git"}
+    ],
+    "control_and_rl": [
+      {"name": "supermimic", "url": "https://github.com/HybridRobotics/supermimic.git"},
+      {"name": "mjlab_research", "url": "https://github.com/HybridRobotics/mjlab_research.git"},
+      {"name": "expressive-humanoid", "url": "https://github.com/chengxuxin/expressive-humanoid.git"},
+      {"name": "ASAP", "url": "https://github.com/LeCAR-Lab/ASAP.git"},
+      {"name": "TWIST", "url": "https://github.com/YanjieZe/TWIST.git"},
+      {"name": "PBHC", "url": "https://github.com/TeleHuman/PBHC.git"},
+      {"name": "HOVER", "url": "https://github.com/NVlabs/HOVER.git"},
+      {"name": "GR00T-WholeBodyControl", "url": "https://github.com/NVlabs/GR00T-WholeBodyControl.git"},
+      {"name": "LejuLab-Train", "url": "https://github.com/LejuRobotics/LejuLab-Train.git"},
+      {"name": "LejuLab-Deploy", "url": "https://github.com/LejuRobotics/LejuLab-Deploy.git"},
+      {"name": "roban_model_and_sim", "url": "https://github.com/LejuRobotics/roban_model_and_sim.git"},
+      {"name": "ProtoMotions", "url": "https://github.com/NVlabs/ProtoMotions.git"},
+      {"name": "GMT", "url": "https://github.com/zixuan417/humanoid-general-motion-tracking.git"},
+      {"name": "Humanoid-UniTracker", "url": "https://github.com/yinkangning0124/Humanoid-UniTracker.git"},
+      {"name": "OpenTrack", "url": "https://github.com/GalaxyGeneralRobotics/OpenTrack.git"}
+    ]
+  },
+  "papers": {
+    "01_vision_3d_pose": [
+      {
+        "filename": "2022_ViTPose_2204.12484.pdf",
+        "url": "https://arxiv.org/pdf/2204.12484.pdf",
+        "title": "ViTPose: Simple Vision Transformer Baselines for Human Pose Estimation"
+      },
+      {
+        "filename": "2022_ViTPosePlusPlus_2212.04246.pdf",
+        "url": "https://arxiv.org/pdf/2212.04246.pdf",
+        "title": "ViTPose++: Vision Transformer for Generic Body Pose Estimation"
+      },
+      {
+        "filename": "2019_SMPLX_1904.05866.pdf",
+        "url": "https://arxiv.org/pdf/1904.05866.pdf",
+        "title": "Expressive Body Capture: 3D Hands, Face, and Body from a Single Image (SMPL-X)"
+      },
+      {
+        "filename": "2023_SLAHMR_2302.12827.pdf",
+        "url": "https://arxiv.org/pdf/2302.12827.pdf",
+        "title": "Decoupling Human and Camera Motion from Videos in the Wild (SLAHMR)"
+      },
+      {
+        "filename": "2023_WHAM_2312.07530.pdf",
+        "url": "https://arxiv.org/pdf/2312.07530.pdf",
+        "title": "WHAM: Reconstructing World-grounded Humans with Accurate 3D Motion"
+      },
+      {
+        "filename": "2024_TRAM_2403.17346.pdf",
+        "url": "https://arxiv.org/pdf/2403.17346.pdf",
+        "title": "TRAM: Global Trajectory and Motion of 3D Humans from in-the-wild Videos"
+      },
+      {
+        "filename": "2024_GVHMR_2409.06662.pdf",
+        "url": "https://arxiv.org/pdf/2409.06662.pdf",
+        "title": "World-Grounded Human Motion Recovery via Gravity-View Coordinates (GVHMR)"
+      }
+    ],
+    "02_motion_retargeting": [
+      {
+        "filename": "2025_GMR_RetargetingMatters_2510.02252.pdf",
+        "url": "https://arxiv.org/pdf/2510.02252.pdf",
+        "title": "Retargeting Matters: General Motion Retargeting for Humanoid Motion Tracking"
+      },
+      {
+        "filename": "2025_PyRoki_2505.03728.pdf",
+        "url": "https://arxiv.org/pdf/2505.03728.pdf",
+        "title": "PyRoki: A Modular Toolkit for Robot Kinematic Optimization"
+      },
+      {
+        "filename": "2026_UMR_2609.02134.pdf",
+        "url": "https://arxiv.org/pdf/2609.02134.pdf",
+        "title": "Unified Motion Retargeting for Humanoids with Learned Point Cloud Correspondence (UMR)"
+      },
+      {
+        "filename": "2023_PHC_2305.06456.pdf",
+        "url": "https://arxiv.org/pdf/2305.06456.pdf",
+        "title": "Perpetual Humanoid Control for Real-time Simulated Avatars (PHC)"
+      },
+      {
+        "filename": "2025_OmniRetarget_2509.26633.pdf",
+        "url": "https://arxiv.org/pdf/2509.26633.pdf",
+        "title": "OmniRetarget: Interaction-Preserving Data Generation for Humanoid Whole-Body Loco-Manipulation and Scene Interaction"
+      },
+      {
+        "filename": "2025_PHUMA_2510.26236.pdf",
+        "url": "https://arxiv.org/pdf/2510.26236.pdf",
+        "title": "PHUMA: Physically Reliable Humanoid Locomotion Dataset"
+      },
+      {
+        "filename": "2025_SPIDER_2511.09484.pdf",
+        "url": "https://arxiv.org/pdf/2511.09484.pdf",
+        "title": "SPIDER: Scalable Physics-Informed DExterous Retargeting"
+      },
+      {
+        "filename": "2026_KDMR_2603.09956.pdf",
+        "url": "https://arxiv.org/pdf/2603.09956.pdf",
+        "title": "KDMR: Kinodynamic Motion Retargeting for Humanoid Locomotion via Multi-Contact Whole-Body Trajectory Optimization"
+      },
+      {
+        "filename": "2026_Human2Humanoid_2606.03476.pdf",
+        "url": "https://arxiv.org/pdf/2606.03476.pdf",
+        "title": "Human2Humanoid: Physics-Aware Cross-Morphology Motion Retargeting for Humanoid Robots"
+      },
+      {
+        "filename": "2026_PriMoRetarget_2610.12642.pdf",
+        "url": "https://arxiv.org/pdf/2610.12642.pdf",
+        "title": "PriMoRetarget: Humanoid Motion Transfer Through Prioritized Motion Retargeting"
+      },
+      {
+        "filename": "2026_FRDV_2610.28470.pdf",
+        "url": "https://arxiv.org/pdf/2610.28470.pdf",
+        "title": "FRDV: Fast Retargeting with Dynamics Validation for Scalable Humanoid Robot Learning"
+      }
+    ],
+    "03_trajectory_optimization": [
+      {
+        "filename": "2017_TOPPRA_1707.07239.pdf",
+        "url": "https://arxiv.org/pdf/1707.07239.pdf",
+        "title": "TOPP-RA: A New Approach to Time-Optimal Path Parameterization based on Reachability Analysis"
+      },
+      {
+        "filename": "2018_Pinocchio_Derivatives_1803.06554.pdf",
+        "url": "https://arxiv.org/pdf/1803.06554.pdf",
+        "title": "Analytical Derivatives of Rigid Body Dynamics Algorithms"
+      },
+      {
+        "filename": "2019_Crocoddyl_1909.04947.pdf",
+        "url": "https://arxiv.org/pdf/1909.04947.pdf",
+        "title": "Crocoddyl: An Efficient and Versatile Framework for Multi-Contact Optimal Control"
+      },
+      {
+        "filename": "2022_PredictiveSampling_MJPC_2212.00541.pdf",
+        "url": "https://arxiv.org/pdf/2212.00541.pdf",
+        "title": "Predictive Sampling: Real-time Behaviour Synthesis with MuJoCo"
+      },
+      {
+        "filename": "2025_ROM_CI_MPC_2502.15630.pdf",
+        "url": "https://arxiv.org/pdf/2502.15630.pdf",
+        "title": "Reduced-Order Model Guided Contact-Implicit Model Predictive Control for Humanoid Locomotion"
+      },
+      {
+        "filename": "2025_Judo_SamplingMPC_2506.17184.pdf",
+        "url": "https://arxiv.org/pdf/2506.17184.pdf",
+        "title": "Judo: A User-Friendly Open-Source Package for Sampling-Based Model Predictive Control"
+      },
+      {
+        "filename": "2025_ReferenceFree_SamplingMPC_2511.19204.pdf",
+        "url": "https://arxiv.org/pdf/2511.19204.pdf",
+        "title": "Reference-Free Sampling-Based Model Predictive Control"
+      }
+    ],
+    "04_control_and_rl_tracking": [
+      {
+        "filename": "2026_SuperMimic_2610.28480.pdf",
+        "url": "https://arxiv.org/pdf/2610.28480",
+        "title": "SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model"
+      },
+      {
+        "filename": "2015_TSID_1508.06575.pdf",
+        "url": "https://arxiv.org/pdf/1508.06575.pdf",
+        "title": "Prioritized motion-force control of constrained fully-actuated robots: Task Space Inverse Dynamics (TSID)"
+      },
+      {
+        "filename": "2024_ExBody_2402.16796.pdf",
+        "url": "https://arxiv.org/pdf/2402.16796.pdf",
+        "title": "Expressive Whole-Body Control for Humanoid Robots (ExBody)"
+      },
+      {
+        "filename": "2024_H2O_2403.04436.pdf",
+        "url": "https://arxiv.org/pdf/2403.04436.pdf",
+        "title": "Learning Human-to-Humanoid Real-Time Whole-Body Teleoperation (H2O)"
+      },
+      {
+        "filename": "2024_OmniH2O_2406.08858.pdf",
+        "url": "https://arxiv.org/pdf/2406.08858.pdf",
+        "title": "OmniH2O: Universal and Dexterous Human-to-Humanoid Whole-Body Teleoperation and Learning"
+      },
+      {
+        "filename": "2024_HumanPlus_2406.10454.pdf",
+        "url": "https://arxiv.org/pdf/2406.10454.pdf",
+        "title": "HumanPlus: Humanoid Shadowing and Imitation from Humans"
+      },
+      {
+        "filename": "2024_HOVER_2410.21229.pdf",
+        "url": "https://arxiv.org/pdf/2410.21229.pdf",
+        "title": "HOVER: Versatile Neural Whole-Body Controller for Humanoid Robots"
+      },
+      {
+        "filename": "2024_ExBody2_2412.13196.pdf",
+        "url": "https://arxiv.org/pdf/2412.13196.pdf",
+        "title": "ExBody2: Advanced Expressive Humanoid Whole-Body Control"
+      },
+      {
+        "filename": "2025_ASAP_2502.01143.pdf",
+        "url": "https://arxiv.org/pdf/2502.01143.pdf",
+        "title": "ASAP: Aligning Simulation and Real-World Physics for Learning Agile Humanoid Whole-Body Skills"
+      },
+      {
+        "filename": "2025_TWIST_2505.02833.pdf",
+        "url": "https://arxiv.org/pdf/2505.02833.pdf",
+        "title": "TWIST: Teleoperated Whole-Body Imitation System"
+      },
+      {
+        "filename": "2025_KungfuBot_PBHC_2506.12851.pdf",
+        "url": "https://arxiv.org/pdf/2506.12851.pdf",
+        "title": "KungfuBot: Physics-Based Humanoid Whole-Body Control for Learning Highly-Dynamic Skills"
+      },
+      {
+        "filename": "2025_BeyondMimic_2508.08241.pdf",
+        "url": "https://arxiv.org/pdf/2508.08241.pdf",
+        "title": "BeyondMimic: From Motion Tracking to Versatile Humanoid Control via Guided Diffusion"
+      },
+      {
+        "filename": "2025_Motivo_2504.11054.pdf",
+        "url": "https://arxiv.org/pdf/2504.11054.pdf",
+        "title": "Zero-Shot Whole-Body Humanoid Control via Behavioral Foundation Models (Meta Motivo)"
+      },
+      {
+        "filename": "2025_GMT_2506.14770.pdf",
+        "url": "https://arxiv.org/pdf/2506.14770.pdf",
+        "title": "GMT: General Motion Tracking for Humanoid Whole-Body Control"
+      },
+      {
+        "filename": "2025_UniTracker_2507.07356.pdf",
+        "url": "https://arxiv.org/pdf/2507.07356.pdf",
+        "title": "UniTracker: Learning Universal Whole-Body Motion Tracker for Humanoid Robots"
+      },
+      {
+        "filename": "2025_Any2Track_2509.13833.pdf",
+        "url": "https://arxiv.org/pdf/2509.13833.pdf",
+        "title": "Any2Track: Track Any Motions Under Any Disturbances"
+      },
+      {
+        "filename": "2025_BFMZero_2511.04131.pdf",
+        "url": "https://arxiv.org/pdf/2511.04131.pdf",
+        "title": "BFM-Zero: A Promptable Behavioral Foundation Model for Humanoid Control Using Unsupervised RL"
+      },
+      {
+        "filename": "2025_SONIC_2511.07820.pdf",
+        "url": "https://arxiv.org/pdf/2511.07820.pdf",
+        "title": "SONIC: Supersizing Motion Tracking for Natural Humanoid Whole-Body Control"
+      }
+    ]
+  },
+  "aist++": {
+    "base_url": "https://aistdancedb.ongaaccel.jp/v1.0.0/video/10M",
+    "default_situation": "sFM",
+    "situations": {
+      "sBM": {"legacy_dir": "short", "min_duration": 0.0},
+      "sFM": {"legacy_dir": "long", "min_duration": 30.0}
+    }
+  }
+}

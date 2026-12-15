@@ -1,6 +1,6 @@
 # 上游参考源码
 
-[下载清单](../../scripts/setup/clone_repos.sh) 记录上游地址和本地目录。每个快照的 `.upstream-source` 记录来源和提交。
+[下载清单](../../scripts/resources.json) 的 `repositories` 记录上游地址、本地目录与 LFS 选项。每个快照的 `.upstream-source` 记录来源和提交。
 
 | 目录 | 用途 |
 | --- | --- |

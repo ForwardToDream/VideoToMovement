@@ -1,6 +1,6 @@
 # 参考论文
 
-[下载清单](../../scripts/setup/download_papers.py) 记录 PDF 标题、来源与保存路径。
+[下载清单](../../scripts/resources.json) 的 `papers` 记录 PDF 标题、来源与保存路径。
 
 - `01_vision_3d_pose/` · 人体姿态与全局运动恢复
 - `02_motion_retargeting/` · 运动重定向

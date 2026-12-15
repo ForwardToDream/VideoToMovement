@@ -15,10 +15,10 @@ import urllib.request
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT_DIR / "data" / "raw_videos"
-AIST_VIDEO_BASE = "https://aistdancedb.ongaaccel.jp/v1.0.0/video/10M"
+AIST = json.loads((ROOT_DIR / "scripts" / "resources.json").read_text(encoding="utf-8"))["aist++"]
 USER_AGENT = "VideoToMovement-DatasetDownloader/0.1"
 
-GROUPS = {"sBM": ("short", 0.0), "sFM": ("long", 30.0)}
+GROUPS = AIST["situations"]
 
 
 def validate_mp4_with_ffprobe(
@@ -65,7 +65,7 @@ def prepare_clip(out_path: pathlib.Path, sequence: str, min_duration: float, old
             legacy.replace(out_path)
             return True, f"RENAMED ({info})"
 
-    url = f"{AIST_VIDEO_BASE}/{sequence}.mp4"
+    url = f"{AIST['base_url']}/{sequence}.mp4"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=".download-") as temp_dir:
@@ -88,37 +88,32 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--situation",
-        choices=sorted(GROUPS),
-        default="sFM",
-        help="AIST filming situation: sFM (Advanced 64-beat, ~15-48s) or sBM (Basic 16-beat, ~12s).",
+        choices=["all", *sorted(GROUPS)],
+        default=AIST["default_situation"],
+        help="AIST filming situation (default: %(default)s).",
     )
     parser.add_argument(
         "--min-duration",
         "--min_duration",
         type=float,
         default=None,
-        help="Minimum clip duration in seconds (defaults to 30.0 for sFM, 0.0 for sBM).",
+        help="Minimum clip duration in seconds (defaults to the configured situation minimum).",
     )
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    if shutil.which("ffprobe") is None:
-        print("ffprobe is required to validate dance videos.", file=sys.stderr)
-        return 1
-
-    group, default_min_duration = GROUPS[args.situation]
-    min_duration = default_min_duration if args.min_duration is None else args.min_duration
+def download_group(code: str, clips: list[dict], min_duration: float | None) -> bool:
+    situation = GROUPS[code]
+    group = situation["legacy_dir"]
+    if min_duration is None:
+        min_duration = situation["min_duration"]
     if not math.isfinite(min_duration) or min_duration < 0:
         print("Minimum duration must be finite and nonnegative.", file=sys.stderr)
-        return 1
+        return False
 
-    catalog = json.loads((OUT_DIR / "catalog.json").read_text(encoding="utf-8"))
-    clips = [entry for entry in catalog["aist++"] if entry["id"].split("_")[1] == args.situation]
     if not clips:
         print(f"No {group} videos in the catalog.", file=sys.stderr)
-        return 1
+        return False
     passed = 0
     for index, entry in enumerate(clips, start=1):
         out_path = OUT_DIR / entry["file"]
@@ -129,7 +124,23 @@ def main() -> int:
         passed += int(ok)
 
     print(f"\nSummary: {passed}/{len(clips)} {group} videos ready")
-    return 0 if passed == len(clips) else 1
+    return passed == len(clips)
+
+
+def main() -> int:
+    args = parse_args()
+    if shutil.which("ffprobe") is None:
+        print("ffprobe is required to validate dance videos.", file=sys.stderr)
+        return 1
+
+    catalog = json.loads((OUT_DIR / "catalog.json").read_text(encoding="utf-8"))
+    codes = GROUPS if args.situation == "all" else [args.situation]
+    status = 0
+    for code in codes:
+        clips = [entry for entry in catalog["aist++"] if entry["id"].split("_")[1] == code]
+        if not download_group(code, clips, args.min_duration):
+            status = 1
+    return status
 
 
 if __name__ == "__main__":

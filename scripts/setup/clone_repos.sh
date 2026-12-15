@@ -18,22 +18,35 @@ clone_into_place() (
   local dest="$2"
   local allow_lfs="$3"
   local category_dir="${dest%/*}"
-  local staging_dir staged_repo
+  local staging_dir staged_repo attempt
 
   mkdir -p "${category_dir}" || exit 1
   staging_dir="$(mktemp -d "${category_dir}/.${dest##*/}.XXXXXX")" || exit 1
   trap 'rm -rf -- "${staging_dir}"' EXIT
   staged_repo="${staging_dir}/${dest##*/}"
 
-  if [ "${allow_lfs}" = "1" ]; then
-    if ! git clone --depth 1 "${url}" "${staged_repo}"; then
+  for attempt in 1 2; do
+    rm -rf -- "${staged_repo}"
+    if [ "${allow_lfs}" = "1" ]; then
+      if git clone --depth 1 "${url}" "${staged_repo}"; then
+        break
+      fi
       rm -rf -- "${staged_repo}"
       echo "[RETRY] ${dest##*/} with GIT_LFS_SKIP_SMUDGE=1"
-      GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 "${url}" "${staged_repo}" || exit 1
+      if GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 "${url}" "${staged_repo}"; then
+        break
+      fi
+    else
+      if GIT_LFS_SKIP_SMUDGE=1 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --depth 1 "${url}" "${staged_repo}"; then
+        break
+      fi
     fi
-  else
-    GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 "${url}" "${staged_repo}" || exit 1
-  fi
+    if [ "${attempt}" -eq 2 ]; then
+      exit 1
+    fi
+    echo "[RETRY] ${dest##*/} (attempt 2/2)"
+    sleep 2
+  done
 
   python3 "${SCRIPT_DIR}/export_snapshot.py" "${staged_repo}" "${url}" --staged || exit 1
   mv -n -- "${staged_repo}" "${category_dir}/" && [ ! -e "${staged_repo}" ]
@@ -63,73 +76,92 @@ migrate_checkout() (
   python3 "${SCRIPT_DIR}/export_snapshot.py" "${dest}" "${url}" --backup "${BACKUP_DIR}"
 )
 
-clone_repo() {
-  local category="$1"
-  local name="$2"
-  local url="$3"
-  local allow_lfs="${4:-0}"
-  local dest="${TP_DIR}/${category}/${name}"
+MAX_JOBS="${CLONE_MAX_JOBS:-4}"
+if ! [[ "${MAX_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CLONE_MAX_JOBS must be a positive integer" >&2
+  exit 1
+fi
 
-  if is_snapshot "${dest}" "${url}"; then
-    echo "[SKIP] ${category}/${name} (snapshot exists)"
-    SKIPPED+=("${category}/${name}")
-    return 0
-  fi
+STATUS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clone_repos_status.XXXXXX")" || exit 1
+trap 'rm -rf -- "${STATUS_DIR}"' EXIT
+JOBS=()
+
+run_repo_job() {
+  local dest="$1" url="$2" allow_lfs="$3" status_file="$4"
+  local result=FAIL
 
   if [ ! -L "${dest}" ] && [ -e "${dest}/.git" ]; then
     if migrate_checkout "${dest}" "${url}"; then
-      MIGRATED+=("${category}/${name}")
-    else
-      FAILED+=("${category}/${name} (${dest})")
+      result=MIGRATED
     fi
-    return 0
-  fi
-
-  if [ -e "${dest}" ] || [ -L "${dest}" ]; then
-    echo "[FAIL] ${category}/${name}: destination exists without a recognized checkout or snapshot"
-    FAILED+=("${category}/${name} (${dest})")
-    return 0
-  fi
-
-  echo "[CLONE] ${category}/${name} <- ${url}"
-  if clone_into_place "${url}" "${dest}" "${allow_lfs}"; then
-    CLONED+=("${category}/${name}")
+  elif [ -e "${dest}" ] || [ -L "${dest}" ]; then
+    echo "[FAIL] ${dest}: destination exists without a recognized checkout or snapshot"
   else
-    echo "[FAIL] ${category}/${name}"
-    FAILED+=("${category}/${name} (${url})")
+    echo "[CLONE] ${dest##*/} <- ${url}"
+    if clone_into_place "${url}" "${dest}" "${allow_lfs}"; then
+      result=CLONED
+    fi
   fi
+  printf '%s\n' "${result}" > "${status_file}"
 }
 
-# retargeting (leju-gmr is Priority #1; keep LFS/assets intact if possible)
-clone_repo "retargeting" "leju-gmr" "https://gitee.com/leju-robot/leju-gmr.git" 1
-clone_repo "retargeting" "GMR"      "https://github.com/YanjieZe/GMR.git" 0
-clone_repo "retargeting" "pyroki"   "https://github.com/chungmin99/pyroki.git" 0
-clone_repo "retargeting" "mink"     "https://github.com/kevinzakka/mink.git" 0
-clone_repo "retargeting" "UMR"      "https://github.com/hanyang9/UMR.git" 0
-clone_repo "retargeting" "CoRe"     "https://github.com/tmjeong1103/CoRe.git" 0
+clone_repo() {
+  local path="$1/$2" url="$3" allow_lfs="$4"
+  local dest="${TP_DIR}/${path}"
+  if is_snapshot "${dest}" "${url}"; then
+    SKIPPED+=("${path}")
+    return
+  fi
+  while [ "$(jobs -rp | wc -l)" -ge "${MAX_JOBS}" ]; do
+    wait -n 2>/dev/null || sleep 0.2
+  done
+  local idx="${#JOBS[@]}"
+  JOBS+=("${path}")
+  run_repo_job "${dest}" "${url}" "${allow_lfs}" "${STATUS_DIR}/${idx}" &
+}
 
-# vision
-clone_repo "vision" "SAM3DBody-cpp" "https://github.com/AmmarkoV/SAM3DBody-cpp.git" 0
-clone_repo "vision" "toyxyz_RGBMocap" "https://github.com/toyxyz/toyxyz_RGBMocap.git" 0
-clone_repo "vision" "GVHMR"   "https://github.com/zju3dv/GVHMR.git" 0
-clone_repo "vision" "WHAM"    "https://github.com/yohanshin/WHAM.git" 0
-clone_repo "vision" "ViTPose" "https://github.com/ViTAE-Transformer/ViTPose.git" 0
-clone_repo "vision" "mmpose"  "https://github.com/open-mmlab/mmpose.git" 0
-clone_repo "vision" "smplx"   "https://github.com/vchoutas/smplx.git" 0
+collect_jobs() {
+  wait
+  local idx result
+  for idx in "${!JOBS[@]}"; do
+    IFS= read -r result < "${STATUS_DIR}/${idx}" || result=FAIL
+    case "${result}" in
+      CLONED)   CLONED+=("${JOBS[idx]}") ;;
+      MIGRATED) MIGRATED+=("${JOBS[idx]}") ;;
+      *)        FAILED+=("${JOBS[idx]}") ;;
+    esac
+  done
+}
 
-# dynamics_and_opt
-clone_repo "dynamics_and_opt" "pinocchio" "https://github.com/stack-of-tasks/pinocchio.git" 0
-clone_repo "dynamics_and_opt" "crocoddyl" "https://github.com/loco-3d/crocoddyl.git" 0
-clone_repo "dynamics_and_opt" "tsid"      "https://github.com/stack-of-tasks/tsid.git" 0
+repositories="$(python3 - "${SCRIPT_DIR}/../resources.json" <<'PYTHON'
+import json
+import re
+import sys
 
-# control_and_rl
-clone_repo "control_and_rl" "supermimic"          "https://github.com/HybridRobotics/supermimic.git" 0
-clone_repo "control_and_rl" "mjlab_research"     "https://github.com/HybridRobotics/mjlab_research.git" 0
-clone_repo "control_and_rl" "expressive-humanoid" "https://github.com/chengxuxin/expressive-humanoid.git" 0
-clone_repo "control_and_rl" "ASAP"                "https://github.com/LeCAR-Lab/ASAP.git" 0
-clone_repo "control_and_rl" "TWIST"               "https://github.com/YanjieZe/TWIST.git" 0
-clone_repo "control_and_rl" "PBHC"                "https://github.com/TeleHuman/PBHC.git" 0
-clone_repo "control_and_rl" "HOVER"               "https://github.com/NVlabs/HOVER.git" 0
+with open(sys.argv[1], encoding="utf-8") as manifest:
+    groups = json.load(manifest)["repositories"]
+for category, entries in groups.items():
+    names = set()
+    for entry in entries:
+        name, url = entry["name"], entry["url"]
+        lfs = entry.get("lfs", False)
+        if name in names:
+            sys.exit(f"Duplicate repository: {category}/{name}")
+        names.add(name)
+        if not all(re.fullmatch(r"[\w-][\w.-]*", part) for part in (category, name)):
+            sys.exit(f"Invalid repository destination: {category}/{name}")
+        if not re.fullmatch(r"https://\S+", url) or not isinstance(lfs, bool):
+            sys.exit(f"Invalid repository settings: {category}/{name}")
+        print(category, name, url, int(lfs), sep="\t")
+PYTHON
+)" || exit 1
+
+while IFS=$'\t' read -r category name url allow_lfs; do
+  [ -n "${category}" ] || continue
+  clone_repo "${category}" "${name}" "${url}" "${allow_lfs}"
+done <<< "${repositories}"
+
+collect_jobs
 
 echo ""
 echo "=== Source Snapshot Summary ==="
