@@ -8,6 +8,7 @@ All robot morphology, geometry, joint limits, and weights are read exclusively f
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Dict
 
@@ -28,33 +29,56 @@ from .canonical import CanonicalMotionTargets, extract_canonical_targets
 from .config import RetargetingConfig, RobotSpec, UnifiedKinodynamicConfig
 
 
+_TRIU_CACHE: Dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _banded_indices(kd: int, nv: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    key = (kd, nv)
+    cached = _TRIU_CACHE.get(key)
+    if cached is not None:
+        return cached
+    iu, ju = np.triu_indices(nv)
+    diag_r = kd + iu - ju
+    rows = np.arange(nv)[:, None]
+    cols = np.arange(nv)[None, :]
+    off1_r = kd - nv + rows - cols
+    cached = (iu, ju, diag_r, off1_r, cols)
+    _TRIU_CACHE[key] = cached
+    return cached
+
+
 def _add_block_upper(ab: np.ndarray, kd: int, nv: int, bi: int, bj: int, block: np.ndarray) -> None:
     """Accumulate nv x nv block at block coordinates (bi, bj) with bi <= bj into LAPACK upper-banded `ab`."""
+    iu, ju, diag_r, off1_r, cols = _banded_indices(kd, nv)
     c0 = bj * nv
     if bi == bj:
-        iu, ju = np.triu_indices(nv)
-        ab[kd + iu - ju, c0 + ju] += block[iu, ju]
+        ab[diag_r, c0 + ju] += block[iu, ju]
+    elif bj == bi + 1:
+        ab[off1_r, c0 + cols] += block
     else:
-        shift = (bi - bj) * nv
-        rows = np.arange(nv)[:, None]
-        cols = np.arange(nv)[None, :]
-        ab[kd + shift + rows - cols, c0 + cols] += block
+        shift = (bi - bj + 1) * nv
+        ab[off1_r + shift, c0 + cols] += block
 
 
 def _soft_upright_target(torso_up: np.ndarray, w_biped: float, max_tilt_deg: float = 14.0) -> np.ndarray:
     """Smoothly blend human torso_up toward world +Z with tanh tilt ceiling."""
-    z_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    tilt = float(np.arccos(np.clip(torso_up[2], -1.0, 1.0)))
-    max_rad = float(np.deg2rad(max_tilt_deg))
-    eff_tilt = w_biped * max_rad * float(np.tanh(tilt / max(max_rad, 1e-6)))
+    tz = float(torso_up[2])
+    if tz > 1.0:
+        tz = 1.0
+    elif tz < -1.0:
+        tz = -1.0
+    tilt = math.acos(tz)
+    max_rad = math.radians(max_tilt_deg)
+    eff_tilt = w_biped * max_rad * math.tanh(tilt / max(max_rad, 1e-6))
     if eff_tilt < 1e-4 or tilt < 1e-5:
-        return z_w
-    horiz = torso_up[:2]
-    hn = float(np.linalg.norm(horiz))
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    hx = float(torso_up[0])
+    hy = float(torso_up[1])
+    hn = math.hypot(hx, hy)
     if hn < 1e-6:
-        return z_w
-    h_u = horiz / hn
-    return np.array([h_u[0] * np.sin(eff_tilt), h_u[1] * np.sin(eff_tilt), np.cos(eff_tilt)], dtype=np.float64)
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    s = math.sin(eff_tilt) / hn
+    return np.array([hx * s, hy * s, math.cos(eff_tilt)], dtype=np.float64)
 
 
 def _compute_effective_bounds(
@@ -301,11 +325,44 @@ class UnifiedKinodynamicRetargeter:
 
         sole_xy_all = np.zeros((T, 2, 2), dtype=np.float64)
         J_sole_xy_all = np.zeros((T, 2, 2, nv), dtype=np.float64)
-        z_world = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         lm_lam = float(ucfg.lm_damping)
         final_step_rms = 0.0
         n_corners = sole_corners_local.shape[0]
         iters_run = 0
+
+        # Precompute loop-invariant trig, banded scatter indices, and per-frame residual buffers
+        iu, ju, diag_r, off1_r, off1_c = _banded_indices(kd, nv)
+        cos_py = np.cos(targets.pelvis_yaw)
+        sin_py = np.sin(targets.pelvis_yaw)
+        cos_ty = np.cos(targets.torso_yaw)
+        sin_ty = np.sin(targets.torso_yaw)
+        up_des_all = np.array(
+            [_soft_upright_target(targets.torso_up[t], float(targets.w_biped[t]), 14.0) for t in range(T)],
+            dtype=np.float64,
+        )
+        max_rows = 48 + 2 * n_corners
+        J_buf = np.empty((max_rows, nv), dtype=np.float64)
+        r_buf = np.empty(max_rows, dtype=np.float64)
+        w_buf = np.empty(max_rows, dtype=np.float64)
+        diag_nv = np.arange(nv)
+        knee_idx_list = sorted(knee_indices)
+        foot_pairs = (
+            (0, b_lfoot, targets.l_ankle_rel, neu_ank_l, neu_ank_l + sole_center_local),
+            (1, b_rfoot, targets.r_ankle_rel, neu_ank_r, neu_ank_r + sole_center_local),
+        )
+        w_conf_edges = (
+            0.5 * (targets.w_vis[:-1] * targets.w_biped[:-1] + targets.w_vis[1:] * targets.w_biped[1:])
+            if T > 1
+            else np.zeros(0, dtype=np.float64)
+        )
+        w_slip_edges = np.zeros((max(0, T - 1), 2), dtype=np.float64)
+        if T > 1:
+            wb_low_edge = (1.0 - targets.w_biped[:-1]) * (1.0 - targets.w_biped[1:]) * 0.85
+            for s in (0, 1):
+                w_slip_edges[:, s] = np.maximum(
+                    targets.contact_prob[:-1, s] * targets.contact_prob[1:, s],
+                    wb_low_edge,
+                )
 
         for it in range(ucfg.n_iters):
             iters_run = it + 1
@@ -317,21 +374,26 @@ class UnifiedKinodynamicRetargeter:
                 mj.mj_fwdPosition(model, data)
                 mj.mj_comPos(model, data)
 
-                Ht = np.zeros((nv, nv), dtype=np.float64)
-                gt = np.zeros(nv, dtype=np.float64)
+                m_rows = 0
 
-                def _add_res(J: np.ndarray, r: np.ndarray, w: float) -> None:
+                def _push1(j_row: np.ndarray, r_val: float, w: float) -> None:
+                    nonlocal m_rows
                     if w <= 1e-9:
                         return
-                    nonlocal Ht, gt
-                    if J.ndim == 1:
-                        Jv = J[:nv]
-                        Ht += w * np.outer(Jv, Jv)
-                        gt += w * float(r) * Jv
-                    else:
-                        Jv = J[:, :nv]
-                        Ht += w * (Jv.T @ Jv)
-                        gt += w * (Jv.T @ r)
+                    J_buf[m_rows] = j_row[:nv]
+                    r_buf[m_rows] = r_val
+                    w_buf[m_rows] = w
+                    m_rows += 1
+
+                def _push_mat(J_mat: np.ndarray, r_vec: np.ndarray, w: float) -> None:
+                    nonlocal m_rows
+                    if w <= 1e-9:
+                        return
+                    k_r = J_mat.shape[0]
+                    J_buf[m_rows : m_rows + k_r] = J_mat[:, :nv]
+                    r_buf[m_rows : m_rows + k_r] = r_vec
+                    w_buf[m_rows : m_rows + k_r] = w
+                    m_rows += k_r
 
                 wv = float(targets.w_vis[t])
                 wb = float(targets.w_biped[t])
@@ -356,44 +418,39 @@ class UnifiedKinodynamicRetargeter:
 
                     mj.mj_jacBody(model, data, jp1, None, b_sh)
                     mj.mj_jacBody(model, data, jp2, None, b_el)
-                    _add_res(jp2 - jp1, (p_el - p_sh) - geom.upper_arm_length_m * u_ua, w_arm)
+                    _push_mat(jp2 - jp1, (p_el - p_sh) - geom.upper_arm_length_m * u_ua, w_arm)
 
                     mj.mj_jac(model, data, jp1, None, p_wr, b_el)
-                    _add_res(jp1 - jp2, (p_wr - p_el) - geom.forearm_length_m * u_fa, w_arm * 1.15)
+                    _push_mat(jp1 - jp2, (p_wr - p_el) - geom.forearm_length_m * u_fa, w_arm * 1.15)
 
                 # 1b. Pelvis yaw, torso yaw, torso uprightness & reachable pelvis height
-                py = float(targets.pelvis_yaw[t])
-                ty = float(targets.torso_yaw[t])
-                pf_des = np.array([np.cos(py), np.sin(py), 0.0])
-                tf_des = np.array([np.cos(ty), np.sin(ty), 0.0])
+                cpy, spy = float(cos_py[t]), float(sin_py[t])
+                cty, sty = float(cos_ty[t]), float(sin_ty[t])
 
-                pf_cur = np.array([R_pel[0, 0], R_pel[1, 0], 0.0])
-                pf_n = max(float(np.linalg.norm(pf_cur)), 1e-6)
-                _add_res(j_pel_r[2, :], -float(np.cross(pf_cur / pf_n, pf_des)[2]), ucfg.w_pelvis_yaw * (0.3 + 0.7 * wv))
+                pfx, pfy = float(R_pel[0, 0]), float(R_pel[1, 0])
+                pf_n = max(math.hypot(pfx, pfy), 1e-6)
+                _push1(j_pel_r[2], -((pfx * spy - pfy * cpy) / pf_n), ucfg.w_pelvis_yaw * (0.3 + 0.7 * wv))
 
-                tf_cur = np.array([R_tor[0, 0], R_tor[1, 0], 0.0])
-                tf_n = max(float(np.linalg.norm(tf_cur)), 1e-6)
-                _add_res(j_tor_r[2, :], -float(np.cross(tf_cur / tf_n, tf_des)[2]), ucfg.w_torso_yaw * (0.3 + 0.7 * wv))
+                tfx, tfy = float(R_tor[0, 0]), float(R_tor[1, 0])
+                tf_n = max(math.hypot(tfx, tfy), 1e-6)
+                _push1(j_tor_r[2], -((tfx * sty - tfy * cty) / tf_n), ucfg.w_torso_yaw * (0.3 + 0.7 * wv))
 
-                up_des = _soft_upright_target(targets.torso_up[t], wb, max_tilt_deg=14.0)
-                _add_res(j_tor_r[:2, :], -np.cross(R_tor[:, 2], up_des)[:2], ucfg.w_torso_up)
+                up_d = up_des_all[t]
+                rz0, rz1, rz2 = float(R_tor[0, 2]), float(R_tor[1, 2]), float(R_tor[2, 2])
+                _push1(j_tor_r[0], -(rz1 * float(up_d[2]) - rz2 * float(up_d[1])), ucfg.w_torso_up)
+                _push1(j_tor_r[1], -(rz2 * float(up_d[0]) - rz0 * float(up_d[2])), ucfg.w_torso_up)
 
                 pz_des = wb * float(targets.pelvis_z_target[t]) + (1.0 - wb) * geom.nominal_pelvis_height_m
-                _add_res(j_pel_p[2, :], float(p_base[2] - pz_des), ucfg.w_pelvis_z)
+                _push1(j_pel_p[2], float(p_base[2]) - pz_des, ucfg.w_pelvis_z)
 
                 # 1c. Feet: pelvis-relative posture, exact sole non-penetration, stance Z & flatness
-                R_yaw_only = np.array(
-                    [[np.cos(py), -np.sin(py), 0.0], [np.sin(py), np.cos(py), 0.0], [0.0, 0.0, 1.0]]
-                )
+                R2 = np.array([[cpy, -spy], [spy, cpy]], dtype=np.float64)
                 stance_corners_xy = []
                 sup_j_list = []
                 sup_p_list = []
                 sup_w_list = []
 
-                for s, (bid, ank_rel_h, neu_rel) in enumerate((
-                    (b_lfoot, targets.l_ankle_rel[t], neu_ank_l),
-                    (b_rfoot, targets.r_ankle_rel[t], neu_ank_r),
-                )):
+                for s, bid, ank_arr, neu_rel, neu_sc in foot_pairs:
                     c_s = float(targets.contact_prob[t, s])
                     c_eff = max(c_s, (1.0 - wb) * 0.9)
 
@@ -404,22 +461,40 @@ class UnifiedKinodynamicRetargeter:
                     sole_xy_all[t, s] = p_sc[:2]
                     J_sole_xy_all[t, s] = jp1[:2, :nv]
 
+                    ank_rel_h = ank_arr[t]
+                    w_rel = ucfg.w_lower_rel * (0.4 + 0.6 * w_low)
                     if ucfg.use_sole_center_target:
-                        neu_world = R_yaw_only @ (neu_rel + sole_center_local)
-                        rel_des = w_low * ank_rel_h + (1.0 - w_low) * neu_world
-                        _add_res(jp1 - j_pel_p, (p_sc - p_base) - rel_des, ucfg.w_lower_rel * (0.4 + 0.6 * w_low))
+                        nx, ny, nz = float(neu_sc[0]), float(neu_sc[1]), float(neu_sc[2])
+                        rel_des = np.array(
+                            [
+                                w_low * float(ank_rel_h[0]) + (1.0 - w_low) * (cpy * nx - spy * ny),
+                                w_low * float(ank_rel_h[1]) + (1.0 - w_low) * (spy * nx + cpy * ny),
+                                w_low * float(ank_rel_h[2]) + (1.0 - w_low) * nz,
+                            ],
+                            dtype=np.float64,
+                        )
+                        _push_mat(jp1 - j_pel_p, (p_sc - p_base) - rel_des, w_rel)
                     else:
-                        neu_world = R_yaw_only @ neu_rel
-                        rel_des = w_low * ank_rel_h + (1.0 - w_low) * neu_world
+                        nx, ny, nz = float(neu_rel[0]), float(neu_rel[1]), float(neu_rel[2])
+                        rel_des = np.array(
+                            [
+                                w_low * float(ank_rel_h[0]) + (1.0 - w_low) * (cpy * nx - spy * ny),
+                                w_low * float(ank_rel_h[1]) + (1.0 - w_low) * (spy * nx + cpy * ny),
+                                w_low * float(ank_rel_h[2]) + (1.0 - w_low) * nz,
+                            ],
+                            dtype=np.float64,
+                        )
                         mj.mj_jacBody(model, data, jp2, None, bid)
-                        _add_res(jp2 - j_pel_p, (p_f - p_base) - rel_des, ucfg.w_lower_rel * (0.4 + 0.6 * w_low))
+                        _push_mat(jp2 - j_pel_p, (p_f - p_base) - rel_des, w_rel)
 
-                    ff_des = np.array([targets.foot_fwd_xy[t, s, 0], targets.foot_fwd_xy[t, s, 1], 0.0])
-                    ff_des = w_low * ff_des + (1.0 - w_low) * pf_des
-                    ff_des /= max(float(np.linalg.norm(ff_des)), 1e-6)
-                    ff_cur = np.array([R_f[0, 0], R_f[1, 0], 0.0])
-                    ff_cur /= max(float(np.linalg.norm(ff_cur)), 1e-6)
-                    _add_res(jr1[2, :], -float(np.cross(ff_cur, ff_des)[2]), ucfg.w_foot_yaw)
+                    ffx = w_low * float(targets.foot_fwd_xy[t, s, 0]) + (1.0 - w_low) * cpy
+                    ffy = w_low * float(targets.foot_fwd_xy[t, s, 1]) + (1.0 - w_low) * spy
+                    ff_dn = max(math.hypot(ffx, ffy), 1e-6)
+                    ffx /= ff_dn
+                    ffy /= ff_dn
+                    fcx, fcy = float(R_f[0, 0]), float(R_f[1, 0])
+                    fc_n = max(math.hypot(fcx, fcy), 1e-6)
+                    _push1(jr1[2], -((fcx * ffy - fcy * ffx) / fc_n), ucfg.w_foot_yaw)
 
                     cw = p_f[None, :] + (sole_corners_local @ R_f.T)
                     k_low = int(np.argmin(cw[:, 2]))
@@ -427,16 +502,18 @@ class UnifiedKinodynamicRetargeter:
                         cz = float(cw[k, 2])
                         if cz < 0.0005:
                             mj.mj_jac(model, data, j_c, None, cw[k], bid)
-                            _add_res(j_c[2, :], cz - 0.0005, ucfg.w_pen)
+                            _push1(j_c[2], cz - 0.0005, ucfg.w_pen)
+
                     mj.mj_jac(model, data, j_c, None, cw[k_low], bid)
                     if c_eff > 0.05:
-                        _add_res(j_c[2, :], float(cw[k_low, 2]) - ucfg.stance_z_target_m, ucfg.w_stance_z * c_eff)
-                        _add_res(jr1[:2, :], -np.cross(R_f[:, 2], z_world)[:2], ucfg.w_stance_flat * c_eff)
+                        _push1(j_c[2], float(cw[k_low, 2]) - ucfg.stance_z_target_m, ucfg.w_stance_z * c_eff)
+                        # cross(R_f[:, 2], [0, 0, 1])[:2] == [R_f[1, 2], -R_f[0, 2]]
+                        _push1(jr1[0], -float(R_f[1, 2]), ucfg.w_stance_flat * c_eff)
+                        _push1(jr1[1], float(R_f[0, 2]), ucfg.w_stance_flat * c_eff)
                     if (1.0 - c_eff) > 0.05 and ucfg.w_swing_z > 0.0:
-                        z_sw_tgt = float(targets.foot_z_target[t, s])
-                        _add_res(
-                            j_c[2, :],
-                            float(cw[k_low, 2]) - z_sw_tgt,
+                        _push1(
+                            j_c[2],
+                            float(cw[k_low, 2]) - float(targets.foot_z_target[t, s]),
                             ucfg.w_swing_z * (1.0 - c_eff) * w_low,
                         )
                     if c_eff > 0.25:
@@ -450,100 +527,139 @@ class UnifiedKinodynamicRetargeter:
                     mj.mj_jacSubtreeCom(model, data, j_com, b_root)
                     com_xy = data.subtree_com[b_root][:2]
                     j_com_v = j_com[:2, :nv]
-                    w_sum = sum(sup_w_list)
-                    p_sup_mean = sum(w * p for w, p in zip(sup_w_list, sup_p_list)) / w_sum
-                    J_sup_mean = sum(w * J for w, J in zip(sup_w_list, sup_j_list)) / w_sum
-
-                    v_t = v_mac_frame[t] * w_low
-                    v_spd = float(np.linalg.norm(v_t))
-                    single_deg = 1.0 - min(float(targets.contact_prob[t, 0]), float(targets.contact_prob[t, 1]))
-                    d_lipm_w = np.zeros(2, dtype=np.float64)
-                    if ucfg.dcm_cap_m > 0.0 and single_deg > 0.2 and v_spd > 1e-3:
-                        d_raw = (v_t / omega_lipm) * single_deg
-                        dn = float(np.linalg.norm(d_raw))
-                        if dn > ucfg.dcm_cap_m:
-                            d_raw = d_raw * (ucfg.dcm_cap_m / dn)
-                        d_lipm_w = d_raw
-
-                    all_c = np.vstack(stance_corners_xy)
-                    if ucfg.com_heading_frame_hull:
-                        R2 = R_yaw_only[:2, :2]
-                        c_loc = (all_c - p_sup_mean[None, :]) @ R2
-                        com_loc = R2.T @ (com_xy - p_sup_mean)
-                        lo_loc = np.array([
-                            float(c_loc[:, 0].min()) + ucfg.com_heel_margin_m,
-                            float(c_loc[:, 1].min()) + ucfg.com_lat_margin_m,
-                        ])
-                        hi_loc = np.array([
-                            float(c_loc[:, 0].max()) - ucfg.com_toe_margin_m,
-                            float(c_loc[:, 1].max()) - ucfg.com_lat_margin_m,
-                        ])
-                        for d_i in range(2):
-                            if lo_loc[d_i] > hi_loc[d_i]:
-                                mid = 0.5 * (lo_loc[d_i] + hi_loc[d_i])
-                                lo_loc[d_i] = hi_loc[d_i] = mid
-                        if ucfg.dcm_cap_m > 0.0 and single_deg > 0.2 and v_spd > 1e-3:
-                            d_loc = R2.T @ d_lipm_w
-                            d_catch = -float(ucfg.dcm_catch_ratio) * d_loc
-                            d_push = float(ucfg.dcm_push_ratio) * d_loc
-                            lo_loc = lo_loc + np.minimum(0.0, d_catch) + np.minimum(0.0, d_push)
-                            hi_loc = hi_loc + np.maximum(0.0, d_catch) + np.maximum(0.0, d_push)
-                        err_loc = com_loc - np.clip(com_loc, lo_loc, hi_loc)
-                        if float(np.linalg.norm(err_loc)) > 1e-4:
-                            _add_res(j_com_v - J_sup_mean, R2 @ err_loc, ucfg.w_com_hull)
+                    if len(sup_w_list) == 1:
+                        p_sup_mean = sup_p_list[0]
+                        J_sup_mean = sup_j_list[0]
+                        all_c = stance_corners_xy[0]
                     else:
-                        lo_box = all_c.min(axis=0) + ucfg.com_margin_m
-                        hi_box = all_c.max(axis=0) - ucfg.com_margin_m
-                        for d_i in range(2):
-                            if lo_box[d_i] > hi_box[d_i]:
-                                mid = 0.5 * (all_c[:, d_i].min() + all_c[:, d_i].max())
-                                lo_box[d_i] = hi_box[d_i] = mid
-                        err_hull = com_xy - np.clip(com_xy, lo_box, hi_box)
-                        if float(np.linalg.norm(err_hull)) > 1e-4:
-                            _add_res(j_com_v - J_sup_mean, err_hull, ucfg.w_com_hull)
+                        w_sum = sup_w_list[0] + sup_w_list[1]
+                        inv_w = 1.0 / w_sum
+                        p_sup_mean = (sup_w_list[0] * sup_p_list[0] + sup_w_list[1] * sup_p_list[1]) * inv_w
+                        J_sup_mean = (sup_w_list[0] * sup_j_list[0] + sup_w_list[1] * sup_j_list[1]) * inv_w
+                        all_c = np.vstack(stance_corners_xy)
 
-                    b_vec = float(ucfg.dcm_bias_coef) * d_lipm_w
-                    bn = float(np.linalg.norm(b_vec))
+                    vx_t = float(v_mac_frame[t, 0]) * w_low
+                    vy_t = float(v_mac_frame[t, 1]) * w_low
+                    v_spd = math.hypot(vx_t, vy_t)
+                    single_deg = 1.0 - min(float(targets.contact_prob[t, 0]), float(targets.contact_prob[t, 1]))
+                    dl_x, dl_y = 0.0, 0.0
+                    if ucfg.dcm_cap_m > 0.0 and single_deg > 0.2 and v_spd > 1e-3:
+                        s_d = single_deg / omega_lipm
+                        dl_x, dl_y = vx_t * s_d, vy_t * s_d
+                        dn = math.hypot(dl_x, dl_y)
+                        if dn > ucfg.dcm_cap_m:
+                            sc_d = ucfg.dcm_cap_m / dn
+                            dl_x *= sc_d
+                            dl_y *= sc_d
+
+                    j_rel_com = j_com_v - J_sup_mean
+                    if ucfg.com_heading_frame_hull:
+                        c_loc = (all_c - p_sup_mean[None, :]) @ R2
+                        dx_c = float(com_xy[0] - p_sup_mean[0])
+                        dy_c = float(com_xy[1] - p_sup_mean[1])
+                        cl0 = cpy * dx_c + spy * dy_c
+                        cl1 = -spy * dx_c + cpy * dy_c
+                        lo0 = float(c_loc[:, 0].min()) + ucfg.com_heel_margin_m
+                        hi0 = float(c_loc[:, 0].max()) - ucfg.com_toe_margin_m
+                        lo1 = float(c_loc[:, 1].min()) + ucfg.com_lat_margin_m
+                        hi1 = float(c_loc[:, 1].max()) - ucfg.com_lat_margin_m
+                        if lo0 > hi0:
+                            lo0 = hi0 = 0.5 * (lo0 + hi0)
+                        if lo1 > hi1:
+                            lo1 = hi1 = 0.5 * (lo1 + hi1)
+                        if ucfg.dcm_cap_m > 0.0 and single_deg > 0.2 and v_spd > 1e-3:
+                            d0 = cpy * dl_x + spy * dl_y
+                            d1 = -spy * dl_x + cpy * dl_y
+                            cr, pr = float(ucfg.dcm_catch_ratio), float(ucfg.dcm_push_ratio)
+                            lo0 += min(0.0, -cr * d0) + min(0.0, pr * d0)
+                            hi0 += max(0.0, -cr * d0) + max(0.0, pr * d0)
+                            lo1 += min(0.0, -cr * d1) + min(0.0, pr * d1)
+                            hi1 += max(0.0, -cr * d1) + max(0.0, pr * d1)
+                        e0 = cl0 - min(max(cl0, lo0), hi0)
+                        e1 = cl1 - min(max(cl1, lo1), hi1)
+                        if math.hypot(e0, e1) > 1e-4:
+                            _push_mat(
+                                j_rel_com,
+                                np.array([cpy * e0 - spy * e1, spy * e0 + cpy * e1], dtype=np.float64),
+                                ucfg.w_com_hull,
+                            )
+                    else:
+                        lo0 = float(all_c[:, 0].min()) + ucfg.com_margin_m
+                        hi0 = float(all_c[:, 0].max()) - ucfg.com_margin_m
+                        lo1 = float(all_c[:, 1].min()) + ucfg.com_margin_m
+                        hi1 = float(all_c[:, 1].max()) - ucfg.com_margin_m
+                        if lo0 > hi0:
+                            lo0 = hi0 = 0.5 * (float(all_c[:, 0].min()) + float(all_c[:, 0].max()))
+                        if lo1 > hi1:
+                            lo1 = hi1 = 0.5 * (float(all_c[:, 1].min()) + float(all_c[:, 1].max()))
+                        e0 = float(com_xy[0]) - min(max(float(com_xy[0]), lo0), hi0)
+                        e1 = float(com_xy[1]) - min(max(float(com_xy[1]), lo1), hi1)
+                        if math.hypot(e0, e1) > 1e-4:
+                            _push_mat(j_rel_com, np.array([e0, e1], dtype=np.float64), ucfg.w_com_hull)
+
+                    bx = float(ucfg.dcm_bias_coef) * dl_x
+                    by = float(ucfg.dcm_bias_coef) * dl_y
+                    bn = math.hypot(bx, by)
                     if ucfg.dcm_bias_cap_m > 0.0 and bn > ucfg.dcm_bias_cap_m:
-                        b_vec = b_vec * (ucfg.dcm_bias_cap_m / bn)
-                    p_com_tgt = p_sup_mean + ucfg.com_forward_bias_m * R_yaw_only[:2, 0] + b_vec
+                        sb = ucfg.dcm_bias_cap_m / bn
+                        bx *= sb
+                        by *= sb
                     dyn_soft = (
-                        max(0.30, float(np.exp(-((v_spd / 0.40) ** 2))))
+                        max(0.30, math.exp(-((v_spd / 0.40) ** 2)))
                         if (ucfg.dcm_cap_m > 0.0 and single_deg > 0.3)
                         else 1.0
                     )
-                    _add_res(
-                        j_com_v - J_sup_mean,
-                        com_xy - p_com_tgt,
+                    _push_mat(
+                        j_rel_com,
+                        np.array(
+                            [
+                                float(com_xy[0] - p_sup_mean[0]) - ucfg.com_forward_bias_m * cpy - bx,
+                                float(com_xy[1] - p_sup_mean[1]) - ucfg.com_forward_bias_m * spy - by,
+                            ],
+                            dtype=np.float64,
+                        ),
                         ucfg.w_com_soft * dyn_soft * (1.0 + 3.0 * (1.0 - wb)),
                     )
 
-                # 1e. Joint limits, neutral standing prior & minimum knee flexion barrier
+                # Single BLAS dgemm per frame for all spatial residuals
+                Jm = J_buf[:m_rows]
+                Jw = Jm * w_buf[:m_rows, None]
+                Ht = Jw.T @ Jm
+                gt = Jw.T @ r_buf[:m_rows]
+
+                # 1e. Joint limits, neutral standing prior & minimum knee flexion barrier (vectorized diagonal)
                 q_cur = q_seq[t, 7 : 7 + n_dof]
                 w_prior = ucfg.w_prior_base + ucfg.w_prior_low_conf * (1.0 - w_low)
-                for j_i in range(n_dof):
-                    col = 6 + j_i
-                    Ht[col, col] += w_prior
-                    gt[col] += w_prior * (q_cur[j_i] - q_default[j_i])
-                    if q_cur[j_i] < pos_lo[j_i]:
-                        Ht[col, col] += ucfg.w_limit
-                        gt[col] += ucfg.w_limit * (q_cur[j_i] - pos_lo[j_i])
-                    elif q_cur[j_i] > pos_hi[j_i]:
-                        Ht[col, col] += ucfg.w_limit
-                        gt[col] += ucfg.w_limit * (q_cur[j_i] - pos_hi[j_i])
-                    if ucfg.min_knee_flex_rad > 0.0 and j_i in knee_indices and q_cur[j_i] < ucfg.min_knee_flex_rad:
-                        Ht[col, col] += ucfg.w_knee_flex
-                        gt[col] += ucfg.w_knee_flex * (q_cur[j_i] - ucfg.min_knee_flex_rad)
+                h_diag = Ht[diag_nv, diag_nv]
+                h_diag[6:] += w_prior
+                gt[6:] += w_prior * (q_cur - q_default)
+                below = q_cur < pos_lo
+                if np.any(below):
+                    idx_b = np.flatnonzero(below)
+                    h_diag[6 + idx_b] += ucfg.w_limit
+                    gt[6 + idx_b] += ucfg.w_limit * (q_cur[idx_b] - pos_lo[idx_b])
+                above = q_cur > pos_hi
+                if np.any(above):
+                    idx_a = np.flatnonzero(above)
+                    h_diag[6 + idx_a] += ucfg.w_limit
+                    gt[6 + idx_a] += ucfg.w_limit * (q_cur[idx_a] - pos_hi[idx_a])
+                if ucfg.min_knee_flex_rad > 0.0:
+                    for j_i in knee_idx_list:
+                        if q_cur[j_i] < ucfg.min_knee_flex_rad:
+                            h_diag[6 + j_i] += ucfg.w_knee_flex
+                            gt[6 + j_i] += ucfg.w_knee_flex * (q_cur[j_i] - ucfg.min_knee_flex_rad)
 
                 if t == 0:
-                    Ht[0, 0] += 80.0
-                    Ht[1, 1] += 80.0
+                    h_diag[0] += 80.0
+                    h_diag[1] += 80.0
                     gt[0] += 80.0 * q_seq[0, 0]
                     gt[1] += 80.0 * q_seq[0, 1]
 
-                Ht[np.diag_indices(nv)] += lm_lam
-                _add_block_upper(ab, kd, nv, t, t, Ht)
-                rhs[t * nv : (t + 1) * nv] -= gt
+                h_diag += lm_lam
+                Ht[diag_nv, diag_nv] = h_diag
+                c0 = t * nv
+                ab[diag_r, c0 + ju] += Ht[iu, ju]
+                rhs[c0 : c0 + nv] -= gt
 
             # 2. Coupled (t, t+1) temporal terms: stance zero-velocity, macro travel, velocity smoothness
             v_diff = np.zeros((max(0, T - 1), nv), dtype=np.float64)
@@ -552,60 +668,62 @@ class UnifiedKinodynamicRetargeter:
                 mj.mj_differentiatePos(model, v_tmp_full, 1.0, q_seq[t], q_seq[t + 1])
                 v_diff[t] = v_tmp_full[:nv]
 
+                c0 = t * nv
+                c1 = (t + 1) * nv
                 for s in (0, 1):
-                    w_c = float(targets.contact_prob[t, s] * targets.contact_prob[t + 1, s])
-                    w_c = max(w_c, (1.0 - float(targets.w_biped[t])) * (1.0 - float(targets.w_biped[t + 1])) * 0.85)
+                    w_c = float(w_slip_edges[t, s])
                     if w_c > 0.05:
                         w_sl = ucfg.w_slip * w_c
                         r_sl = sole_xy_all[t + 1, s] - sole_xy_all[t, s]
                         J0 = J_sole_xy_all[t, s]
                         J1 = J_sole_xy_all[t + 1, s]
-                        _add_block_upper(ab, kd, nv, t, t, w_sl * (J0.T @ J0))
-                        _add_block_upper(ab, kd, nv, t + 1, t + 1, w_sl * (J1.T @ J1))
-                        _add_block_upper(ab, kd, nv, t, t + 1, -w_sl * (J0.T @ J1))
-                        rhs[t * nv : (t + 1) * nv] += w_sl * (J0.T @ r_sl)
-                        rhs[(t + 1) * nv : (t + 2) * nv] -= w_sl * (J1.T @ r_sl)
+                        wJ0 = w_sl * J0
+                        wJ1 = w_sl * J1
+                        B00 = wJ0.T @ J0
+                        B11 = wJ1.T @ J1
+                        B01 = -(wJ0.T @ J1)
+                        ab[diag_r, c0 + ju] += B00[iu, ju]
+                        ab[diag_r, c1 + ju] += B11[iu, ju]
+                        ab[off1_r, c1 + off1_c] += B01
+                        rhs[c0 : c0 + nv] += wJ0.T @ r_sl
+                        rhs[c1 : c1 + nv] -= wJ1.T @ r_sl
 
-                w_conf_t = 0.5 * (
-                    float(targets.w_vis[t] * targets.w_biped[t])
-                    + float(targets.w_vis[t + 1] * targets.w_biped[t + 1])
-                )
-                r_tr = (q_seq[t + 1, :2] - q_seq[t, :2]) - dt * targets.macro_vel_xy[t] * w_conf_t
-                w_tr = ucfg.w_travel * (0.15 + 0.85 * w_conf_t)
-                for d_i in range(2):
-                    i0 = t * nv + d_i
-                    i1 = (t + 1) * nv + d_i
-                    ab[kd, i0] += w_tr
-                    ab[kd, i1] += w_tr
-                    ab[kd - nv, i1] -= w_tr
-                    rhs[i0] += w_tr * r_tr[d_i]
-                    rhs[i1] -= w_tr * r_tr[d_i]
+            # Vectorized macro-travel + velocity smoothness across all (T - 1) edges
+            if T > 1:
+                rhs_2d = rhs.reshape(T, nv)
+                ab_d0 = ab[kd].reshape(T, nv)
+                ab_off1 = ab[kd - nv].reshape(T, nv)
 
-                i0_s = slice(t * nv, (t + 1) * nv)
-                i1_s = slice((t + 1) * nv, (t + 2) * nv)
-                ab[kd, i0_s] += vel_w_diag
-                ab[kd, i1_s] += vel_w_diag
-                ab[kd - nv, i1_s] -= vel_w_diag
-                wv_r = vel_w_diag * v_diff[t]
-                rhs[i0_s] += wv_r
-                rhs[i1_s] -= wv_r
+                w_tr_vec = ucfg.w_travel * (0.15 + 0.85 * w_conf_edges)
+                r_tr_all = (q_seq[1:, :2] - q_seq[:-1, :2]) - dt * targets.macro_vel_xy * w_conf_edges[:, None]
+                ab_d0[:-1, :2] += w_tr_vec[:, None]
+                ab_d0[1:, :2] += w_tr_vec[:, None]
+                ab_off1[1:, :2] -= w_tr_vec[:, None]
+                wtr_r = w_tr_vec[:, None] * r_tr_all
+                rhs_2d[:-1, :2] += wtr_r
+                rhs_2d[1:, :2] -= wtr_r
 
-            # 3. Coupled (t-1, t, t+1) global C2 minimum-acceleration smoothness
-            for t in range(1, T - 1):
-                r_acc = v_diff[t] - v_diff[t - 1]
-                s0 = slice((t - 1) * nv, t * nv)
-                s1 = slice(t * nv, (t + 1) * nv)
-                s2 = slice((t + 1) * nv, (t + 2) * nv)
-                ab[kd, s0] += acc_w_diag
-                ab[kd, s1] += 4.0 * acc_w_diag
-                ab[kd, s2] += acc_w_diag
-                ab[kd - nv, s1] -= 2.0 * acc_w_diag
-                ab[kd - nv, s2] -= 2.0 * acc_w_diag
-                ab[kd - 2 * nv, s2] += acc_w_diag
-                wa_r = acc_w_diag * r_acc
-                rhs[s0] -= wa_r
-                rhs[s1] += 2.0 * wa_r
-                rhs[s2] -= wa_r
+                ab_d0[:-1] += vel_w_diag[None, :]
+                ab_d0[1:] += vel_w_diag[None, :]
+                ab_off1[1:] -= vel_w_diag[None, :]
+                wv_r_all = v_diff * vel_w_diag[None, :]
+                rhs_2d[:-1] += wv_r_all
+                rhs_2d[1:] -= wv_r_all
+
+                # 3. Vectorized global C2 minimum-acceleration smoothness across all (T - 2) triplets
+                if T > 2:
+                    ab_off2 = ab[kd - 2 * nv].reshape(T, nv)
+                    r_acc_all = v_diff[1:] - v_diff[:-1]
+                    ab_d0[:-2] += acc_w_diag[None, :]
+                    ab_d0[1:-1] += 4.0 * acc_w_diag[None, :]
+                    ab_d0[2:] += acc_w_diag[None, :]
+                    ab_off1[1:-1] -= 2.0 * acc_w_diag[None, :]
+                    ab_off1[2:] -= 2.0 * acc_w_diag[None, :]
+                    ab_off2[2:] += acc_w_diag[None, :]
+                    wa_r_all = r_acc_all * acc_w_diag[None, :]
+                    rhs_2d[:-2] -= wa_r_all
+                    rhs_2d[1:-1] += 2.0 * wa_r_all
+                    rhs_2d[2:] -= wa_r_all
 
             # 4. Exact symmetric banded Cholesky solve + Lie-group integration
             dx = solveh_banded(ab, rhs, lower=False, overwrite_ab=True, overwrite_b=True)
