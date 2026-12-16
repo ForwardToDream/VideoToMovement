@@ -11,28 +11,28 @@ control:
   # Stage 1 baseline: Joint-space PD tracking (xml_order -> mapped to actuator_order at runtime)
   pd_controller:
     gains_by_joint:
-      # Explicit-Euler-safe damping (kd * sim_dt / M_jj <= 0.60 at 500 Hz) preventing 250 Hz ankle ringing.
-      waist_yaw_joint: {kp: 80.0, kd: 5.0}
-      leg_l1_joint: {kp: 150.0, kd: 7.0}
-      leg_l2_joint: {kp: 150.0, kd: 7.0}
-      leg_l3_joint: {kp: 80.0, kd: 2.5}
-      leg_l4_joint: {kp: 150.0, kd: 7.0}
-      leg_l5_joint: {kp: 70.0, kd: 1.5}
-      leg_l6_joint: {kp: 60.0, kd: 1.0}
-      leg_r1_joint: {kp: 150.0, kd: 7.0}
-      leg_r2_joint: {kp: 150.0, kd: 7.0}
-      leg_r3_joint: {kp: 80.0, kd: 2.5}
-      leg_r4_joint: {kp: 150.0, kd: 7.0}
-      leg_r5_joint: {kp: 70.0, kd: 1.5}
-      leg_r6_joint: {kp: 60.0, kd: 1.0}
-      zarm_l1_joint: {kp: 35.0, kd: 1.8}
-      zarm_l2_joint: {kp: 40.0, kd: 1.8}
-      zarm_l3_joint: {kp: 30.0, kd: 1.2}
-      zarm_l4_joint: {kp: 30.0, kd: 1.4}
-      zarm_r1_joint: {kp: 35.0, kd: 1.8}
-      zarm_r2_joint: {kp: 40.0, kd: 1.8}
-      zarm_r3_joint: {kp: 30.0, kd: 1.2}
-      zarm_r4_joint: {kp: 30.0, kd: 1.4}
+      # Official OpenLET config_sonic.yaml PD gains for biped_s17.xml (damping=0, real motor armatures)
+      waist_yaw_joint: {kp: 40.179, kd: 3.557}
+      leg_l1_joint: {kp: 90.179, kd: 3.557}
+      leg_l2_joint: {kp: 150.098, kd: 8.308}
+      leg_l3_joint: {kp: 40.179, kd: 3.557}
+      leg_l4_joint: {kp: 150.098, kd: 8.308}
+      leg_l5_joint: {kp: 34.25, kd: 2.907}
+      leg_l6_joint: {kp: 34.25, kd: 2.907}
+      leg_r1_joint: {kp: 90.179, kd: 3.557}
+      leg_r2_joint: {kp: 150.098, kd: 8.308}
+      leg_r3_joint: {kp: 40.179, kd: 3.557}
+      leg_r4_joint: {kp: 150.098, kd: 8.308}
+      leg_r5_joint: {kp: 34.25, kd: 2.907}
+      leg_r6_joint: {kp: 34.25, kd: 2.907}
+      zarm_l1_joint: {kp: 14.25, kd: 1.907}
+      zarm_l2_joint: {kp: 14.25, kd: 1.907}
+      zarm_l3_joint: {kp: 14.25, kd: 1.907}
+      zarm_l4_joint: {kp: 14.25, kd: 1.907}
+      zarm_r1_joint: {kp: 14.25, kd: 1.907}
+      zarm_r2_joint: {kp: 14.25, kd: 1.907}
+      zarm_r3_joint: {kp: 14.25, kd: 1.907}
+      zarm_r4_joint: {kp: 14.25, kd: 1.907}
 
   # Stage 2 RL physical motion tracking (formal pipeline endpoint: SuperMimic GenCoord -> ONNX)
   rl_tracker:
@@ -59,18 +59,18 @@ control:
       - "leg_l2_link"
       - "leg_l4_link"
       - "leg_l6_link"
-      - "toe_l6_front"
+      - "leg_l6_link_front"
       - "leg_r2_link"
       - "leg_r4_link"
       - "leg_r6_link"
-      - "toe_r6_front"
-      - "waist_yaw_link"
+      - "leg_r6_link_front"
+      - "torso"
       - "zarm_l2_link"
       - "zarm_l4_link"
-      - "hand_l_link"
+      - "zarm_l4_link_front"
       - "zarm_r2_link"
       - "zarm_r4_link"
-      - "hand_r_link"
+      - "zarm_r4_link_front"
     # Differentiable world-model + simulator reward shaping (tuned Pareto optimum: zero-fall + fidelity + smooth)
     reward_terms:
       motion_global_root_pos: {weight: 1.5, std: 0.18}

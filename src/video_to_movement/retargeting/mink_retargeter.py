@@ -75,15 +75,45 @@ class MinkHumanRetargeter:
         self.model = mj.MjModel.from_xml_path(str(robot_spec.mjcf_xml))
         self.configuration = mink.Configuration(self.model)
 
-        # Verify joint names align with RobotSpec xml_order
-        self.joint_names = [
+        # Verify active body joint names align with RobotSpec xml_order prefix
+        all_joint_names = [
             mj.mj_id2name(self.model, mj.mjtObj.mjOBJ_JOINT, self.model.dof_jntid[i])
             for i in range(6, self.model.nv)
         ]
-        if self.joint_names != list(robot_spec.xml_order):
+        n_body = len(robot_spec.xml_order)
+        if all_joint_names[:n_body] != list(robot_spec.xml_order):
             raise ValueError(
-                f"MJCF joint order {self.joint_names} does not match robot_spec.xml_order {robot_spec.xml_order}"
+                f"MJCF joint order {all_joint_names[:n_body]} does not match robot_spec.xml_order {robot_spec.xml_order}"
             )
+        self.joint_names = list(robot_spec.xml_order)
+        self._n_body_dof = n_body
+        self._extra_joint_names = all_joint_names[n_body:]
+
+        # Resolve body names supporting both OpenLET biped_s17.xml (base_link=pelvis, torso=upper body)
+        # and legacy leju-gmr biped_s17.xml (base_link=torso, waist_yaw_link=pelvis).
+        has_torso = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "torso") >= 0
+        self._pelvis_body = "base_link" if has_torso else "waist_yaw_link"
+        self._torso_body = "torso" if has_torso else "base_link"
+        self._l_sh_body = (
+            "site_left_shoulder"
+            if mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "site_left_shoulder") >= 0
+            else "zarm_l1_link"
+        )
+        self._r_sh_body = (
+            "site_right_shoulder"
+            if mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "site_right_shoulder") >= 0
+            else "zarm_r1_link"
+        )
+        self._l_toe_body = (
+            "toe_l6_front"
+            if mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "toe_l6_front") >= 0
+            else None
+        )
+        self._r_toe_body = (
+            "toe_r6_front"
+            if mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "toe_r6_front") >= 0
+            else None
+        )
         self._joint_vel_limits = {
             j.name: min(j.vel_limit_rad_s, self.cfg.max_joint_vel_rad_s)
             for j in self.robot_spec.joints
@@ -100,26 +130,25 @@ class MinkHumanRetargeter:
                     self.model.jnt_range[jid, 0] = max(
                         float(lo), min(float(self.cfg.min_knee_angle_rad), float(hi) - 1e-3)
                     )
-        self.robot_ref_pos = self._read_body_positions(
-            (
-                "waist_yaw_link",
-                "site_left_shoulder",
-                "leg_l3_link",
-                "leg_l6_link",
-                "toe_l6_front",
-            )
-        )
+        ref_bodies = [self._pelvis_body, self._l_sh_body, "leg_l3_link", "leg_l6_link"]
+        if self._l_toe_body is not None:
+            ref_bodies.append(self._l_toe_body)
+        self.robot_ref_pos = self._read_body_positions(tuple(ref_bodies))
         self.robot_hip_to_ankle_h = float(
             self.robot_ref_pos["leg_l3_link"][2] - self.robot_ref_pos["leg_l6_link"][2]
         )
         self.robot_torso_h = float(
-            self.robot_ref_pos["site_left_shoulder"][2] - self.robot_ref_pos["waist_yaw_link"][2]
+            self.robot_ref_pos[self._l_sh_body][2] - self.robot_ref_pos[self._pelvis_body][2]
         )
         self.robot_ankle_z = float(self.robot_ref_pos["leg_l6_link"][2])
-        self.robot_toe_z = float(self.robot_ref_pos["toe_l6_front"][2])
-        self.robot_foot_len = float(
-            self.robot_ref_pos["toe_l6_front"][0] - self.robot_ref_pos["leg_l6_link"][0]
-        )
+        if self._l_toe_body is not None:
+            self.robot_toe_z = float(self.robot_ref_pos[self._l_toe_body][2])
+            self.robot_foot_len = float(
+                self.robot_ref_pos[self._l_toe_body][0] - self.robot_ref_pos["leg_l6_link"][0]
+            )
+        else:
+            self.robot_toe_z = self.robot_ankle_z - 0.03
+            self.robot_foot_len = 0.151
         self._floor_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "floor")
         self._robot_collision_geoms = [
             g
@@ -127,9 +156,10 @@ class MinkHumanRetargeter:
             if g != self._floor_id
             and (self.model.geom_contype[g] > 0 or self.model.geom_conaffinity[g] > 0)
         ]
+        l_foot_names = ("leg_l6_link", self._l_toe_body) if self._l_toe_body else ("leg_l6_link",)
         l_foot_bids = {
             mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, b)
-            for b in ("leg_l6_link", "toe_l6_front")
+            for b in l_foot_names
         }
         l_foot_geoms = [
             g for g in self._robot_collision_geoms if int(self.model.geom_bodyid[g]) in l_foot_bids
@@ -192,30 +222,32 @@ class MinkHumanRetargeter:
     def _setup_tasks(self) -> None:
         wrist_cost = 35.0 if self._wrist_offset is not None else 0.0
         spec = [
-            ("waist_yaw_link", 40.0, 15.0),
-            ("base_link", 0.0, 20.0),
-            ("site_left_shoulder", 12.0, 0.0),
-            ("site_right_shoulder", 12.0, 0.0),
+            (self._pelvis_body, 40.0, 15.0),
+            (self._torso_body, 0.0, 20.0),
+            (self._l_sh_body, 12.0, 0.0),
+            (self._r_sh_body, 12.0, 0.0),
             ("leg_l3_link", 8.0, 6.0),
             ("leg_l4_link", 10.0, 6.0),
-            ("leg_l6_link", 50.0, 10.0),
-            ("toe_l6_front", 45.0, 0.0),
+            ("leg_l6_link", 50.0, 18.0 if self._l_toe_body is None else 10.0),
             ("leg_r3_link", 8.0, 6.0),
             ("leg_r4_link", 10.0, 6.0),
-            ("leg_r6_link", 50.0, 10.0),
-            ("toe_r6_front", 45.0, 0.0),
+            ("leg_r6_link", 50.0, 18.0 if self._r_toe_body is None else 10.0),
             ("zarm_l3_link", 0.0, 14.0),
             ("zarm_l4_link", wrist_cost, 14.0),
             ("zarm_r3_link", 0.0, 14.0),
             ("zarm_r4_link", wrist_cost, 14.0),
         ]
+        if self._l_toe_body is not None:
+            spec.append((self._l_toe_body, 45.0, 0.0))
+        if self._r_toe_body is not None:
+            spec.append((self._r_toe_body, 45.0, 0.0))
         self.frame_tasks: Dict[str, mink.FrameTask | mink.RelativeFrameTask] = {}
         self.tasks: List[mink.Task] = []
         for frame_name, pos_cost, ori_cost in spec:
             costs = dict(position_cost=pos_cost, orientation_cost=ori_cost, lm_damping=1.0)
-            if frame_name.startswith("zarm_"):
+            if frame_name.startswith("zarm_") and frame_name not in (self._l_sh_body, self._r_sh_body):
                 # Keep arm articulation independent of torso alignment.
-                t = mink.RelativeFrameTask(frame_name, "body", "base_link", "body", **costs)
+                t = mink.RelativeFrameTask(frame_name, "body", self._torso_body, "body", **costs)
             else:
                 t = mink.FrameTask(frame_name, "body", **costs)
             self.frame_tasks[frame_name] = t
@@ -301,7 +333,7 @@ class MinkHumanRetargeter:
         targets: Dict[str, mink.SE3],
     ) -> float:
         """Max angular error (rad) of upper-arm and forearm +Z axes in torso frame."""
-        base = self.model.body("base_link").id
+        base = self.model.body(self._torso_body).id
         torso = data.xmat[base].reshape(3, 3)
         errs = []
         for number in (3, 4):
@@ -543,19 +575,21 @@ class MinkHumanRetargeter:
             return mink.SE3.from_rotation_and_translation(mink.SO3.from_matrix(rot), pos)
 
         targets = {
-            "waist_yaw_link": _se3(r_pelvis, p_pelvis),
-            "base_link": _se3(r_torso, p_pelvis + r_torso @ np.array([0.0, 0.0, 0.22])),
-            "site_left_shoulder": _se3(r_torso, p_l_sh),
-            "site_right_shoulder": _se3(r_torso, p_r_sh),
+            self._pelvis_body: _se3(r_pelvis, p_pelvis),
+            self._torso_body: _se3(r_torso, p_pelvis + r_torso @ np.array([0.0, 0.0, 0.22])),
+            self._l_sh_body: _se3(r_torso, p_l_sh),
+            self._r_sh_body: _se3(r_torso, p_r_sh),
             "leg_l3_link": _se3(r_l_thigh, p_l_hip),
             "leg_l4_link": _se3(r_l_shin, p_l_knee),
             "leg_l6_link": _se3(r_l_foot, p_l_ank),
-            "toe_l6_front": _se3(r_l_foot, p_l_toe),
             "leg_r3_link": _se3(r_r_thigh, p_r_hip),
             "leg_r4_link": _se3(r_r_shin, p_r_knee),
             "leg_r6_link": _se3(r_r_foot, p_r_ank),
-            "toe_r6_front": _se3(r_r_foot, p_r_toe),
         }
+        if self._l_toe_body is not None:
+            targets[self._l_toe_body] = _se3(r_l_foot, p_l_toe)
+        if self._r_toe_body is not None:
+            targets[self._r_toe_body] = _se3(r_r_foot, p_r_toe)
         for idx, ((side, sh, elb, wri), upper, forearm) in enumerate(zip(
             _ARM_SIDES, (r_l_uarm, r_r_uarm), (r_l_farm, r_r_farm)
         )):
@@ -718,7 +752,7 @@ class MinkHumanRetargeter:
 
         root_pos = qpos_seq[:, :3].copy()
         root_rot = align_quat_hemisphere(quat_wxyz_to_xyzw(qpos_seq[:, 3:7]))
-        dof_pos = qpos_seq[:, 7:].copy()
+        dof_pos = qpos_seq[:, 7 : 7 + self._n_body_dof].copy()
 
         return RobotTrajectoryData(
             robot_name=self.robot_spec.name,

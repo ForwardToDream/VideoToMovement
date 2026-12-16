@@ -110,11 +110,13 @@ def test_joint_pd_controller_maps_xml_to_actuator_and_clips():
     q = np.zeros(21)
     qd = np.zeros(21)
     q_des = np.zeros(21)
-    # Perturb waist (xml idx 0 -> actuator idx 12) hugely to verify remapping and clipping
-    q_des[0] = 2.0
+    # Perturb waist hugely to verify xml->actuator remapping and torque clipping
+    w_idx = 12  # waist_yaw_joint in OpenLET xml_order
+    w_act = cfg.xml_to_actuator_indices.index(w_idx)
+    q_des[w_idx] = 2.0
     ctrl, sat = pd.compute_torques(q, qd, q_des, np.zeros(21))
-    assert sat[0]
-    assert abs(ctrl[12] - cfg.torque_limits_xml[0]) < 1e-6
+    assert sat[w_idx]
+    assert abs(ctrl[w_act] - cfg.torque_limits_xml[w_idx]) < 1e-6
 
 
 @pytest.mark.parametrize("control_dt,expected_updates", [(None, 500), (0.010, 100)])
@@ -366,7 +368,7 @@ def test_joint_audit_counts_each_physics_step_including_frame_boundaries():
     velocities = []
 
     def pulse(q, v, frame, update):
-        velocities.append(v[6:].copy())
+        velocities.append(v[6:27].copy())
         torque = np.zeros(21)
         if len(velocities) in (10, 11):
             torque[-1] = 20.0 if len(velocities) == 10 else -20.0

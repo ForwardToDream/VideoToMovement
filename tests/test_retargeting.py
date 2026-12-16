@@ -245,7 +245,7 @@ def test_mink_retargeter_enforces_min_knee_and_self_collision_avoidance():
     for t in range(t_len):
         d.qpos[:3] = traj.root_pos[t]
         d.qpos[3:7] = q_wxyz[t]
-        d.qpos[7:] = traj.dof_pos[t]
+        d.qpos[7 : 7 + traj.dof_pos.shape[1]] = traj.dof_pos[t]
         mj.mj_forward(m, d)
         for ci in range(d.ncon):
             c = d.contact[ci]

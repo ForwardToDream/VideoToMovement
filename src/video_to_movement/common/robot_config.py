@@ -57,7 +57,7 @@ def _load_pose_landmarks(morphology: dict) -> PoseLandmarks | None:
     if len(offset) != 3:
         raise ValueError("wrist_offset_local_m must contain three coordinates")
     return PoseLandmarks(
-        torso=str(morphology["base_body"]),
+        torso=str(morphology.get("torso_body", morphology["base_body"])),
         head=str(morphology["head_links_fixed"][-1]),
         shoulders=_body_pair(morphology["shoulder_site_bodies"]),
         forearms=_body_pair(morphology["forearm_bodies"]),

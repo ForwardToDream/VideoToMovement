@@ -1,25 +1,28 @@
 # Leju Roban S17 (biped_s17) Kinematics, Dynamics & Hardware Limits Configuration
-# Grounded in: reference/robots/leju/leju-gmr/assets/biped_s17/xml/biped_s17.xml
+# Grounded in OpenLET official model:
+#   reference/robots/leju/LejuLab-Deploy/src/leju_assets/models/biped_s17/xml/scene_rl.xml
+#   (includes biped_s17.xml; base_link = pelvis/waist, torso = upper body + IMU via waist_yaw_joint)
 
 robot:
   name: "roban_s17"
   asset_name: "biped_s17"
-  mjcf_xml: "reference/robots/leju/leju-gmr/assets/biped_s17/xml/biped_s17.xml"
-  urdf: "reference/robots/leju/leju-gmr/assets/biped_s17/urdf/biped_s17.urdf"
-  controllers_yaml: "reference/robots/leju/leju-gmr/assets/biped_s17/config/controllers.yaml"
+  mjcf_xml: "reference/robots/leju/LejuLab-Deploy/src/leju_assets/models/biped_s17/xml/scene_rl.xml"
+  urdf: "reference/robots/leju/LejuLab-Deploy/src/leju_assets/models/biped_s17/urdf/biped_s17.urdf"
+  controllers_yaml: "reference/robots/leju/LejuLab-Deploy/src/leju_assets/models/biped_s17/config/controllers.yaml"
 
 morphology:
-  total_mass_kg: 39.421
+  total_mass_kg: 39.7145
   num_actuated_dof: 21
-  nq_mujoco: 28  # 7 (free joint: 3 pos + 4 wxyz quat) + 21 hinge joints
-  nv_mujoco: 27  # 6 (floating base twist) + 21 hinge joints
+  nq_mujoco: 30  # 7 (free joint: 3 pos + 4 wxyz quat) + 21 body hinge joints + 2 head joints (held at 0)
+  nv_mujoco: 29  # 6 (floating base twist) + 21 body hinge joints + 2 head joints
   base_body: "base_link"
+  torso_body: "torso"
   nominal_base_height_m: 0.77
-  hip_site_body: "site_hips"
-  waist_body: "waist_yaw_link"
+  hip_site_body: "base_link"
+  waist_body: "torso"
   shoulder_site_bodies:
-    left: "site_left_shoulder"
-    right: "site_right_shoulder"
+    left: "zarm_l1_link"
+    right: "zarm_r1_link"
   forearm_bodies:
     left: "zarm_l4_link"
     right: "zarm_r4_link"
@@ -28,36 +31,26 @@ morphology:
     left: "leg_l6_link"
     right: "leg_r6_link"
   toe_bodies:
-    left: "toe_l6_front"
-    right: "toe_r6_front"
+    left: "leg_l6_link_front"
+    right: "leg_r6_link_front"
   head_links_fixed:
     - "zhead_1_link"
     - "zhead_2_link"
   free_joint:
     name: "dummy_to_base_link"
     mujoco_quat_order: "wxyz"
-    exported_quat_order: "xyzw"  # PKL/CSV export convention in leju-gmr
+    exported_quat_order: "xyzw"
   architectural_notes:
+    - "OpenLET biped_s17.xml: base_link is pelvis (legs attached); torso (IMU + arms + head) attaches via waist_yaw_joint."
     - "4-DoF arms (shoulder pitch/roll/yaw + elbow pitch); no actuated wrist joints."
-    - "Head links (zhead_1_link, zhead_2_link) exist in XML/controllers.yaml but are fixed (0 DoF) in biped_s17.xml."
+    - "Head joints (zhead_1_joint, zhead_2_joint) exist at qpos[28:30] in scene_rl.xml and are held at 0 during 21-DoF body control."
     - "Hip pitch/yaw joints (leg_l1_joint, leg_r1_joint) have 45-degree canted axes."
+    - "SONIC policy uses joint_direction[waist_yaw_joint] = -1.0 relative to biped_s17.xml."
 
-# Complete 21-DoF joint specification in MuJoCo XML order (qpos[7:])
-# torque_limit_nm uses min(|joint actuatorfrcrange|, |motor ctrlrange|) for safety
+# Complete 21-DoF body joint specification in OpenLET biped_s17.xml order (qpos[7:28], matches actuator order 1:1)
 joints:
-  - xml_index: 0
-    name: "waist_yaw_joint"
-    group: "waist"
-    axis: [0.0, 0.0, 1.0]
-    pos_limit_rad: [-2.61799, 2.61799]
-    torque_limit_nm: 50.0  # XML joint actuatorfrcrange=[-50,50], motor ctrlrange=[-80,80]
-    vel_limit_rad_s: 6.0
-    acc_limit_rad_s2: 40.0
-    damping: 0.2
-    armature: 0.003
-
   # Left Leg (6 DoF)
-  - xml_index: 1
+  - xml_index: 0
     name: "leg_l1_joint"
     group: "left_leg"
     axis: [0.0, 0.707107, -0.707107]  # 45-deg canted hip axis
@@ -65,9 +58,9 @@ joints:
     torque_limit_nm: 150.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 60.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 2
+    damping: 0.0
+    armature: 0.0493
+  - xml_index: 1
     name: "leg_l2_joint"
     group: "left_leg"
     axis: [1.0, 0.0, 0.0]
@@ -75,9 +68,9 @@ joints:
     torque_limit_nm: 150.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 60.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 3
+    damping: 0.0
+    armature: 0.0493
+  - xml_index: 2
     name: "leg_l3_joint"
     group: "left_leg"
     axis: [0.0, 0.0, 1.0]
@@ -85,19 +78,19 @@ joints:
     torque_limit_nm: 70.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 50.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 4
+    damping: 0.0
+    armature: 0.031787
+  - xml_index: 3
     name: "leg_l4_joint"
     group: "left_leg"
     axis: [0.0, 1.0, 0.0]  # knee pitch
-    pos_limit_rad: [0.0, 2.53073]
+    pos_limit_rad: [-0.0872665, 2.53073]
     torque_limit_nm: 150.0
     vel_limit_rad_s: 10.0
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 5
+    damping: 0.0
+    armature: 0.0493
+  - xml_index: 4
     name: "leg_l5_joint"
     group: "left_leg"
     axis: [0.0, 1.0, 0.0]  # ankle pitch
@@ -105,9 +98,9 @@ joints:
     torque_limit_nm: 74.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 60.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 6
+    damping: 0.0
+    armature: 0.036
+  - xml_index: 5
     name: "leg_l6_joint"
     group: "left_leg"
     axis: [1.0, 0.0, 0.0]  # ankle roll
@@ -115,11 +108,11 @@ joints:
     torque_limit_nm: 74.0
     vel_limit_rad_s: 6.0
     acc_limit_rad_s2: 50.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.036
 
   # Right Leg (6 DoF)
-  - xml_index: 7
+  - xml_index: 6
     name: "leg_r1_joint"
     group: "right_leg"
     axis: [0.0, -0.707107, -0.707107]  # 45-deg canted hip axis
@@ -127,9 +120,9 @@ joints:
     torque_limit_nm: 150.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 60.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 8
+    damping: 0.0
+    armature: 0.0493
+  - xml_index: 7
     name: "leg_r2_joint"
     group: "right_leg"
     axis: [1.0, 0.0, 0.0]
@@ -137,9 +130,9 @@ joints:
     torque_limit_nm: 150.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 60.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 9
+    damping: 0.0
+    armature: 0.0493
+  - xml_index: 8
     name: "leg_r3_joint"
     group: "right_leg"
     axis: [0.0, 0.0, 1.0]
@@ -147,19 +140,19 @@ joints:
     torque_limit_nm: 70.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 50.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 10
+    damping: 0.0
+    armature: 0.031787
+  - xml_index: 9
     name: "leg_r4_joint"
     group: "right_leg"
     axis: [0.0, 1.0, 0.0]  # knee pitch
-    pos_limit_rad: [0.0, 2.53073]
+    pos_limit_rad: [-0.0872665, 2.53073]
     torque_limit_nm: 150.0
     vel_limit_rad_s: 10.0
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 11
+    damping: 0.0
+    armature: 0.0493
+  - xml_index: 10
     name: "leg_r5_joint"
     group: "right_leg"
     axis: [0.0, 1.0, 0.0]  # ankle pitch
@@ -167,9 +160,9 @@ joints:
     torque_limit_nm: 74.0
     vel_limit_rad_s: 8.0
     acc_limit_rad_s2: 60.0
-    damping: 0.2
-    armature: 0.003
-  - xml_index: 12
+    damping: 0.0
+    armature: 0.036
+  - xml_index: 11
     name: "leg_r6_joint"
     group: "right_leg"
     axis: [1.0, 0.0, 0.0]  # ankle roll
@@ -177,8 +170,20 @@ joints:
     torque_limit_nm: 74.0
     vel_limit_rad_s: 6.0
     acc_limit_rad_s2: 50.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.036
+
+  # Waist (1 DoF)
+  - xml_index: 12
+    name: "waist_yaw_joint"
+    group: "waist"
+    axis: [0.0, 0.0, 1.0]
+    pos_limit_rad: [-2.61799, 2.61799]
+    torque_limit_nm: 80.0
+    vel_limit_rad_s: 6.0
+    acc_limit_rad_s2: 40.0
+    damping: 0.0
+    armature: 0.031787
 
   # Left Arm (4 DoF, no wrist)
   - xml_index: 13
@@ -189,8 +194,8 @@ joints:
     torque_limit_nm: 14.1
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.015
   - xml_index: 14
     name: "zarm_l2_joint"
     group: "left_arm"
@@ -199,8 +204,8 @@ joints:
     torque_limit_nm: 37.0
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.018
   - xml_index: 15
     name: "zarm_l3_joint"
     group: "left_arm"
@@ -209,8 +214,8 @@ joints:
     torque_limit_nm: 37.0
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.018
   - xml_index: 16
     name: "zarm_l4_joint"
     group: "left_arm"
@@ -219,8 +224,8 @@ joints:
     torque_limit_nm: 37.0
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.018
 
   # Right Arm (4 DoF, no wrist)
   - xml_index: 17
@@ -231,8 +236,8 @@ joints:
     torque_limit_nm: 14.1
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.015
   - xml_index: 18
     name: "zarm_r2_joint"
     group: "right_arm"
@@ -241,8 +246,8 @@ joints:
     torque_limit_nm: 37.0
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.018
   - xml_index: 19
     name: "zarm_r3_joint"
     group: "right_arm"
@@ -251,8 +256,8 @@ joints:
     torque_limit_nm: 37.0
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.018
   - xml_index: 20
     name: "zarm_r4_joint"
     group: "right_arm"
@@ -261,13 +266,12 @@ joints:
     torque_limit_nm: 37.0
     vel_limit_rad_s: 9.42
     acc_limit_rad_s2: 80.0
-    damping: 0.2
-    armature: 0.003
+    damping: 0.0
+    armature: 0.018
 
 joint_orders:
-  # MuJoCo qpos[7:] and smplx_to_robot.py / gvhmr_to_robot.py PKL order:
+  # OpenLET biped_s17.xml qpos[7:28] order (matches <actuator> order 1:1):
   xml_order:
-    - "waist_yaw_joint"
     - "leg_l1_joint"
     - "leg_l2_joint"
     - "leg_l3_joint"
@@ -280,6 +284,7 @@ joint_orders:
     - "leg_r4_joint"
     - "leg_r5_joint"
     - "leg_r6_joint"
+    - "waist_yaw_joint"
     - "zarm_l1_joint"
     - "zarm_l2_joint"
     - "zarm_l3_joint"
@@ -288,7 +293,6 @@ joint_orders:
     - "zarm_r2_joint"
     - "zarm_r3_joint"
     - "zarm_r4_joint"
-  # MuJoCo <actuator> order & ROS controllers.yaml order (legs first, then waist, then arms):
   actuator_order:
     - "leg_l1_joint"
     - "leg_l2_joint"
@@ -311,28 +315,28 @@ joint_orders:
     - "zarm_r2_joint"
     - "zarm_r3_joint"
     - "zarm_r4_joint"
-  xml_to_actuator_indices: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 13, 14, 15, 16, 17, 18, 19, 20]
+  xml_to_actuator_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
-# Default slightly-bent standing pose in xml_order (10% knee flexion ~ 0.253 rad)
+# Official OpenLET AMP/SONIC standing pose (stop_target.yaml) in OpenLET xml_order
 default_standing_dof_pos_xml:
-  waist_yaw_joint: 0.0
-  leg_l1_joint: 0.0
-  leg_l2_joint: 0.0
-  leg_l3_joint: 0.0
-  leg_l4_joint: 0.253073
-  leg_l5_joint: -0.126536
+  leg_l1_joint: -0.285
+  leg_l2_joint: -0.0194
+  leg_l3_joint: -0.201
+  leg_l4_joint: 0.404
+  leg_l5_joint: -0.221
   leg_l6_joint: 0.0
-  leg_r1_joint: 0.0
-  leg_r2_joint: 0.0
-  leg_r3_joint: 0.0
-  leg_r4_joint: 0.253073
-  leg_r5_joint: -0.126536
+  leg_r1_joint: 0.285
+  leg_r2_joint: 0.0194
+  leg_r3_joint: 0.201
+  leg_r4_joint: 0.404
+  leg_r5_joint: -0.221
   leg_r6_joint: 0.0
+  waist_yaw_joint: 0.0
   zarm_l1_joint: 0.0
-  zarm_l2_joint: 0.1
+  zarm_l2_joint: 0.05
   zarm_l3_joint: 0.0
-  zarm_l4_joint: -0.3
+  zarm_l4_joint: -0.2
   zarm_r1_joint: 0.0
-  zarm_r2_joint: -0.1
+  zarm_r2_joint: -0.05
   zarm_r3_joint: 0.0
-  zarm_r4_joint: -0.3
+  zarm_r4_joint: -0.2

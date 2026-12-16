@@ -79,7 +79,10 @@ def _load_playback_model(mjcf_xml: str | Path, traj: RobotTrajectoryData) -> mj.
         mj.mj_id2name(model, mj.mjtObj.mjOBJ_JOINT, joint_id)
         for joint_id in range(1, model.njnt)
     ]
-    require_joint_order(traj, names)
+    n_dof = int(traj.dof_pos.shape[1])
+    if n_dof > len(names):
+        raise ValueError(f"Trajectory has {n_dof} joints, exceeding model's {len(names)} joints")
+    require_joint_order(traj, names[:n_dof])
     return model
 
 
@@ -418,8 +421,9 @@ def run_physics_rollout(
     data.qpos[7 : 7 + n_dof] = traj.dof_pos[0]
     data.qvel[:] = 0.0
     if init_qvel_from_traj and t_len > 1:
-        q0 = np.concatenate((traj.root_pos[0], rr_wxyz[0], traj.dof_pos[0]))
-        q1 = np.concatenate((traj.root_pos[1], rr_wxyz[1], traj.dof_pos[1]))
+        extra_q = np.zeros(max(0, model.nq - (7 + n_dof)), dtype=np.float64)
+        q0 = np.concatenate((traj.root_pos[0], rr_wxyz[0], traj.dof_pos[0], extra_q))
+        q1 = np.concatenate((traj.root_pos[1], rr_wxyz[1], traj.dof_pos[1], extra_q))
         mj.mj_differentiatePos(model, data.qvel, ref_dt, q0, q1)
         if traj.dof_vel is not None:
             data.qvel[6 : 6 + n_dof] = traj.dof_vel[0]
@@ -518,7 +522,12 @@ def run_physics_rollout(
                             q_des,
                             qd_des,
                         )
-                    data.ctrl[:] = ctrl
+                    data.ctrl[: len(ctrl)] = ctrl
+                    if len(ctrl) < model.nu:
+                        for extra_idx in range(len(ctrl), model.nu):
+                            q_e = data.qpos[7 + extra_idx] if (7 + extra_idx) < model.nq else 0.0
+                            v_e = data.qvel[6 + extra_idx] if (6 + extra_idx) < model.nv else 0.0
+                            data.ctrl[extra_idx] = float(np.clip(-15.0 * q_e - 1.5 * v_e, -12.0, 12.0))
                     interval_sat += int(np.sum(sat))
                     interval_ctrl += int(sat.size)
                     control_updates += 1
@@ -530,8 +539,8 @@ def run_physics_rollout(
                     interval_depth = max(interval_depth, _self_penetration(model, data))
                     if samples is not None:
                         sample = samples[physics_step - start_step - 1]
-                        sample[0] = data.qpos[7:]
-                        sample[1] = data.qvel[6:]
+                        sample[0] = data.qpos[7 : 7 + n_dof]
+                        sample[1] = data.qvel[6 : 6 + n_dof]
 
             # Align contacts, foot positions and CoM with the integrated qpos.
             mj.mj_fwdPosition(model, data)

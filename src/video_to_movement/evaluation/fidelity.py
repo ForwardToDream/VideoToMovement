@@ -101,7 +101,10 @@ def _robot_landmarks(mj, model, config, traj, times):
         wrist_vectors.append((data.xpos[elbow] + forearm - data.xpos[head]) / length[:, None])
         forearms.append(forearm)
         torso_up.append(data.xmat[torso].reshape(3, 3)[:, 2].copy())
-        foot_vectors.append(data.xpos[toe] - data.xpos[ankle])
+        foot_diff = data.xpos[toe] - data.xpos[ankle]
+        foot_norms = np.linalg.norm(foot_diff, axis=1, keepdims=True)
+        foot_fwd = np.stack([data.xmat[a].reshape(3, 3)[:, 0] for a in ankle], axis=0)
+        foot_vectors.append(np.where(foot_norms > 1e-4, foot_diff, foot_fwd))
         if floor >= 0:
             for side, geoms in enumerate(feet):
                 if geoms:

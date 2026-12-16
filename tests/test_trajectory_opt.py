@@ -225,8 +225,8 @@ def test_bidirectional_fk_grounding_fixes_floating_and_preserves_jumps():
     t_len, fps = 60, 50.0
     dt = 1.0 / fps
     dof = np.zeros((t_len, len(limits.joint_names)), dtype=np.float64)
-    dof[:, 4] = 0.25  # knees >= min_knee_angle_rad
-    dof[:, 10] = 0.25
+    dof[:, limits.joint_names.index("leg_l4_joint")] = 0.25  # knees >= min_knee_angle_rad
+    dof[:, limits.joint_names.index("leg_r4_joint")] = 0.25
     dof_vel = np.zeros_like(dof)
     dof_acc = np.zeros_like(dof)
     root_rot = np.tile(np.array([0.0, 0.0, 0.0, 1.0]), (t_len, 1))
