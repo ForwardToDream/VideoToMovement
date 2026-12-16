@@ -123,13 +123,20 @@ def _foot_subtree_collision_geoms(
     }
 
 
-def _self_penetration(model: mj.MjModel, data: mj.MjData) -> float:
-    """Deepest robot-to-robot contact, excluding static world geometry."""
-    depth = 0.0
-    for c in data.contact:
-        if c.dist < -depth and model.geom_bodyid[c.geom1] and model.geom_bodyid[c.geom2]:
-            depth = -c.dist
-    return depth
+def _self_penetration(geom_bodyid: np.ndarray, data: mj.MjData) -> float:
+    """Deepest robot-to-robot contact, excluding static world geometry (vectorized)."""
+    ncon = int(data.ncon)
+    if ncon <= 0:
+        return 0.0
+    dist = data.contact.dist[:ncon]
+    if float(dist.min()) >= 0.0:
+        return 0.0
+    g1 = data.contact.geom1[:ncon]
+    g2 = data.contact.geom2[:ncon]
+    mask = (dist < 0.0) & (geom_bodyid[g1] > 0) & (geom_bodyid[g2] > 0)
+    if not np.any(mask):
+        return 0.0
+    return float(-dist[mask].min())
 
 
 def _detect_floor_foot_contacts(
@@ -140,18 +147,23 @@ def _detect_floor_foot_contacts(
     dist_tol_m: float = 0.002,
 ) -> Tuple[float, float]:
     """Read active MuJoCo floor contacts for left and right foot collision subtrees."""
-    if floor_id < 0:
+    ncon = int(data.ncon)
+    if floor_id < 0 or ncon <= 0:
         return 0.0, 0.0
+    dist = data.contact.dist[:ncon]
+    g1 = data.contact.geom1[:ncon]
+    g2 = data.contact.geom2[:ncon]
     l_hit = False
     r_hit = False
-    for ci in range(data.ncon):
-        c = data.contact[ci]
-        if c.dist > dist_tol_m:
+    for ci in range(ncon):
+        if dist[ci] > dist_tol_m:
             continue
-        if c.geom1 == floor_id:
-            other = int(c.geom2)
-        elif c.geom2 == floor_id:
-            other = int(c.geom1)
+        a = int(g1[ci])
+        b = int(g2[ci])
+        if a == floor_id:
+            other = b
+        elif b == floor_id:
+            other = a
         else:
             continue
         if other in l_geoms:
@@ -487,12 +499,13 @@ def run_physics_rollout(
                 survived_steps += 1
         capture.capture(data, frame_idx, data.qpos[:2])
 
+    geom_bodyid = np.asarray(model.geom_bodyid, dtype=np.int32)
     try:
         # Frame 0 records the exact initial state at t=0 before stepping [0, dt_ref].
         _record_frame(0)
         if survived_steps and observe_joints is not None:
             observe_joints(sim_dof_pos[:1], sim_dof_vel[:1], sim_dt)
-        worst_depth = _self_penetration(model, data) if survived_steps else 0.0
+        worst_depth = _self_penetration(geom_bodyid, data) if survived_steps else 0.0
         for t in range(t_len - 1):
             q_des = traj.dof_pos[t + 1]
             qd_des = qd_ref[t + 1]
@@ -523,14 +536,20 @@ def run_physics_rollout(
                             q_des,
                             qd_des,
                         )
-                    data.ctrl[: len(ctrl)] = ctrl
-                    if len(ctrl) < model.nu:
+                    n_ctrl = len(ctrl)
+                    data.ctrl[:n_ctrl] = ctrl
+                    if n_ctrl < model.nu:
                         p_kp, p_kd, p_lim = passive_joint_pd
-                        for extra_idx in range(len(ctrl), model.nu):
-                            q_e = data.qpos[7 + extra_idx] if (7 + extra_idx) < model.nq else 0.0
-                            v_e = data.qvel[6 + extra_idx] if (6 + extra_idx) < model.nv else 0.0
-                            data.ctrl[extra_idx] = float(np.clip(-p_kp * q_e - p_kd * v_e, -p_lim, p_lim))
-                    interval_sat += int(np.sum(sat))
+                        for extra_idx in range(n_ctrl, model.nu):
+                            q_e = float(data.qpos[7 + extra_idx]) if (7 + extra_idx) < model.nq else 0.0
+                            v_e = float(data.qvel[6 + extra_idx]) if (6 + extra_idx) < model.nv else 0.0
+                            val = -p_kp * q_e - p_kd * v_e
+                            if val > p_lim:
+                                val = p_lim
+                            elif val < -p_lim:
+                                val = -p_lim
+                            data.ctrl[extra_idx] = val
+                    interval_sat += int(sat.sum())
                     interval_ctrl += int(sat.size)
                     control_updates += 1
                     next_control_step = round(control_updates * sim_steps_per_control)
@@ -538,7 +557,9 @@ def run_physics_rollout(
                 physics_step += 1
                 # mj_step leaves contacts at the start of this substep.
                 if fell_at_step is None:
-                    interval_depth = max(interval_depth, _self_penetration(model, data))
+                    d_pen = _self_penetration(geom_bodyid, data)
+                    if d_pen > interval_depth:
+                        interval_depth = d_pen
                     if samples is not None:
                         sample = samples[physics_step - start_step - 1]
                         sample[0] = data.qpos[7 : 7 + n_dof]
@@ -552,7 +573,7 @@ def run_physics_rollout(
                 if samples is not None and observe_joints is not None and physics_step > start_step:
                     batch = samples[:physics_step - start_step]
                     observe_joints(batch[:, 0], batch[:, 1], sim_dt)
-                worst_depth = max(worst_depth, interval_depth, _self_penetration(model, data))
+                worst_depth = max(worst_depth, interval_depth, _self_penetration(geom_bodyid, data))
                 sat_count += interval_sat
                 total_ctrl_elements += interval_ctrl
     finally:

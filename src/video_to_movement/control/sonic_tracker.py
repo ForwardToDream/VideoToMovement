@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import math
+import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -45,10 +47,12 @@ def _quat_conj_wxyz(q: np.ndarray) -> np.ndarray:
 
 
 def _quat_norm_wxyz(q: np.ndarray) -> np.ndarray:
-    n = float(np.linalg.norm(q))
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    n = math.sqrt(w * w + x * x + y * y + z * z)
     if n < 1e-12:
         return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-    return q / n
+    inv = 1.0 / n
+    return np.array([w * inv, x * inv, y * inv, z * inv], dtype=np.float64)
 
 
 def _quat_to_rotmat_wxyz(q: np.ndarray) -> np.ndarray:
@@ -545,9 +549,16 @@ class SonicMotionTrackingController:
             self._kin_model, mj.mjtObj.mjOBJ_BODY, self.sonic_cfg.torso_body
         )
 
+        env_threads = os.environ.get("VTM_ORT_THREADS")
+        if env_threads is not None and env_threads.isdigit() and int(env_threads) >= 1:
+            n_ort_threads = int(env_threads)
+        else:
+            n_ort_threads = min(4, max(1, (os.cpu_count() or 2) // 2))
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        opts.intra_op_num_threads = n_ort_threads
         opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self._session = ort.InferenceSession(
             str(self.onnx_path),
             sess_options=opts,
@@ -556,6 +567,18 @@ class SonicMotionTrackingController:
         self._output_name = self._session.get_outputs()[0].name
 
         self._clip: SonicMotionClip | None = None
+        self._clip_q_norm = np.zeros((0, 4), dtype=np.float64)
+        self._clip_rot = np.zeros((0, 3, 3), dtype=np.float64)
+        self._clip_rv6 = np.zeros((0, 6), dtype=np.float64)
+        self._clip_z = np.zeros((0,), dtype=np.float64)
+        self._clip_q_ref = np.zeros((0, self._n_dof), dtype=np.float64)
+        self._clip_v_ref = np.zeros((0, self._n_dof), dtype=np.float64)
+        n_fut = len(self._future_steps)
+        self._prop_buf = np.empty((1, self._history_length * (6 + 3 * self._n_dof)), dtype=np.float32)
+        self._boot_buf = np.empty((1, 1), dtype=np.float32)
+        self._te_buf = np.empty((1, n_fut * self._n_dof), dtype=np.float32)
+        self._target_buf = np.empty((1, n_fut * (2 * self._n_dof + 7)), dtype=np.float32)
+        self._ori_buf = np.empty((1, n_fut * 6), dtype=np.float32)
         self._term_stacks: Dict[str, deque] = {}
         self._history_initialized = False
         self._last_action_pol = np.zeros(self._n_dof, dtype=np.float64)
@@ -606,6 +629,22 @@ class SonicMotionTrackingController:
                 f"Reference clip fps ({clip.fps}) must match SONIC control_freq_hz ({self._control_freq_hz})"
             )
         self._clip = clip
+        t_len = clip.num_frames
+        # Precompute clip-static reference kinematics once (eliminates 20k+ Python quat/vel ops per rollout)
+        q_raw = np.asarray(clip.body_quat, dtype=np.float64)
+        q_norms = np.linalg.norm(q_raw, axis=1, keepdims=True)
+        self._clip_q_norm = np.where(q_norms > 1e-12, q_raw / np.maximum(q_norms, 1e-12), np.array([1.0, 0.0, 0.0, 0.0]))
+        self._clip_rot = Rotation.from_quat(self._clip_q_norm[:, [1, 2, 3, 0]]).as_matrix()
+        rv6 = np.zeros((t_len, 6), dtype=np.float64)
+        for f in range(t_len):
+            rv6[f, :3] = clip.body_lin_vel_at(f, self._policy_dt)
+            rv6[f, 3:6] = clip.body_ang_vel_at(f, self._policy_dt)
+        self._clip_rv6 = rv6
+        self._clip_z = np.asarray(clip.body_pos[:, 2], dtype=np.float64)
+        self._clip_q_ref = np.asarray(clip.joint_pos, dtype=np.float64)
+        self._clip_v_ref = np.asarray(clip.joint_vel, dtype=np.float64).copy()
+        self._clip_v_ref[-1] = 0.0
+
         self._term_stacks = {
             k: deque(maxlen=self._history_length) for k in self._TERM_NAMES
         }
@@ -695,79 +734,68 @@ class SonicMotionTrackingController:
             for k in self._TERM_NAMES:
                 self._term_stacks[k].append(curr_terms[k].copy())
 
-        prop = np.concatenate(
-            [h_val for k in self._TERM_NAMES for h_val in self._term_stacks[k]],
-            axis=0,
-        ).astype(np.float32)[None, :]
+        prop_flat = self._prop_buf[0]
+        off = 0
+        for k in self._TERM_NAMES:
+            for h_val in self._term_stacks[k]:
+                sz = h_val.size
+                prop_flat[off : off + sz] = h_val
+                off += sz
 
-        boot_val = max(self._boot_max - float(self._step_count), 0.0) / self._boot_max
-        boot = np.array([[boot_val]], dtype=np.float32)
+        self._boot_buf[0, 0] = max(self._boot_max - float(self._step_count), 0.0) / self._boot_max
 
         if self._fixed_reference_yaw:
-            yaw_align = _quat_from_yaw_wxyz(float(self._ref_yaw_offset))
+            yaw_a = float(self._ref_yaw_offset)
         else:
-            yaw_align = _quat_from_yaw_wxyz(
-                _yaw_from_quat_wxyz(imu_quat) - _yaw_from_quat_wxyz(clip.body_quat[t])
-            )
-        imu_quat_inv = _quat_conj_wxyz(imu_quat)
+            yaw_a = _yaw_from_quat_wxyz(imu_quat) - _yaw_from_quat_wxyz(self._clip_q_norm[t])
+        cy, sy = math.cos(yaw_a), math.sin(yaw_a)
+        R_yaw = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        R_imu_T = _quat_to_rotmat_wxyz(imu_quat).T
+        R_left = R_imu_T @ R_yaw
 
-        te_list: List[np.ndarray] = []
-        fc_list: List[np.ndarray] = []
-        rv_list: List[np.ndarray] = []
-        az_list: List[float] = []
-        ori_list: List[np.ndarray] = []
-        zero_vel = np.zeros(self._n_dof, dtype=np.float64)
+        n_dof = self._n_dof
+        n_fut = len(self._future_steps)
+        te_flat = self._te_buf[0]
+        tgt_flat = self._target_buf[0]
+        ori_flat = self._ori_buf[0]
+        fc_off = 0
+        rv_off = n_fut * 2 * n_dof
+        az_off = rv_off + n_fut * 6
 
-        for k in self._future_steps:
-            fk = min(t + k, t_len - 1)
-            q_ref_k = clip.joint_pos[fk]
-            v_ref_k = zero_vel if fk == t_len - 1 else clip.joint_vel[fk]
+        for i_k, k in enumerate(self._future_steps):
+            fk = t + k
+            if fk >= t_len:
+                fk = t_len - 1
+            q_ref_k = self._clip_q_ref[fk]
+            v_ref_k = self._clip_v_ref[fk]
 
-            te_list.append(q_ref_k - q_pol)
-            fc_list.append(q_ref_k)
-            fc_list.append(v_ref_k)
+            te_flat[i_k * n_dof : (i_k + 1) * n_dof] = q_ref_k - q_pol
+            tgt_flat[fc_off : fc_off + n_dof] = q_ref_k
+            fc_off += n_dof
+            tgt_flat[fc_off : fc_off + n_dof] = v_ref_k
+            fc_off += n_dof
 
-            lin_v = clip.body_lin_vel_at(t + k, self._policy_dt)
-            ang_v = clip.body_ang_vel_at(t + k, self._policy_dt)
-            rv_list.append(np.concatenate([lin_v, ang_v]))
-            az_list.append(float(clip.body_pos[fk, 2]))
+            tgt_flat[rv_off : rv_off + 6] = self._clip_rv6[fk]
+            rv_off += 6
+            tgt_flat[az_off + i_k] = self._clip_z[fk]
 
-            q_tgt_k = _quat_norm_wxyz(_quat_mul_wxyz(yaw_align, _quat_norm_wxyz(clip.body_quat[fk])))
-            q_rel = _quat_norm_wxyz(_quat_mul_wxyz(imu_quat_inv, q_tgt_k))
-            rot_rel = _quat_to_rotmat_wxyz(q_rel)
-            ori_list.append(
-                np.array(
-                    [
-                        rot_rel[0, 0],
-                        rot_rel[0, 1],
-                        rot_rel[1, 0],
-                        rot_rel[1, 1],
-                        rot_rel[2, 0],
-                        rot_rel[2, 1],
-                    ],
-                    dtype=np.float64,
-                )
-            )
-
-        tracking_error = np.concatenate(te_list, axis=0).astype(np.float32)[None, :]
-        target = np.concatenate(
-            [
-                np.concatenate(fc_list, axis=0),
-                np.concatenate(rv_list, axis=0),
-                np.asarray(az_list, dtype=np.float64),
-            ],
-            axis=0,
-        ).astype(np.float32)[None, :]
-        rbt_cmd_mf = np.concatenate(ori_list, axis=0).astype(np.float32)[None, :]
+            rot_rel = R_left @ self._clip_rot[fk]
+            o0 = i_k * 6
+            ori_flat[o0] = rot_rel[0, 0]
+            ori_flat[o0 + 1] = rot_rel[0, 1]
+            ori_flat[o0 + 2] = rot_rel[1, 0]
+            ori_flat[o0 + 3] = rot_rel[1, 1]
+            ori_flat[o0 + 4] = rot_rel[2, 0]
+            ori_flat[o0 + 5] = rot_rel[2, 1]
 
         out = self._session.run(
             [self._output_name],
             {
-                "prop": prop,
-                "boot": boot,
-                "tracking_error": tracking_error,
-                "target": target,
-                "rbt_cmd_mf": rbt_cmd_mf,
+                "prop": self._prop_buf,
+                "boot": self._boot_buf,
+                "tracking_error": self._te_buf,
+                "target": self._target_buf,
+                "rbt_cmd_mf": self._ori_buf,
             },
         )[0]
         action_pol = np.asarray(out[0], dtype=np.float64)

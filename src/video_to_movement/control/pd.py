@@ -27,12 +27,25 @@ class JointPDController:
         self.kp_xml = np.asarray(kp_xml, dtype=np.float64)
         self.kd_xml = np.asarray(kd_xml, dtype=np.float64)
         self.torque_limits_xml = np.asarray(torque_limits_xml, dtype=np.float64)
+        self._neg_torque_limits = -self.torque_limits_xml
         self.xml_to_act = np.asarray(list(xml_to_actuator_indices), dtype=np.int64)
         self.pos_min_xml = np.asarray(pos_min_xml, dtype=np.float64) if pos_min_xml is not None else None
         self.pos_max_xml = np.asarray(pos_max_xml, dtype=np.float64) if pos_max_xml is not None else None
         self.soft_limit_margin_rad = float(soft_limit_margin_rad)
         self.enable_torque_clip = bool(enable_torque_clip)
         self.enable_joint_soft_limit = bool(enable_joint_soft_limit)
+        self._soft_lo = (
+            self.pos_min_xml + self.soft_limit_margin_rad
+            if (self.enable_joint_soft_limit and self.pos_min_xml is not None and self.pos_max_xml is not None)
+            else None
+        )
+        self._soft_hi = (
+            self.pos_max_xml - self.soft_limit_margin_rad
+            if self._soft_lo is not None
+            else None
+        )
+        self._tau_buf = np.empty_like(self.kp_xml)
+        self._q_ref_buf = np.empty_like(self.kp_xml)
 
     @classmethod
     def from_config(cls, config: ControlConfig) -> JointPDController:
@@ -57,26 +70,24 @@ class JointPDController:
         qd_des_xml: np.ndarray | None = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Return (ctrl_actuator_order, saturated_mask_xml)."""
+        if self._soft_lo is not None and self._soft_hi is not None:
+            q_ref = np.minimum(np.maximum(q_des_xml, self._soft_lo, out=self._q_ref_buf), self._soft_hi, out=self._q_ref_buf)
+        else:
+            q_ref = q_des_xml
+
+        tau_xml = self._tau_buf
         if qd_des_xml is None:
-            qd_des_xml = np.zeros_like(q_xml)
+            np.subtract(q_ref, q_xml, out=tau_xml)
+            tau_xml *= self.kp_xml
+            tau_xml -= self.kd_xml * qd_xml
+        else:
+            np.subtract(q_ref, q_xml, out=tau_xml)
+            tau_xml *= self.kp_xml
+            tau_xml += self.kd_xml * (qd_des_xml - qd_xml)
 
-        q_ref = np.asarray(q_des_xml, dtype=np.float64)
-        if (
-            self.enable_joint_soft_limit
-            and self.pos_min_xml is not None
-            and self.pos_max_xml is not None
-        ):
-            q_ref = np.clip(
-                q_ref,
-                self.pos_min_xml + self.soft_limit_margin_rad,
-                self.pos_max_xml - self.soft_limit_margin_rad,
-            )
-
-        tau_xml = self.kp_xml * (q_ref - q_xml) + self.kd_xml * (qd_des_xml - qd_xml)
-        saturated = np.abs(tau_xml) > self.torque_limits_xml
+        saturated = (tau_xml > self.torque_limits_xml) | (tau_xml < self._neg_torque_limits)
         if self.enable_torque_clip:
-            tau_xml = np.clip(tau_xml, -self.torque_limits_xml, self.torque_limits_xml)
+            np.minimum(np.maximum(tau_xml, self._neg_torque_limits, out=tau_xml), self.torque_limits_xml, out=tau_xml)
 
         # Map XML joint order (waist at 0) -> MuJoCo <actuator> order (legs 0..11, waist 12, arms 13..20)
-        ctrl_act = tau_xml[self.xml_to_act]
-        return ctrl_act, saturated
+        return tau_xml[self.xml_to_act], saturated
