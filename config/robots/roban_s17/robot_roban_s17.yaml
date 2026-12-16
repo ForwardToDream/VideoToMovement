@@ -1,12 +1,12 @@
 # Leju Roban S17 (biped_s17) Kinematics, Dynamics & Hardware Limits Configuration
-# Grounded in: reference/third_party/retargeting/leju-gmr/assets/biped_s17/xml/biped_s17.xml
+# Grounded in: reference/robots/leju/leju-gmr/assets/biped_s17/xml/biped_s17.xml
 
 robot:
   name: "roban_s17"
   asset_name: "biped_s17"
-  mjcf_xml: "reference/third_party/retargeting/leju-gmr/assets/biped_s17/xml/biped_s17.xml"
-  urdf: "reference/third_party/retargeting/leju-gmr/assets/biped_s17/urdf/biped_s17.urdf"
-  controllers_yaml: "reference/third_party/retargeting/leju-gmr/assets/biped_s17/config/controllers.yaml"
+  mjcf_xml: "reference/robots/leju/leju-gmr/assets/biped_s17/xml/biped_s17.xml"
+  urdf: "reference/robots/leju/leju-gmr/assets/biped_s17/urdf/biped_s17.urdf"
+  controllers_yaml: "reference/robots/leju/leju-gmr/assets/biped_s17/config/controllers.yaml"
 
 morphology:
   total_mass_kg: 39.421

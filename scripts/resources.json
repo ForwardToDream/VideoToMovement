@@ -1,7 +1,6 @@
 {
   "repositories": {
     "retargeting": [
-      {"name": "leju-gmr", "url": "https://gitee.com/leju-robot/leju-gmr.git", "lfs": true},
       {"name": "GMR", "url": "https://github.com/YanjieZe/GMR.git"},
       {"name": "pyroki", "url": "https://github.com/chungmin99/pyroki.git"},
       {"name": "mink", "url": "https://github.com/kevinzakka/mink.git"},
@@ -40,13 +39,19 @@
       {"name": "PBHC", "url": "https://github.com/TeleHuman/PBHC.git"},
       {"name": "HOVER", "url": "https://github.com/NVlabs/HOVER.git"},
       {"name": "GR00T-WholeBodyControl", "url": "https://github.com/NVlabs/GR00T-WholeBodyControl.git"},
-      {"name": "LejuLab-Train", "url": "https://github.com/LejuRobotics/LejuLab-Train.git"},
-      {"name": "LejuLab-Deploy", "url": "https://github.com/LejuRobotics/LejuLab-Deploy.git"},
-      {"name": "roban_model_and_sim", "url": "https://github.com/LejuRobotics/roban_model_and_sim.git"},
       {"name": "ProtoMotions", "url": "https://github.com/NVlabs/ProtoMotions.git"},
       {"name": "GMT", "url": "https://github.com/zixuan417/humanoid-general-motion-tracking.git"},
       {"name": "Humanoid-UniTracker", "url": "https://github.com/yinkangning0124/Humanoid-UniTracker.git"},
       {"name": "OpenTrack", "url": "https://github.com/GalaxyGeneralRobotics/OpenTrack.git"}
+    ]
+  },
+  "robot_repositories": {
+    "leju": [
+      {"name": "leju-gmr", "url": "https://gitee.com/leju-robot/leju-gmr.git", "lfs": true},
+      {"name": "LejuLab-Train", "url": "https://atomgit.com/OpenLET/LejuLab-Train.git"},
+      {"name": "LejuLab-Deploy", "url": "https://gitcode.com/OpenLET/LejuLab-Deploy.git", "branch": "beta"},
+      {"name": "Lejulab_ARM", "url": "https://atomgit.com/OpenLET/Lejulab_ARM.git", "branch": "beta"},
+      {"name": "roban_model_and_sim", "url": "https://github.com/LejuRobotics/roban_model_and_sim.git"}
     ]
   },
   "papers": {

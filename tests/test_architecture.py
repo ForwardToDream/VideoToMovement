@@ -83,7 +83,7 @@ def test_project_navigation_stays_short():
         ROOT / directory
         for directory in (
             "data/raw_videos", "data/checkpoints", "runs", "runtime",
-            "reference/papers", "reference/third_party",
+            "reference/papers", "reference/third_party", "reference/robots",
         )
     }
     oversized = []

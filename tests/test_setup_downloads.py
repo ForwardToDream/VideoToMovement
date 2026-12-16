@@ -57,15 +57,16 @@ def test_papers_download_into_reference_and_are_reused(run_setup_script, monkeyp
 
 def test_clone_reuses_manifest_snapshots_and_reports_conflicts(run_setup_script, monkeypatch):
     repo, _ = run_setup_script
-    groups = json.loads(MANIFEST.read_text())["repositories"]
+    manifest = json.loads(MANIFEST.read_text())
     markers = []
-    for group, items in groups.items():
-        for item in items:
-            dest = repo / "reference" / "third_party" / group / item["name"]
-            dest.mkdir(parents=True)
-            marker = dest / ".upstream-source"
-            marker.write_text(f"{item['url']}\n{'a' * 40}\n")
-            markers.append(marker)
+    for section, root_name in (("repositories", "third_party"), ("robot_repositories", "robots")):
+        for group, items in manifest.get(section, {}).items():
+            for item in items:
+                dest = repo / "reference" / root_name / group / item["name"]
+                dest.mkdir(parents=True)
+                marker = dest / ".upstream-source"
+                marker.write_text(f"{item['url']}\n{'a' * 40}\n")
+                markers.append(marker)
 
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     command = ["bash", str(repo / "scripts" / "setup" / "clone_repos.sh")]
