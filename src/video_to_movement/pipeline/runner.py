@@ -6,6 +6,7 @@ import os
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -607,41 +608,63 @@ def _run_stages(
         sonic_cfg.head_torque_limit_nm,
     )
 
-    # Open-loop PD baseline runs headless for quantitative comparison only (no redundant media files).
-    phys_sim = run_physics_rollout(
-        traj=optimized_traj,
-        mjcf_xml=ctrl_cfg.mjcf_xml,
-        compute_ctrl_fn=pd_ctrl.compute_torques,
-        sim_dt=ctrl_cfg.sim_dt,
-        control_dt=ctrl_cfg.control_dt,
-        fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
-        fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
-        output_dir=None,
-        render_preview=False,
-        render_video=False,
-        camera_distance=ctrl_cfg.camera_distance,
-        foot_bodies=foot_bodies,
-        passive_joint_pd=passive_pd,
-    )
-
-    with tempfile.TemporaryDirectory(prefix="vtm_render_") as tmp_render_str:
-        tmp_render_dir = Path(tmp_render_str)
-        kin_out_dir = tmp_render_dir if render_video else sim_dir
-        kin_sim = run_kinematic_playback(
+    # Run headless auxiliary PD baseline (and headless kinematic playback when not rendering)
+    # concurrently on background threads while SONIC physics & ILC execute on the main thread.
+    def _run_pd_baseline():
+        return run_physics_rollout(
             traj=optimized_traj,
             mjcf_xml=ctrl_cfg.mjcf_xml,
-            output_dir=kin_out_dir if (render_video or resolved_rl_policy is None) else None,
-            render_preview=(resolved_rl_policy is None),
-            render_video=render_video,
+            compute_ctrl_fn=pd_ctrl.compute_torques,
+            sim_dt=ctrl_cfg.sim_dt,
+            control_dt=ctrl_cfg.control_dt,
+            fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
+            fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
+            output_dir=None,
+            render_preview=False,
+            render_video=False,
             camera_distance=ctrl_cfg.camera_distance,
-            hud_label="3. Kinematic Ref",
             foot_bodies=foot_bodies,
-            transcode_h264=False,
+            passive_joint_pd=passive_pd,
         )
-        if resolved_rl_policy is None and render_video and kin_sim.preview_image_path is not None:
-            dst_prev = sim_dir / "sim_kinematic_preview.jpg"
-            shutil.copyfile(kin_sim.preview_image_path, dst_prev)
-            kin_sim.preview_image_path = dst_prev
+
+    with (
+        ThreadPoolExecutor(max_workers=2) as aux_pool,
+        tempfile.TemporaryDirectory(prefix="vtm_render_") as tmp_render_str,
+    ):
+        phys_sim_fut = aux_pool.submit(_run_pd_baseline)
+        kin_sim_fut = None
+        tmp_render_dir = Path(tmp_render_str)
+        kin_out_dir = tmp_render_dir if render_video else sim_dir
+        if not render_video and resolved_rl_policy is not None:
+            kin_sim_fut = aux_pool.submit(
+                run_kinematic_playback,
+                traj=optimized_traj,
+                mjcf_xml=ctrl_cfg.mjcf_xml,
+                output_dir=None,
+                render_preview=False,
+                render_video=False,
+                camera_distance=ctrl_cfg.camera_distance,
+                hud_label="3. Kinematic Ref",
+                foot_bodies=foot_bodies,
+                transcode_h264=False,
+            )
+            kin_sim = None
+        else:
+            kin_sim = run_kinematic_playback(
+                traj=optimized_traj,
+                mjcf_xml=ctrl_cfg.mjcf_xml,
+                output_dir=kin_out_dir if (render_video or resolved_rl_policy is None) else None,
+                render_preview=(resolved_rl_policy is None),
+                render_video=render_video,
+                camera_distance=ctrl_cfg.camera_distance,
+                hud_label="3. Kinematic Ref",
+                foot_bodies=foot_bodies,
+                transcode_h264=False,
+            )
+            if resolved_rl_policy is None and render_video and kin_sim.preview_image_path is not None:
+                dst_prev = sim_dir / "sim_kinematic_preview.jpg"
+                shutil.copyfile(kin_sim.preview_image_path, dst_prev)
+                kin_sim.preview_image_path = dst_prev
 
         rl_actions: list[np.ndarray] = []
         rl_audit = PhysicsLimitAudit(robot_cfg)
@@ -669,21 +692,23 @@ def _run_stages(
                 with_video: bool,
                 with_preview: bool,
                 record_timing: bool = False,
+                ctrl_instance: SonicMotionTrackingController | None = None,
             ):
-                rl_ctrl.reset_clip(clip)
+                ctrl_use = rl_ctrl if ctrl_instance is None else ctrl_instance
+                ctrl_use.reset_clip(clip)
                 step_actions: list[np.ndarray] = []
                 step_audit = PhysicsLimitAudit(robot_cfg)
                 step_ms: list[float] = []
 
                 def _rl_state_ctrl(qpos, qvel, frame_idx, update_policy=True):
                     t_s = time.perf_counter() if (record_timing and update_policy) else 0.0
-                    tau, sat = rl_ctrl.compute_torques_from_state(
+                    tau, sat = ctrl_use.compute_torques_from_state(
                         qpos, qvel, frame_idx, update_policy=update_policy
                     )
                     if update_policy:
                         if record_timing:
                             step_ms.append((time.perf_counter() - t_s) * 1000.0)
-                        step_actions.append(rl_ctrl.last_action)
+                        step_actions.append(ctrl_use.last_action)
                     return tau, sat
 
                 sim_res = run_physics_rollout(
@@ -751,12 +776,13 @@ def _run_stages(
                     b_vel = float(np.clip(ilc_cfg.human_vel_blend, 0.0, 1.0))
                     target_xy = (1.0 - b_vel) * target_xy + b_vel * h_xy_out
 
-                def _ilc_rollout(cand_clip):
+                def _ilc_rollout(cand_clip, ctrl_inst=None, with_prev=(not render_video)):
                     c_sim, c_act, c_aud, _ = _exec_sonic_clip(
                         cand_clip,
                         with_video=False,
-                        with_preview=(not render_video),
+                        with_preview=with_prev,
                         record_timing=False,
+                        ctrl_instance=ctrl_inst,
                     )
                     return (
                         c_sim.sim_root_pos,
@@ -765,11 +791,35 @@ def _run_stages(
                         (c_sim, c_act, c_aud),
                     )
 
+                # Speculative parallel ILC across 2 threads when running single-video on multi-core CPUs
+                use_parallel_ilc = (
+                    ilc_cfg.max_evals >= 2
+                    and (os.cpu_count() or 1) >= 4
+                    and os.environ.get("VTM_ORT_THREADS") != "1"
+                )
+                ilc_batch_fn = None
+                ilc_peer_ctrl = None
+                if use_parallel_ilc:
+                    ilc_peer_ctrl = SonicMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
+
+                    def _ilc_batch(cand_clips):
+                        # Headless rollouts in worker threads (keep EGL preview off threads)
+                        ctrls = [rl_ctrl, ilc_peer_ctrl]
+                        with ThreadPoolExecutor(max_workers=len(cand_clips)) as ex:
+                            futs = [
+                                ex.submit(_ilc_rollout, clip_i, ctrls[i % len(ctrls)], False)
+                                for i, clip_i in enumerate(cand_clips)
+                            ]
+                            return [f.result() for f in futs]
+
+                    ilc_batch_fn = _ilc_batch
+
                 ilc_res = refine_sonic_clip_ilc(
                     ref_traj=optimized_traj,
                     base_clip=base_clip,
                     control_config=ctrl_cfg,
                     rollout_fn=_ilc_rollout,
+                    batch_rollout_fn=ilc_batch_fn,
                     joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
                     initial_rollout=(
                         rl_sim.sim_root_pos,
@@ -794,13 +844,28 @@ def _run_stages(
                         record_timing=False,
                     )
                 elif rl_sim.preview_image_path is None:
-                    # Lightweight final preview frame for archive thumbnail when running headless
-                    rl_sim, rl_actions, rl_audit, _ = _exec_sonic_clip(
-                        active_sonic_clip,
-                        with_video=False,
-                        with_preview=True,
-                        record_timing=False,
+                    # Render single preview thumbnail from final frame via lightweight kinematic playback
+                    prev_sim = run_kinematic_playback(
+                        traj=RobotTrajectoryData(
+                            robot_name=ctrl_cfg.robot,
+                            fps=float(rl_sim.fps),
+                            root_pos=rl_sim.sim_root_pos[-1:],
+                            root_rot=rl_sim.sim_root_rot_xyzw[-1:],
+                            dof_pos=rl_sim.sim_dof_pos[-1:],
+                            joint_names=list(optimized_traj.joint_names),
+                            quat_order="xyzw",
+                        ),
+                        mjcf_xml=ctrl_cfg.mjcf_xml,
+                        output_dir=rl_out_dir,
+                        render_preview=True,
+                        render_video=False,
+                        camera_distance=ctrl_cfg.camera_distance,
+                        artifact_prefix="sim_physics_rl",
+                        hud_label="4. SONIC Physics",
+                        foot_bodies=foot_bodies,
+                        transcode_h264=False,
                     )
+                    rl_sim.preview_image_path = prev_sim.preview_image_path
             elif ilc_cfg.enabled and rl_sim.preview_image_path is None:
                 rl_sim, rl_actions, rl_audit, _ = _exec_sonic_clip(
                     active_sonic_clip,
@@ -831,7 +896,7 @@ def _run_stages(
                 },
             )
 
-        if render_video and kin_sim.video_path is not None:
+        if render_video and kin_sim is not None and kin_sim.video_path is not None:
             comparison_video_path = render_four_panel_comparison(
                 kinematic_video=kin_sim.video_path,
                 rl_video=rl_sim.video_path if rl_sim is not None else None,
@@ -839,6 +904,11 @@ def _run_stages(
                 human_motion=human_motion,
                 out_path=sim_dir / "comparison.mp4",
             )
+
+        phys_sim = phys_sim_fut.result()
+        if kin_sim_fut is not None:
+            kin_sim = kin_sim_fut.result()
+    assert kin_sim is not None
 
     # 5. Quantitative evaluation (only evaluate RL fidelity over survived frames)
     rl_survived_full = (

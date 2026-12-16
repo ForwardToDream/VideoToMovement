@@ -568,6 +568,28 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
     assert guarded.accepted_iters == 0
     assert guarded.best_score == guarded.init_score
 
+    # Speculative parallel batch_rollout_fn evaluates candidates in parallel waves and picks best
+    batch_waves = []
+
+    def _mock_batch(clips):
+        batch_waves.append(len(clips))
+        return [_mock_rollout(c) for c in clips]
+
+    par_res = refine_sonic_clip_ilc(
+        ref_traj=traj,
+        base_clip=base_clip,
+        control_config=ctrl_cfg,
+        rollout_fn=_mock_rollout,
+        batch_rollout_fn=_mock_batch,
+        joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
+        initial_rollout=init_out,
+        ilc_cfg=SonicILCConfig(enabled=True, max_evals=3, ankle_gain=0.0),
+    )
+    assert batch_waves == [2]
+    assert par_res.evals_run == 3
+    assert par_res.accepted_iters >= 1
+    assert par_res.best_score < par_res.init_score
+
 
 def test_pipeline_reports_realtime_performance_metrics(tmp_path):
     from video_to_movement.common import save_human_motion

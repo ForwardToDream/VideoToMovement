@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
-from typing import Any, Callable, Sequence, Tuple
+from typing import Any, Callable, List, Sequence, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -21,7 +21,9 @@ from video_to_movement.common import RobotTrajectoryData
 from .config import ControlConfig, SonicILCConfig
 from .sonic_tracker import SonicMotionClip, _resolve_joint_mappings
 
-RolloutCallback = Callable[[SonicMotionClip], Tuple[np.ndarray, np.ndarray, int, Any]]
+RolloutOutput = Tuple[np.ndarray, np.ndarray, int, Any]
+RolloutCallback = Callable[[SonicMotionClip], RolloutOutput]
+BatchRolloutCallback = Callable[[Sequence[SonicMotionClip]], List[RolloutOutput]]
 
 
 @dataclass
@@ -94,9 +96,10 @@ def refine_sonic_clip_ilc(
     control_config: ControlConfig,
     rollout_fn: RolloutCallback,
     joint_groups_xml: Sequence[str],
-    initial_rollout: Tuple[np.ndarray, np.ndarray, int, Any],
+    initial_rollout: RolloutOutput,
     target_xy: np.ndarray | None = None,
     ilc_cfg: SonicILCConfig | None = None,
+    batch_rollout_fn: BatchRolloutCallback | None = None,
 ) -> SonicILCResult:
     """Monotonically refine a deployable 50 Hz SonicMotionClip via closed-loop ILC.
 
@@ -159,27 +162,18 @@ def refine_sonic_clip_ilc(
 
     cur_root, cur_dof = init_root, init_dof
     step_scale = 1.0
+    tcap = np.deg2rad(cfg.tilt_cap_deg)
 
-    while evals_run < cfg.max_evals:
-        evals_run += 1
-        sim_xy = cur_root[:t_len, :2] - cur_root[0, :2]
-        v_sim = np.gradient(gaussian_filter1d(sim_xy, sig_v, axis=0), dt, axis=0)
-        e_v = v_tgt - v_sim
-
-        cand_dv_xy = np.clip(cum_dv_xy + (step_scale * cfg.vel_gain) * e_v, -0.75, 0.75)
-        cand_tilt = cum_tilt_world + e_v * np.deg2rad(step_scale * cfg.tilt_gain_deg_per_mps)
+    def _build_candidate(scale: float, e_v: np.ndarray, e_q: np.ndarray):
+        cand_dv_xy = np.clip(cum_dv_xy + (scale * cfg.vel_gain) * e_v, -0.75, 0.75)
+        cand_tilt = cum_tilt_world + e_v * np.deg2rad(scale * cfg.tilt_gain_deg_per_mps)
         tn = np.linalg.norm(cand_tilt, axis=1, keepdims=True)
-        tcap = np.deg2rad(cfg.tilt_cap_deg)
         cand_tilt = np.where(tn > tcap, cand_tilt * (tcap / np.maximum(tn, 1e-8)), cand_tilt)
-
-        q_sim_pol = cur_dof[:t_len, xml_to_pol] * jdir_pol[None, :]
-        e_q = gaussian_filter1d(q_tgt_pol - q_sim_pol, sigma=sig_q, axis=0, mode="nearest")
         cand_dq_pol = np.clip(
-            cum_dq_pol + e_q * (step_scale * q_gains)[None, :],
+            cum_dq_pol + e_q * (scale * q_gains)[None, :],
             -cfg.joint_cap_rad,
             cfg.joint_cap_rad,
         )
-
         new_pos = base_pos.copy()
         v_new = v_base + cand_dv_xy
         new_pos[1:, :2] = base_pos[0, :2] + np.cumsum(0.5 * (v_new[:-1] + v_new[1:]) * dt, axis=0)
@@ -193,7 +187,6 @@ def refine_sonic_clip_ilc(
 
         new_q_pol = np.clip(base_q_pol + cand_dq_pol, pos_lo_pol[None, :], pos_hi_pol[None, :])
         new_qd_pol = np.gradient(new_q_pol, dt, axis=0)
-
         cand_clip = SonicMotionClip(
             body_pos=new_pos,
             body_quat=new_quat_wxyz,
@@ -202,20 +195,55 @@ def refine_sonic_clip_ilc(
             fps=fps,
             name=base_clip.name,
         )
-        c_root, c_dof, c_ok, c_payload = rollout_fn(cand_clip)
-        c_score = _score_rollout(c_root, c_dof, c_ok, ref_traj, tgt_xy)
+        return cand_clip, cand_dv_xy, cand_tilt, cand_dq_pol
 
-        if c_score < best_score:
-            best_score = c_score
-            best_clip = cand_clip
-            best_payload = c_payload
-            cur_root, cur_dof = c_root, c_dof
-            cum_dv_xy, cum_tilt_world, cum_dq_pol = cand_dv_xy, cand_tilt, cand_dq_pol
-            accepted += 1
-        elif step_scale > 0.25:
-            step_scale *= 0.5
+    while evals_run < cfg.max_evals:
+        sim_xy = cur_root[:t_len, :2] - cur_root[0, :2]
+        v_sim = np.gradient(gaussian_filter1d(sim_xy, sig_v, axis=0), dt, axis=0)
+        e_v = v_tgt - v_sim
+        q_sim_pol = cur_dof[:t_len, xml_to_pol] * jdir_pol[None, :]
+        e_q = gaussian_filter1d(q_tgt_pol - q_sim_pol, sigma=sig_q, axis=0, mode="nearest")
+
+        rem = cfg.max_evals - evals_run
+        if batch_rollout_fn is not None and rem >= 2:
+            # Parallel speculative line search: evaluate full step and half step concurrently
+            scales = [step_scale, 0.5 * step_scale]
+            built = [_build_candidate(sc, e_v, e_q) for sc in scales]
+            outs = batch_rollout_fn([b[0] for b in built])
+            evals_run += len(outs)
+            best_idx = -1
+            wave_best_score = best_score
+            for idx_c, (c_root, c_dof, c_ok, c_payload) in enumerate(outs):
+                sc_val = _score_rollout(c_root, c_dof, c_ok, ref_traj, tgt_xy)
+                if sc_val < wave_best_score:
+                    wave_best_score = sc_val
+                    best_idx = idx_c
+            if best_idx >= 0:
+                best_score = wave_best_score
+                best_clip, cum_dv_xy, cum_tilt_world, cum_dq_pol = built[best_idx]
+                cur_root, cur_dof, _, best_payload = outs[best_idx]
+                accepted += 1
+            elif step_scale > 0.25:
+                step_scale *= 0.25
+            else:
+                break
         else:
-            break
+            evals_run += 1
+            cand_clip, cand_dv_xy, cand_tilt, cand_dq_pol = _build_candidate(step_scale, e_v, e_q)
+            c_root, c_dof, c_ok, c_payload = rollout_fn(cand_clip)
+            c_score = _score_rollout(c_root, c_dof, c_ok, ref_traj, tgt_xy)
+
+            if c_score < best_score:
+                best_score = c_score
+                best_clip = cand_clip
+                best_payload = c_payload
+                cur_root, cur_dof = c_root, c_dof
+                cum_dv_xy, cum_tilt_world, cum_dq_pol = cand_dv_xy, cand_tilt, cand_dq_pol
+                accepted += 1
+            elif step_scale > 0.25:
+                step_scale *= 0.5
+            else:
+                break
 
     return SonicILCResult(
         best_clip=best_clip,
