@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.interpolate import interp1d
+from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation, Slerp
 
 from video_to_movement.common import (
@@ -49,6 +50,65 @@ def _angle_deg(left: np.ndarray, right: np.ndarray) -> np.ndarray:
 def _pitch_deg(direction: np.ndarray) -> np.ndarray:
     pitch = np.rad2deg(np.arctan2(direction[..., 2], np.linalg.norm(direction[..., :2], axis=-1)))
     return np.where(np.linalg.norm(direction, axis=-1) > 1e-8, pitch, np.nan)
+
+
+def _locomotion_fidelity(
+    human_pts: np.ndarray,
+    robot_root_xy: np.ndarray,
+    times: np.ndarray,
+    nominal_leg_length_m: float,
+) -> tuple[float | None, float | None]:
+    """Compute leg-scaled horizontal range ratio and low-frequency velocity correlation."""
+    m = len(times)
+    if m < 5:
+        return None, None
+    h_xy = np.asarray(human_pts[:, 0, :2], dtype=np.float64)
+    r_xy = np.asarray(robot_root_xy, dtype=np.float64)
+    finite = np.all(np.isfinite(h_xy), axis=1) & np.all(np.isfinite(r_xy), axis=1)
+    if int(np.sum(finite)) < 5:
+        return None, None
+
+    h_leg = float(np.nanmedian(human_pts[:, 0, 2] - 0.5 * (human_pts[:, 7, 2] + human_pts[:, 8, 2])))
+    leg_scale = float(np.clip(nominal_leg_length_m / max(h_leg, 0.35), 0.55, 1.15))
+
+    dt = float(np.median(np.diff(times)))
+    if dt <= 1e-6:
+        return None, None
+    # Reject isolated single-frame monocular explosion spikes via MAD speed filter
+    h_raw_spd = np.linalg.norm(np.gradient(h_xy, dt, axis=0), axis=1)
+    spd_med = float(np.nanmedian(h_raw_spd[finite]))
+    spd_mad = float(np.nanmedian(np.abs(h_raw_spd[finite] - spd_med)))
+    valid = finite & (h_raw_spd <= spd_med + 5.0 * max(spd_mad, 0.25) + 1.5)
+    if int(np.sum(valid)) < 5:
+        valid = finite
+
+    h_v = h_xy[valid] * leg_scale
+    r_v = r_xy[valid]
+    h_span = float(
+        np.hypot(
+            np.percentile(h_v[:, 0], 98.0) - np.percentile(h_v[:, 0], 2.0),
+            np.percentile(h_v[:, 1], 98.0) - np.percentile(h_v[:, 1], 2.0),
+        )
+    )
+    if h_span < 0.20:
+        return None, None
+    r_span = float(
+        np.hypot(
+            np.percentile(r_v[:, 0], 98.0) - np.percentile(r_v[:, 0], 2.0),
+            np.percentile(r_v[:, 1], 98.0) - np.percentile(r_v[:, 1], 2.0),
+        )
+    )
+    range_ratio = float(r_span / h_span)
+
+    sigma = max(1.0, 0.15 / dt)
+    vh = np.gradient(gaussian_filter1d(h_xy * leg_scale, sigma=sigma, axis=0, mode="nearest"), dt, axis=0)[valid]
+    vr = np.gradient(gaussian_filter1d(r_xy, sigma=sigma, axis=0, mode="nearest"), dt, axis=0)[valid]
+    vh_rms = float(np.sqrt(np.mean(np.sum(vh * vh, axis=1))))
+    if vh_rms < 0.05:
+        return range_ratio, None
+    denom = float(np.linalg.norm(vh) * np.linalg.norm(vr))
+    vel_corr = float(np.sum(vh * vr) / denom) if denom > 1e-8 else 0.0
+    return range_ratio, vel_corr
 
 
 def _robot_landmarks(mj, model, config, traj, times):
@@ -158,13 +218,24 @@ def compute_motion_fidelity(
     if human.foot_contact is not None and human.foot_contact.shape == (len(points), 2):
         idx_h = np.clip(np.rint(times * human.fps).astype(int), 0, len(points) - 1)
         contact = human.foot_contact[idx_h] > 0.5
+    nominal_leg = (
+        float(config.kinodynamic_geometry.nominal_leg_length_m)
+        if config.kinodynamic_geometry is not None
+        else 0.725
+    )
     result = {"status": "measured", "fps": optimized.fps, "sample_count": int(len(times))}
     for name, trajectory in stages:
         r_wrist, r_forearm, r_torso, r_foot, clearance = _robot_landmarks(mj, model, config, trajectory, times)
+        r_root_xy = _resample(trajectory.root_pos[:, :2], trajectory.fps, times)
+        xy_range_ratio, xy_vel_corr = _locomotion_fidelity(h, r_root_xy, times, nominal_leg)
         angles = _angle_deg(forearm, r_forearm)
         wrist_error = np.linalg.norm(wrist - r_wrist, axis=-1)
         pitch_delta = _pitch_deg(r_foot) - pitch
-        stage = {"torso_up_error_deg": _summary(_angle_deg(h[:, 12] - h[:, 3], r_torso), times)}
+        stage = {
+            "torso_up_error_deg": _summary(_angle_deg(h[:, 12] - h[:, 3], r_torso), times),
+            "root_xy_range_ratio": xy_range_ratio,
+            "root_xy_vel_corr": xy_vel_corr,
+        }
         for side, label in enumerate(("left", "right")):
             offset = pitch_delta[:, side]
             if np.any(np.isfinite(offset)):

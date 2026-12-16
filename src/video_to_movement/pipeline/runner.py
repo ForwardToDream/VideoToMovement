@@ -437,6 +437,12 @@ def _build_rl_execution_summary(
         if isinstance(human_rl_fid, dict)
         else None
     )
+    root_xy_range_ratio = (
+        human_rl_fid.get("root_xy_range_ratio") if isinstance(human_rl_fid, dict) else None
+    )
+    root_xy_vel_corr = (
+        human_rl_fid.get("root_xy_vel_corr") if isinstance(human_rl_fid, dict) else None
+    )
     if pos_viol is not None and float(pos_viol) > eq.max_joint_limit_violation_rate:
         quality_violations.append("joint_limit_violation_rate")
     if vel_viol is not None and float(vel_viol) > eq.max_vel_limit_violation_rate:
@@ -487,6 +493,8 @@ def _build_rl_execution_summary(
         "forearm_err_l_deg": float(forearm_l_deg) if forearm_l_deg is not None else None,
         "forearm_err_r_deg": float(forearm_r_deg) if forearm_r_deg is not None else None,
         "torso_up_err_deg": float(torso_up_deg) if torso_up_deg is not None else None,
+        "root_xy_range_ratio": float(root_xy_range_ratio) if root_xy_range_ratio is not None else None,
+        "root_xy_vel_corr": float(root_xy_vel_corr) if root_xy_vel_corr is not None else None,
         "rms_jerk_rad_s3": rms_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
         "action_da_rms": rl_metrics["action_da_rms"],

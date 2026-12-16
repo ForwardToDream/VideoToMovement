@@ -435,3 +435,59 @@ def test_real_mujoco_foot_contact_detection_and_slip_evaluation():
     )
     assert res_a.sim_foot_contact is not None
     assert float(np.max(res_a.sim_foot_contact)) == 0.0
+
+
+def test_motion_fidelity_measures_root_xy_range_ratio_and_vel_corr():
+    from video_to_movement.evaluation import compute_motion_fidelity
+
+    t_len, fps = 50, 50.0
+    t = np.arange(t_len, dtype=np.float64) / fps
+    k3 = np.zeros((t_len, 24, 3), dtype=np.float32)
+    # Human with leg length 0.85 m walks +1.5 m along X (leg_scale = 0.725 / 0.85)
+    walk_x = 1.5 * (0.5 - 0.5 * np.cos(np.pi * t / t[-1]))
+    k3[:, :, 2] = 0.90
+    k3[:, 0, 0] = walk_x
+    k3[:, 7, 2] = 0.05
+    k3[:, 8, 2] = 0.05
+    k3[:, 12, 2] = 1.45
+    k3[:, 3, 2] = 1.05
+    k3[:, 15, 2] = 1.65
+    k3[:, 16] = [0.0, 0.18, 1.38]
+    k3[:, 17] = [0.0, -0.18, 1.38]
+    k3[:, 18] = [0.0, 0.20, 1.12]
+    k3[:, 19] = [0.0, -0.20, 1.12]
+    k3[:, 20] = [0.0, 0.20, 0.88]
+    k3[:, 21] = [0.0, -0.20, 0.88]
+    human = HumanMotionData(
+        fps=fps,
+        model_type="smpl",
+        root_transl=k3[:, 0].copy(),
+        global_orient=np.zeros((t_len, 3), dtype=np.float32),
+        body_pose=np.zeros((t_len, 63), dtype=np.float32),
+        keypoints_3d=k3,
+    )
+    leg_scale = 0.725 / 0.85
+    base = _standing_traj(t_len=t_len, fps=fps)
+
+    exact = replace(base, root_pos=np.column_stack([walk_x * leg_scale, np.zeros(t_len), np.full(t_len, 0.77)]))
+    stuck = replace(base, root_pos=np.column_stack([walk_x * leg_scale * 0.1, np.zeros(t_len), np.full(t_len, 0.77)]))
+    reversed_walk = replace(base, root_pos=np.column_stack([-walk_x * leg_scale, np.zeros(t_len), np.full(t_len, 0.77)]))
+
+    fid = compute_motion_fidelity(
+        human, exact, stuck, "config/robots/roban_s17/robot_roban_s17.yaml",
+        extra={"reversed": reversed_walk},
+    )
+    assert fid["retargeted"]["root_xy_range_ratio"] == pytest.approx(1.0, abs=0.02)
+    assert fid["retargeted"]["root_xy_vel_corr"] > 0.99
+    assert fid["optimized"]["root_xy_range_ratio"] == pytest.approx(0.1, abs=0.02)
+    assert fid["reversed"]["root_xy_vel_corr"] < -0.99
+
+    # Stationary human (< 0.20 m scaled span) returns None for both locomotion metrics
+    k3_stat = k3.copy()
+    k3_stat[:, :, 0] = 0.0
+    stat_human = replace(human, root_transl=k3_stat[:, 0].copy(), keypoints_3d=k3_stat)
+    fid_stat = compute_motion_fidelity(
+        stat_human, None, base, "config/robots/roban_s17/robot_roban_s17.yaml"
+    )
+    assert fid_stat["optimized"]["root_xy_range_ratio"] is None
+    assert fid_stat["optimized"]["root_xy_vel_corr"] is None
