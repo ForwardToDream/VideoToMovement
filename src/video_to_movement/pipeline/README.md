@@ -12,4 +12,4 @@ MUJOCO_GL=egl .venv/bin/python -m video_to_movement.pipeline \
 
 - 公开接口：`DEFAULT_PIPELINE_CONFIG`、`run_pipeline`、`run_pipeline_batch`。
 - `--refresh-vision` 重跑视觉，`--no-vision-cache` 禁用缓存；缺失 SONIC 权重时显式报错（诊断可用 `--allow-kinematic-only`）。
-- `physical_execution.status` 区分 `passed`、`degraded` 与 `failed_fall`（倒地不导出 `physical_motion` 与实机 CSV，仅保留 `rl_rollout_failed.npz`）；批量结果写入 `runs/<方案>/batch-<时间>.json`。
+- `physical_execution.status` 区分 `passed`、`degraded` 与 `failed_fall`（倒地不导出 `physical_motion` 与实机 CSV，仅保留 `rl_rollout_failed.npz`）；开启 `control.rl_tracker.sonic.ilc.enabled` 时自动执行单调验证的闭环 SONIC-ILC 精修，并在 `report.json` 记录 `performance` 实时倍率（`retargeting_rtf`、`policy_step_mean_ms`、`total_rtf`）。批量结果写入 `runs/<方案>/batch-<时间>.json`。

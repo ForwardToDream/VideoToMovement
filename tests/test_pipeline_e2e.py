@@ -491,3 +491,127 @@ def test_motion_fidelity_measures_root_xy_range_ratio_and_vel_corr():
     )
     assert fid_stat["optimized"]["root_xy_range_ratio"] is None
     assert fid_stat["optimized"]["root_xy_vel_corr"] is None
+
+
+def test_sonic_ilc_monotonic_refinement_and_fall_guard():
+    from video_to_movement.common import load_robot_config
+    from video_to_movement.control import (
+        SonicILCConfig,
+        add_standing_ramps_to_clip,
+        build_sonic_motion_clip,
+        refine_sonic_clip_ilc,
+    )
+
+    robot_cfg = load_robot_config("config/robots/roban_s17/robot_roban_s17.yaml")
+    ctrl_cfg = load_control_config(
+        "config/robots/roban_s17/control_roban_s17.yaml",
+        "config/robots/roban_s17/robot_roban_s17.yaml",
+    )
+    t_len, fps = 40, 50.0
+    traj = _standing_traj(t_len=t_len, fps=fps)
+    t = np.linspace(0.0, 1.0, t_len)
+    # Add smooth arm wave and forward walk to ref_traj
+    traj.root_pos[:, 0] = 0.4 * (0.5 - 0.5 * np.cos(np.pi * t))
+    arm_idx = [i for i, j in enumerate(robot_cfg.joints) if "arm" in j["group"]][0]
+    traj.dof_pos[:, arm_idx] = 0.3 * np.sin(np.pi * t)
+    base_clip = build_sonic_motion_clip(traj, ctrl_cfg, name="unit_ilc", add_standing_ramps=False)
+    ramped = add_standing_ramps_to_clip(base_clip, ctrl_cfg)
+    assert ramped.num_frames > base_clip.num_frames
+
+    pnames = list(ctrl_cfg.rl_tracker.sonic.policy_joint_order)
+    xml_names = list(ctrl_cfg.joint_names_xml)
+    pol_to_xml = np.array([pnames.index(n) for n in xml_names], dtype=np.int64)
+    jdir = np.array(
+        [float(ctrl_cfg.rl_tracker.sonic.joint_direction_by_joint.get(n, 1.0)) for n in pnames]
+    )
+
+    # Synthetic lagged closed-loop tracker: executes 75% of commanded motion
+    def _mock_rollout(clip):
+        sim_root = clip.body_pos.copy()
+        sim_root[:, :2] = clip.body_pos[0, :2] + 0.75 * (clip.body_pos[:, :2] - clip.body_pos[0, :2])
+        q_xml = (clip.joint_pos * jdir[None, :])[:, pol_to_xml]
+        sim_dof = 0.75 * q_xml
+        return sim_root, sim_dof, t_len, {"clip": clip}
+
+    init_out = _mock_rollout(base_clip)
+    ilc_res = refine_sonic_clip_ilc(
+        ref_traj=traj,
+        base_clip=base_clip,
+        control_config=ctrl_cfg,
+        rollout_fn=_mock_rollout,
+        joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
+        initial_rollout=init_out,
+        ilc_cfg=SonicILCConfig(enabled=True, max_evals=3, ankle_gain=0.0),
+    )
+    assert ilc_res.accepted_iters >= 1
+    assert ilc_res.best_score < ilc_res.init_score
+
+    # Distal ankles must remain strictly unmodified when ankle_gain=0.0
+    for jn in ("leg_l5_joint", "leg_l6_joint", "leg_r5_joint", "leg_r6_joint"):
+        pi = pnames.index(jn)
+        np.testing.assert_allclose(ilc_res.best_clip.joint_pos[:, pi], base_clip.joint_pos[:, pi])
+
+    # Fall guard: candidate rollouts that fall must never be accepted
+    def _falling_rollout(clip):
+        r, d, _, p = _mock_rollout(clip)
+        return r, d, t_len // 2, p
+
+    guarded = refine_sonic_clip_ilc(
+        ref_traj=traj,
+        base_clip=base_clip,
+        control_config=ctrl_cfg,
+        rollout_fn=_falling_rollout,
+        joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
+        initial_rollout=init_out,
+        ilc_cfg=SonicILCConfig(enabled=True, max_evals=2),
+    )
+    assert guarded.accepted_iters == 0
+    assert guarded.best_score == guarded.init_score
+
+
+def test_pipeline_reports_realtime_performance_metrics(tmp_path):
+    from video_to_movement.common import save_human_motion
+    from video_to_movement.pipeline import run_pipeline
+
+    t_len, fps = 15, 30.0
+    k3 = np.zeros((t_len, 24, 3), dtype=np.float32)
+    k3[:, :, 2] = 0.90
+    k3[:, 1, 1] = 0.09
+    k3[:, 2, 1] = -0.09
+    k3[:, 4] = [0.0, 0.09, 0.48]
+    k3[:, 5] = [0.0, -0.09, 0.48]
+    k3[:, 7] = [0.0, 0.09, 0.06]
+    k3[:, 8] = [0.0, -0.09, 0.06]
+    k3[:, 10] = [0.15, 0.09, 0.02]
+    k3[:, 11] = [0.15, -0.09, 0.02]
+    k3[:, 16] = [0.0, 0.18, 1.38]
+    k3[:, 17] = [0.0, -0.18, 1.38]
+    k3[:, 18] = [0.0, 0.20, 1.12]
+    k3[:, 19] = [0.0, -0.20, 1.12]
+    k3[:, 20] = [0.0, 0.20, 0.88]
+    k3[:, 21] = [0.0, -0.20, 0.88]
+    motion_file = tmp_path / "mini_motion.npz"
+    save_human_motion(
+        HumanMotionData(
+            fps=fps,
+            model_type="smpl",
+            root_transl=k3[:, 0].copy(),
+            global_orient=np.zeros((t_len, 3), dtype=np.float32),
+            body_pose=np.zeros((t_len, 63), dtype=np.float32),
+            keypoints_3d=k3,
+        ),
+        motion_file,
+    )
+    rep = run_pipeline(
+        motion_path=motion_file,
+        render_video=False,
+        runs_dir=tmp_path / "runs",
+        enable_rl_policy=False,
+    )
+    perf = rep["performance"]
+    assert perf["motion_duration_s"] > 0.0
+    assert perf["retargeting_rtf"] > 0.0
+    assert perf["retargeting_fps"] > 0.0
+    assert perf["optimization_rtf"] > 0.0
+    assert perf["total_rtf"] > 0.0
+

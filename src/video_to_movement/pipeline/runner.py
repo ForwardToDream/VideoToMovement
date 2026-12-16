@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import time
 from typing import Any, Dict
 
 import numpy as np
@@ -26,8 +27,10 @@ from video_to_movement.common import (
 from video_to_movement.control import (
     JointPDController,
     SonicMotionTrackingController,
+    add_standing_ramps_to_clip,
     build_sonic_motion_clip,
     load_control_config,
+    refine_sonic_clip_ilc,
     save_sonic_csv,
 )
 from video_to_movement.evaluation import (
@@ -39,7 +42,11 @@ from video_to_movement.evaluation import (
     compute_vision_metrics,
     save_evaluation_report,
 )
-from video_to_movement.retargeting import retarget_human_motion
+from video_to_movement.retargeting import (
+    extract_canonical_targets,
+    load_retargeting_config,
+    retarget_human_motion,
+)
 from video_to_movement.simulation import (
     render_four_panel_comparison,
     run_kinematic_playback,
@@ -524,6 +531,7 @@ def _run_stages(
     rl_policy: Path | None = None,
     enable_rl_policy: bool = True,
 ) -> Dict[str, Any]:
+    t_pipeline_start = time.perf_counter()
     human_dir = run_dir / "vision"
     retarget_dir = run_dir / "retargeting"
     opt_dir = run_dir / "trajectory_opt"
@@ -532,6 +540,7 @@ def _run_stages(
     artifacts: dict[str, Path] = {}
 
     # 1. Vision extraction, reusable cache lookup, or direct motion.npz load
+    t_vis_start = time.perf_counter()
     human_motion, compare_video_src, vision_source = _run_vision_stage(
         src_video=src_video,
         motion_path=motion_path,
@@ -542,8 +551,10 @@ def _run_stages(
         refresh_vision=refresh_vision,
         artifacts=artifacts,
     )
+    vision_time_s = time.perf_counter() - t_vis_start
 
     # 2. Human-to-robot retargeting (U2 unified spatio-temporal kinodynamic solver)
+    t_ret_start = time.perf_counter()
     retargeted_traj = retarget_human_motion(
         motion=human_motion,
         robot_config_path=cfgs["robot"],
@@ -552,8 +563,10 @@ def _run_stages(
         export_csv=True,
         artifacts=artifacts,
     )
+    retargeting_time_s = time.perf_counter() - t_ret_start
 
     # 3. Rhythm-preserving trajectory optimization
+    t_opt_start = time.perf_counter()
     optimized_traj = optimize_trajectory(
         traj=retargeted_traj,
         robot_config_path=cfgs["robot"],
@@ -561,6 +574,7 @@ def _run_stages(
         output_dir=opt_dir,
         artifacts=artifacts,
     )
+    optimization_time_s = time.perf_counter() - t_opt_start
 
     # 4. Control & MuJoCo simulation (resolve mandatory RL policy first so missing checkpoint fails fast)
     robot_cfg = load_robot_config(cfgs["robot"])
@@ -631,42 +645,170 @@ def _run_stages(
 
         rl_actions: list[np.ndarray] = []
         rl_audit = PhysicsLimitAudit(robot_cfg)
+        active_sonic_clip = None
+        physics_eval_time_s = 0.0
+        ilc_time_s = 0.0
+        ilc_accepted_iters = 0
+        ilc_evals_run = 0
+        policy_step_times_ms: list[float] = []
+
         if resolved_rl_policy is not None:
             rl_ctrl = SonicMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
-            rl_ctrl.reset(optimized_traj)
             policy_dt = 1.0 / rl_ctrl.control_freq_hz
             rl_out_dir = tmp_render_dir if render_video else sim_dir
-
-            def _rl_state_ctrl(qpos, qvel, frame_idx, update_policy=True):
-                tau, sat = rl_ctrl.compute_torques_from_state(
-                    qpos, qvel, frame_idx, update_policy=update_policy
-                )
-                if update_policy:
-                    rl_actions.append(rl_ctrl.last_action)
-                return tau, sat
-
-            rl_sim = run_physics_rollout(
-                traj=optimized_traj,
-                mjcf_xml=ctrl_cfg.mjcf_xml,
-                state_ctrl_fn=_rl_state_ctrl,
-                sim_dt=ctrl_cfg.sim_dt,
-                control_dt=ctrl_cfg.control_dt,
-                policy_dt=policy_dt,
-                fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
-                fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
-                output_dir=rl_out_dir,
-                render_preview=True,
-                render_video=render_video,
-                camera_distance=ctrl_cfg.camera_distance,
-                mode="physics_rl",
-                artifact_prefix="sim_physics_rl",
-                hud_label="4. SONIC Physics",
-                init_qvel_from_traj=True,
-                observe_joints=rl_audit.observe,
-                foot_bodies=foot_bodies,
-                passive_joint_pd=passive_pd,
-                transcode_h264=False,
+            base_clip = build_sonic_motion_clip(
+                optimized_traj,
+                ctrl_cfg,
+                name=run_dir.name,
+                add_standing_ramps=False,
             )
+
+            def _exec_sonic_clip(
+                clip,
+                *,
+                with_video: bool,
+                with_preview: bool,
+                record_timing: bool = False,
+            ):
+                rl_ctrl.reset_clip(clip)
+                step_actions: list[np.ndarray] = []
+                step_audit = PhysicsLimitAudit(robot_cfg)
+                step_ms: list[float] = []
+
+                def _rl_state_ctrl(qpos, qvel, frame_idx, update_policy=True):
+                    t_s = time.perf_counter() if (record_timing and update_policy) else 0.0
+                    tau, sat = rl_ctrl.compute_torques_from_state(
+                        qpos, qvel, frame_idx, update_policy=update_policy
+                    )
+                    if update_policy:
+                        if record_timing:
+                            step_ms.append((time.perf_counter() - t_s) * 1000.0)
+                        step_actions.append(rl_ctrl.last_action)
+                    return tau, sat
+
+                sim_res = run_physics_rollout(
+                    traj=optimized_traj,
+                    mjcf_xml=ctrl_cfg.mjcf_xml,
+                    state_ctrl_fn=_rl_state_ctrl,
+                    sim_dt=ctrl_cfg.sim_dt,
+                    control_dt=ctrl_cfg.control_dt,
+                    policy_dt=policy_dt,
+                    fall_min_base_height_m=ctrl_cfg.fall_min_base_height_m,
+                    fall_max_roll_pitch_rad=ctrl_cfg.fall_max_roll_pitch_rad,
+                    output_dir=rl_out_dir if (with_video or with_preview) else None,
+                    render_preview=with_preview,
+                    render_video=with_video,
+                    camera_distance=ctrl_cfg.camera_distance,
+                    mode="physics_rl",
+                    artifact_prefix="sim_physics_rl",
+                    hud_label="4. SONIC Physics",
+                    init_qvel_from_traj=True,
+                    observe_joints=step_audit.observe,
+                    foot_bodies=foot_bodies,
+                    passive_joint_pd=passive_pd,
+                    transcode_h264=False,
+                )
+                return sim_res, step_actions, step_audit, step_ms
+
+            ilc_cfg = sonic_cfg.ilc
+            t_phys_start = time.perf_counter()
+            init_with_video = render_video and not ilc_cfg.enabled
+            init_with_preview = not render_video
+            rl_sim, rl_actions, rl_audit, policy_step_times_ms = _exec_sonic_clip(
+                base_clip,
+                with_video=init_with_video,
+                with_preview=init_with_preview,
+                record_timing=True,
+            )
+            physics_eval_time_s = time.perf_counter() - t_phys_start
+            active_sonic_clip = base_clip
+
+            if ilc_cfg.enabled and rl_sim.fell_at_step is None:
+                target_xy = optimized_traj.root_pos[:, :2] - optimized_traj.root_pos[0, :2]
+                if (
+                    ilc_cfg.human_vel_blend > 0.0
+                    and human_motion.keypoints_3d is not None
+                    and robot_cfg.kinodynamic_geometry is not None
+                ):
+                    rcfg = load_retargeting_config(cfgs["retargeting"])
+                    can_tgt = extract_canonical_targets(
+                        human_motion,
+                        nominal_leg_length_m=robot_cfg.kinodynamic_geometry.nominal_leg_length_m,
+                        cfg=rcfg.unified,
+                    )
+                    dt_src = 1.0 / max(can_tgt.fps, 1.0)
+                    h_xy_src = (
+                        np.vstack([np.zeros((1, 2)), np.cumsum(can_tgt.macro_vel_xy * dt_src, axis=0)])
+                        if can_tgt.macro_vel_xy.shape[0] > 0
+                        else np.zeros((1, 2))
+                    )
+                    t_src_g = np.linspace(0.0, 1.0, h_xy_src.shape[0])
+                    t_out_g = np.linspace(0.0, 1.0, len(target_xy))
+                    h_xy_out = np.column_stack([
+                        np.interp(t_out_g, t_src_g, h_xy_src[:, 0]),
+                        np.interp(t_out_g, t_src_g, h_xy_src[:, 1]),
+                    ])
+                    b_vel = float(np.clip(ilc_cfg.human_vel_blend, 0.0, 1.0))
+                    target_xy = (1.0 - b_vel) * target_xy + b_vel * h_xy_out
+
+                def _ilc_rollout(cand_clip):
+                    c_sim, c_act, c_aud, _ = _exec_sonic_clip(
+                        cand_clip,
+                        with_video=False,
+                        with_preview=(not render_video),
+                        record_timing=False,
+                    )
+                    return (
+                        c_sim.sim_root_pos,
+                        c_sim.sim_dof_pos,
+                        int(c_sim.survived_steps),
+                        (c_sim, c_act, c_aud),
+                    )
+
+                ilc_res = refine_sonic_clip_ilc(
+                    ref_traj=optimized_traj,
+                    base_clip=base_clip,
+                    control_config=ctrl_cfg,
+                    rollout_fn=_ilc_rollout,
+                    joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
+                    initial_rollout=(
+                        rl_sim.sim_root_pos,
+                        rl_sim.sim_dof_pos,
+                        int(rl_sim.survived_steps),
+                        (rl_sim, rl_actions, rl_audit),
+                    ),
+                    target_xy=target_xy,
+                    ilc_cfg=ilc_cfg,
+                )
+                ilc_time_s = ilc_res.ilc_time_s
+                ilc_accepted_iters = ilc_res.accepted_iters
+                ilc_evals_run = ilc_res.evals_run
+                active_sonic_clip = ilc_res.best_clip
+                rl_sim, rl_actions, rl_audit = ilc_res.best_payload
+
+                if render_video:
+                    rl_sim, rl_actions, rl_audit, _ = _exec_sonic_clip(
+                        active_sonic_clip,
+                        with_video=True,
+                        with_preview=True,
+                        record_timing=False,
+                    )
+                elif rl_sim.preview_image_path is None:
+                    # Lightweight final preview frame for archive thumbnail when running headless
+                    rl_sim, rl_actions, rl_audit, _ = _exec_sonic_clip(
+                        active_sonic_clip,
+                        with_video=False,
+                        with_preview=True,
+                        record_timing=False,
+                    )
+            elif ilc_cfg.enabled and rl_sim.preview_image_path is None:
+                rl_sim, rl_actions, rl_audit, _ = _exec_sonic_clip(
+                    active_sonic_clip,
+                    with_video=render_video,
+                    with_preview=True,
+                    record_timing=False,
+                )
+
             if render_video and rl_sim.preview_image_path is not None:
                 dst_prev = sim_dir / "sim_physics_rl_preview.jpg"
                 shutil.copyfile(rl_sim.preview_image_path, dst_prev)
@@ -682,7 +824,11 @@ def _run_stages(
                 quat_order="xyzw",
                 dof_vel=rl_sim.sim_dof_vel,
                 foot_contact=rl_sim.sim_foot_contact,
-                metadata={"controller": "rl_tracker", "policy_checkpoint": str(resolved_rl_policy)},
+                metadata={
+                    "controller": "rl_tracker",
+                    "policy_checkpoint": str(resolved_rl_policy),
+                    "ilc_accepted_iters": ilc_accepted_iters,
+                },
             )
 
         if render_video and kin_sim.video_path is not None:
@@ -741,12 +887,19 @@ def _run_stages(
             final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
             final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
             if sonic_cfg.csv_export_enabled:
-                deploy_clip = build_sonic_motion_clip(
-                    optimized_traj,
-                    ctrl_cfg,
-                    name=run_dir.name,
-                    add_standing_ramps=sonic_cfg.standing_ramps.enabled,
-                )
+                if active_sonic_clip is not None:
+                    deploy_clip = (
+                        add_standing_ramps_to_clip(active_sonic_clip, ctrl_cfg)
+                        if sonic_cfg.standing_ramps.enabled
+                        else active_sonic_clip
+                    )
+                else:
+                    deploy_clip = build_sonic_motion_clip(
+                        optimized_traj,
+                        ctrl_cfg,
+                        name=run_dir.name,
+                        add_standing_ramps=sonic_cfg.standing_ramps.enabled,
+                    )
                 sonic_motion_csv = save_sonic_csv(
                     deploy_clip,
                     sim_dir / "sonic_motion_50fps.csv",
@@ -813,6 +966,27 @@ def _run_stages(
     missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]
     if missing_outputs:
         raise RuntimeError(f"Missing stage outputs: {', '.join(missing_outputs)}")
+    total_time_s = time.perf_counter() - t_pipeline_start
+    motion_duration_s = float(len(optimized_traj.dof_pos)) / max(float(optimized_traj.fps), 1.0)
+    src_frames = int(human_motion.keypoints_3d.shape[0]) if human_motion.keypoints_3d is not None else len(optimized_traj.dof_pos)
+    performance: Dict[str, Any] = {
+        "motion_duration_s": motion_duration_s,
+        "vision_time_s": vision_time_s,
+        "retargeting_time_s": retargeting_time_s,
+        "retargeting_rtf": retargeting_time_s / max(motion_duration_s, 1e-6),
+        "retargeting_fps": float(src_frames) / max(retargeting_time_s, 1e-6),
+        "optimization_time_s": optimization_time_s,
+        "optimization_rtf": optimization_time_s / max(motion_duration_s, 1e-6),
+        "physics_eval_time_s": physics_eval_time_s,
+        "policy_step_mean_ms": float(np.mean(policy_step_times_ms)) if policy_step_times_ms else None,
+        "policy_step_p95_ms": float(np.percentile(policy_step_times_ms, 95.0)) if policy_step_times_ms else None,
+        "ilc_time_s": ilc_time_s,
+        "ilc_accepted_iters": int(ilc_accepted_iters),
+        "ilc_evals_run": int(ilc_evals_run),
+        "total_time_s": total_time_s,
+        "total_rtf": total_time_s / max(motion_duration_s, 1e-6),
+    }
+
     report: Dict[str, Any] = {
         "video": str(compare_video_src) if compare_video_src is not None else None,
         "vision_source": vision_source,
@@ -821,6 +995,7 @@ def _run_stages(
             key: path.relative_to(run_dir).as_posix() if path is not None else None
             for key, path in outputs.items()
         },
+        "performance": performance,
         "vision_metrics": vision_metrics,
         "motion_fidelity": fidelity_all,
         "retargeting_metrics": retarget_metrics,
@@ -897,6 +1072,7 @@ def run_pipeline_batch(
             pc = report.get("physical_constraints", {})
             om = report.get("optimization_metrics", {})
             pe = report.get("physical_execution") or {}
+            perf = report.get("performance") or {}
             row = {
                 "clip": clip,
                 "status": "succeeded",
@@ -905,6 +1081,7 @@ def run_pipeline_batch(
                 "vision_source": report.get("vision_source"),
                 "physical_feasibility": report.get("physical_feasibility"),
                 "physical_execution": pe,
+                "performance": perf,
                 "grounded_foot_float_median_mm": pc.get("grounded_foot_float_median_mm"),
                 "ground_penetration_frame_rate": pc.get("ground_penetration_frame_rate"),
                 "self_collision_frame_rate": pc.get("self_collision_frame_rate"),
