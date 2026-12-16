@@ -34,6 +34,7 @@ class CanonicalMotionTargets:
     macro_vel_xy: np.ndarray
     pelvis_z_target: np.ndarray
     contact_prob: np.ndarray
+    foot_z_target: np.ndarray
     flight_clearance_m: np.ndarray
     w_vis: np.ndarray
     w_biped: np.ndarray
@@ -102,6 +103,148 @@ def _estimate_global_gravity_rotation(
         return np.eye(3), 0.0
     R = Rotation.from_rotvec((axis / an) * corr).as_matrix()
     return R, float(np.rad2deg(corr))
+
+
+def _detect_ballistic_flight(
+    k3: np.ndarray,
+    fps: float,
+    *,
+    clearance_thresh_m: float,
+    az_thresh_m_s2: float,
+    max_duration_s: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Identify sustained free-fall segments and local floor elevation."""
+    t_len = k3.shape[0]
+    dt = 1.0 / max(fps, 1.0)
+    l_z = np.minimum(k3[:, 7, 2], k3[:, 10, 2])
+    r_z = np.minimum(k3[:, 8, 2], k3[:, 11, 2])
+    min_z = np.minimum(l_z, r_z)
+
+    pel_z = gaussian_filter1d(k3[:, 0, 2], sigma=max(1.0, 0.05 * fps), mode="nearest")
+    pel_vz = np.gradient(pel_z, dt) if t_len >= 2 else np.zeros(t_len)
+    pel_az = np.gradient(pel_vz, dt) if t_len >= 3 else np.zeros(t_len)
+
+    win = max(9, int(round(0.9 * fps)))
+    half = win // 2
+    gnd = np.array(
+        [
+            float(np.percentile(min_z[max(0, t - half) : min(t_len, t + half + 1)], 10.0))
+            for t in range(t_len)
+        ],
+        dtype=np.float64,
+    )
+    gnd = gaussian_filter1d(gnd, sigma=max(1.5, 0.12 * fps), mode="nearest")
+
+    raw_air = np.maximum(0.0, min_z - gnd) > clearance_thresh_m
+    is_flight = np.zeros(t_len, dtype=bool)
+    max_jf = max(3, int(round(max_duration_s * fps)))
+    i = 0
+    while i < t_len:
+        if raw_air[i]:
+            j = i
+            while j < t_len and raw_air[j]:
+                j += 1
+            if 2 <= (j - i) <= max_jf:
+                seg_az = pel_az[max(0, i - 1) : min(t_len, j + 1)]
+                if float(np.median(seg_az)) < az_thresh_m_s2:
+                    is_flight[i:j] = True
+            i = j
+        else:
+            i += 1
+    idx = np.arange(t_len)
+    floor_exact = np.interp(idx, idx[~is_flight], min_z[~is_flight]) if np.any(~is_flight) else gnd
+    return is_flight, floor_exact
+
+
+def _estimate_continuous_contacts(
+    k3: np.ndarray,
+    fps: float,
+    leg_scale: float,
+    cfg: UnifiedKinodynamicConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Zero-threshold continuous height-velocity complementarity contacts and swing Z targets."""
+    t_len = k3.shape[0]
+    dt = 1.0 / max(fps, 1.0)
+    l_z = np.minimum(k3[:, 7, 2], k3[:, 10, 2])
+    r_z = np.minimum(k3[:, 8, 2], k3[:, 11, 2])
+    is_flight, floor_exact = _detect_ballistic_flight(
+        k3,
+        fps,
+        clearance_thresh_m=cfg.flight_clearance_thresh_m,
+        az_thresh_m_s2=cfg.flight_az_thresh_m_s2,
+        max_duration_s=cfg.flight_max_duration_s,
+    )
+
+    clr = np.stack(
+        [np.maximum(0.0, l_z - floor_exact), np.maximum(0.0, r_z - floor_exact)],
+        axis=1,
+    )
+    raw_z_tgt = np.maximum(0.0, clr * leg_scale)
+    if cfg.swing_z_soft_cap_m > 0.0:
+        z_cap = float(cfg.swing_z_soft_cap_m)
+        foot_z_target = z_cap * np.tanh(raw_z_tgt / z_cap)
+    else:
+        foot_z_target = np.clip(raw_z_tgt, 0.0, 0.45)
+    if t_len >= 4:
+        foot_z_target = gaussian_filter1d(foot_z_target, sigma=0.8, axis=0, mode="nearest")
+    foot_z_target = np.maximum(0.0, foot_z_target)
+
+    l_xy_raw = 0.5 * (k3[:, 7, :2] + k3[:, 10, :2])
+    r_xy_raw = 0.5 * (k3[:, 8, :2] + k3[:, 11, :2])
+    if t_len >= 4:
+        l_xy = gaussian_filter1d(l_xy_raw, sigma=1.0, axis=0, mode="nearest")
+        r_xy = gaussian_filter1d(r_xy_raw, sigma=1.0, axis=0, mode="nearest")
+    else:
+        l_xy, r_xy = l_xy_raw, r_xy_raw
+
+    if t_len >= 2:
+        lv = np.linalg.norm(np.gradient(l_xy, dt, axis=0), axis=1)
+        rv = np.linalg.norm(np.gradient(r_xy, dt, axis=0), axis=1)
+        v_inter = np.linalg.norm(np.gradient(l_xy - r_xy, dt, axis=0), axis=1)
+    else:
+        lv = np.zeros(t_len, dtype=np.float64)
+        rv = np.zeros(t_len, dtype=np.float64)
+        v_inter = np.zeros(t_len, dtype=np.float64)
+
+    c_h = np.exp(-((clr / max(cfg.contact_h_sigma_m, 1e-3)) ** 2))
+    v_pair = np.stack([lv, rv], axis=1)
+    v_opp = np.stack([rv, lv], axis=1)
+    inter_gate = 1.0 - np.exp(-((v_inter / 0.25) ** 2))
+    v_excess = np.maximum(0.0, v_pair - v_opp - cfg.contact_v_deadzone_m_s) * inter_gate[:, None]
+    c_vel = np.exp(-((v_excess / max(cfg.contact_v_sigma_m_s, 1e-3)) ** 2))
+
+    c_raw = c_h * c_vel
+    c_raw[is_flight] = 0.0
+    for t in range(t_len):
+        if not is_flight[t] and max(float(c_raw[t, 0]), float(c_raw[t, 1])) < 0.999:
+            low_s = 0 if (l_z[t] + 0.015 * lv[t]) <= (r_z[t] + 0.015 * rv[t]) else 1
+            c_raw[t, low_s] = 1.0
+
+    if t_len >= 4:
+        c_prob = np.column_stack([
+            np.clip(gaussian_filter1d(c_raw[:, 0], sigma=0.8, mode="nearest"), 0.0, 1.0),
+            np.clip(gaussian_filter1d(c_raw[:, 1], sigma=0.8, mode="nearest"), 0.0, 1.0),
+        ])
+    else:
+        c_prob = np.clip(c_raw, 0.0, 1.0)
+    c_prob[is_flight] = 0.0
+
+    # Post-smoothing support normalization: dominant support foot stays grounded at 1.0
+    for t in range(t_len):
+        if not is_flight[t]:
+            mx = max(float(c_prob[t, 0]), float(c_prob[t, 1]))
+            if 1e-6 < mx < 1.0:
+                c_prob[t] = np.clip(c_prob[t] / mx, 0.0, 1.0)
+            elif mx <= 1e-6:
+                low_s = 0 if l_z[t] <= r_z[t] else 1
+                c_prob[t, low_s] = 1.0
+
+    flight_clr = gaussian_filter1d(
+        np.where(is_flight, np.minimum(clr[:, 0], clr[:, 1]) * leg_scale, 0.0),
+        sigma=1.0,
+        mode="nearest",
+    )
+    return c_prob, foot_z_target, flight_clr, floor_exact
 
 
 def _smooth_rate_limit_angle(angle: np.ndarray, dt: float, max_rate: float) -> np.ndarray:
@@ -185,34 +328,11 @@ def extract_canonical_targets(
     )
     leg_scale = float(np.clip(nominal_leg_length_m / max(human_leg_len, 0.35), 0.55, 1.15))
 
-    # 5. Soft foot contacts & local floor removal for visualization/eval
-    hard_contacts, h_clr = detect_human_foot_contacts_hysteresis(k3, fps)
-    c_prob = np.column_stack([
-        np.clip(gaussian_filter1d(hard_contacts[:, 0], sigma=1.2, mode="nearest"), 0.0, 1.0),
-        np.clip(gaussian_filter1d(hard_contacts[:, 1], sigma=1.2, mode="nearest"), 0.0, 1.0),
-    ])
-    both_air = (hard_contacts[:, 0] < 0.5) & (hard_contacts[:, 1] < 0.5)
-    flight_clr = gaussian_filter1d(
-        np.where(both_air, np.minimum(h_clr[:, 0], h_clr[:, 1]) * leg_scale, 0.0),
-        sigma=1.0,
-        mode="nearest",
+    # 5. Continuous complementarity foot contacts, bounded swing Z targets & local floor removal
+    c_prob, foot_z_target, flight_clr, floor_exact = _estimate_continuous_contacts(
+        k3, fps, leg_scale, cfg
     )
-
-    floor_est = np.full(t_len, np.nan, dtype=np.float64)
-    for t in range(t_len):
-        vs = [v for s, v in ((0, l_foot_z[t]), (1, r_foot_z[t])) if hard_contacts[t, s] > 0.5]
-        if vs:
-            floor_est[t] = float(np.min(vs))
-    idx = np.arange(t_len)
-    if np.any(np.isfinite(floor_est)):
-        valid = np.isfinite(floor_est)
-        f_sm = gaussian_filter1d(
-            np.interp(idx, idx[valid], floor_est[valid]),
-            sigma=max(1.5, 0.08 * fps),
-            mode="nearest",
-        )
-    else:
-        f_sm = np.full(t_len, float(np.percentile(min_fz, 5.0)))
+    f_sm = gaussian_filter1d(floor_exact, sigma=max(1.5, 0.08 * fps), mode="nearest")
     k3_floor = k3.copy()
     k3_floor[:, :, 2] -= f_sm[:, None]
 
@@ -258,11 +378,22 @@ def extract_canonical_targets(
     if macro_vel_xy.shape[0] > 0:
         v_norm = np.linalg.norm(macro_vel_xy, axis=1, keepdims=True)
         v_cap = max(cfg.max_planar_speed_m_s, 1e-3)
-        v_scale = np.where(
-            v_norm > 1e-6,
-            (v_cap * np.tanh(v_norm / v_cap)) / np.maximum(v_norm, 1e-6),
-            1.0,
-        )
+        lin_frac = float(np.clip(cfg.planar_speed_linear_frac, 0.0, 0.95))
+        if lin_frac > 0.0:
+            v_lin = lin_frac * v_cap
+            v_m = max(v_cap - v_lin, 1e-3)
+            v_capped = np.where(
+                v_norm <= v_lin,
+                v_norm,
+                v_lin + v_m * np.tanh((v_norm - v_lin) / v_m),
+            )
+            v_scale = np.where(v_norm > 1e-6, v_capped / np.maximum(v_norm, 1e-6), 1.0)
+        else:
+            v_scale = np.where(
+                v_norm > 1e-6,
+                (v_cap * np.tanh(v_norm / v_cap)) / np.maximum(v_norm, 1e-6),
+                1.0,
+            )
         macro_vel_xy = macro_vel_xy * v_scale
 
     if cfg.max_yaw_rate_rad_s > 0.0 and t_len > 1:
@@ -329,6 +460,7 @@ def extract_canonical_targets(
         macro_vel_xy=macro_vel_xy,
         pelvis_z_target=pel_z_target,
         contact_prob=c_prob,
+        foot_z_target=foot_z_target,
         flight_clearance_m=flight_clr,
         w_vis=w_vis,
         w_biped=w_biped,

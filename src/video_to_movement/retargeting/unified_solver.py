@@ -271,9 +271,11 @@ class UnifiedKinodynamicRetargeter:
         j_c = np.zeros((3, nv_full), dtype=np.float64)
 
         # Assign temporal smoothness weights by configured joint group (robot-agnostic!)
+        # Planar root XY uses acceleration-only smoothing (zero viscous velocity drag)
         vel_w_diag = np.empty(nv, dtype=np.float64)
         acc_w_diag = np.empty(nv, dtype=np.float64)
-        vel_w_diag[:3] = ucfg.w_vel_root
+        vel_w_diag[:2] = 0.0
+        vel_w_diag[2] = ucfg.w_vel_root
         vel_w_diag[3:6] = ucfg.w_vel_root * 2.5
         acc_w_diag[:3] = ucfg.w_acc_root
         acc_w_diag[3:6] = ucfg.w_acc_root * 3.0
@@ -288,6 +290,14 @@ class UnifiedKinodynamicRetargeter:
             else:
                 vel_w_diag[col] = ucfg.w_vel_leg
                 acc_w_diag[col] = ucfg.w_acc_leg
+
+        v_mac_frame = np.zeros((T, 2), dtype=np.float64)
+        if T > 1:
+            v_mac_frame[0] = targets.macro_vel_xy[0]
+            v_mac_frame[-1] = targets.macro_vel_xy[-1]
+            if T > 2:
+                v_mac_frame[1:-1] = 0.5 * (targets.macro_vel_xy[:-1] + targets.macro_vel_xy[1:])
+        omega_lipm = float(np.sqrt(9.81 / max(geom.nominal_pelvis_height_m, 0.30)))
 
         sole_xy_all = np.zeros((T, 2, 2), dtype=np.float64)
         J_sole_xy_all = np.zeros((T, 2, 2, nv), dtype=np.float64)
@@ -418,16 +428,24 @@ class UnifiedKinodynamicRetargeter:
                         if cz < 0.0005:
                             mj.mj_jac(model, data, j_c, None, cw[k], bid)
                             _add_res(j_c[2, :], cz - 0.0005, ucfg.w_pen)
+                    mj.mj_jac(model, data, j_c, None, cw[k_low], bid)
                     if c_eff > 0.05:
-                        mj.mj_jac(model, data, j_c, None, cw[k_low], bid)
                         _add_res(j_c[2, :], float(cw[k_low, 2]) - ucfg.stance_z_target_m, ucfg.w_stance_z * c_eff)
                         _add_res(jr1[:2, :], -np.cross(R_f[:, 2], z_world)[:2], ucfg.w_stance_flat * c_eff)
+                    if (1.0 - c_eff) > 0.05 and ucfg.w_swing_z > 0.0:
+                        z_sw_tgt = float(targets.foot_z_target[t, s])
+                        _add_res(
+                            j_c[2, :],
+                            float(cw[k_low, 2]) - z_sw_tgt,
+                            ucfg.w_swing_z * (1.0 - c_eff) * w_low,
+                        )
+                    if c_eff > 0.25:
                         stance_corners_xy.append(cw[:, :2])
                         sup_p_list.append(p_sc[:2])
                         sup_j_list.append(jp1[:2, :nv].copy())
                         sup_w_list.append(c_eff)
 
-                # 1d. Coupled CoM-over-support balance
+                # 1d. Coupled CoM-over-support balance with dynamic DCM single-stance capture envelope
                 if sup_w_list:
                     mj.mj_jacSubtreeCom(model, data, j_com, b_root)
                     com_xy = data.subtree_com[b_root][:2]
@@ -435,6 +453,17 @@ class UnifiedKinodynamicRetargeter:
                     w_sum = sum(sup_w_list)
                     p_sup_mean = sum(w * p for w, p in zip(sup_w_list, sup_p_list)) / w_sum
                     J_sup_mean = sum(w * J for w, J in zip(sup_w_list, sup_j_list)) / w_sum
+
+                    v_t = v_mac_frame[t] * w_low
+                    v_spd = float(np.linalg.norm(v_t))
+                    single_deg = 1.0 - min(float(targets.contact_prob[t, 0]), float(targets.contact_prob[t, 1]))
+                    d_lipm_w = np.zeros(2, dtype=np.float64)
+                    if ucfg.dcm_cap_m > 0.0 and single_deg > 0.2 and v_spd > 1e-3:
+                        d_raw = (v_t / omega_lipm) * single_deg
+                        dn = float(np.linalg.norm(d_raw))
+                        if dn > ucfg.dcm_cap_m:
+                            d_raw = d_raw * (ucfg.dcm_cap_m / dn)
+                        d_lipm_w = d_raw
 
                     all_c = np.vstack(stance_corners_xy)
                     if ucfg.com_heading_frame_hull:
@@ -453,6 +482,12 @@ class UnifiedKinodynamicRetargeter:
                             if lo_loc[d_i] > hi_loc[d_i]:
                                 mid = 0.5 * (lo_loc[d_i] + hi_loc[d_i])
                                 lo_loc[d_i] = hi_loc[d_i] = mid
+                        if ucfg.dcm_cap_m > 0.0 and single_deg > 0.2 and v_spd > 1e-3:
+                            d_loc = R2.T @ d_lipm_w
+                            d_catch = -float(ucfg.dcm_catch_ratio) * d_loc
+                            d_push = float(ucfg.dcm_push_ratio) * d_loc
+                            lo_loc = lo_loc + np.minimum(0.0, d_catch) + np.minimum(0.0, d_push)
+                            hi_loc = hi_loc + np.maximum(0.0, d_catch) + np.maximum(0.0, d_push)
                         err_loc = com_loc - np.clip(com_loc, lo_loc, hi_loc)
                         if float(np.linalg.norm(err_loc)) > 1e-4:
                             _add_res(j_com_v - J_sup_mean, R2 @ err_loc, ucfg.w_com_hull)
@@ -466,8 +501,22 @@ class UnifiedKinodynamicRetargeter:
                         err_hull = com_xy - np.clip(com_xy, lo_box, hi_box)
                         if float(np.linalg.norm(err_hull)) > 1e-4:
                             _add_res(j_com_v - J_sup_mean, err_hull, ucfg.w_com_hull)
-                    p_com_tgt = p_sup_mean + ucfg.com_forward_bias_m * R_yaw_only[:2, 0]
-                    _add_res(j_com_v - J_sup_mean, com_xy - p_com_tgt, ucfg.w_com_soft * (1.0 + 3.0 * (1.0 - wb)))
+
+                    b_vec = float(ucfg.dcm_bias_coef) * d_lipm_w
+                    bn = float(np.linalg.norm(b_vec))
+                    if ucfg.dcm_bias_cap_m > 0.0 and bn > ucfg.dcm_bias_cap_m:
+                        b_vec = b_vec * (ucfg.dcm_bias_cap_m / bn)
+                    p_com_tgt = p_sup_mean + ucfg.com_forward_bias_m * R_yaw_only[:2, 0] + b_vec
+                    dyn_soft = (
+                        max(0.30, float(np.exp(-((v_spd / 0.40) ** 2))))
+                        if (ucfg.dcm_cap_m > 0.0 and single_deg > 0.3)
+                        else 1.0
+                    )
+                    _add_res(
+                        j_com_v - J_sup_mean,
+                        com_xy - p_com_tgt,
+                        ucfg.w_com_soft * dyn_soft * (1.0 + 3.0 * (1.0 - wb)),
+                    )
 
                 # 1e. Joint limits, neutral standing prior & minimum knee flexion barrier
                 q_cur = q_seq[t, 7 : 7 + n_dof]

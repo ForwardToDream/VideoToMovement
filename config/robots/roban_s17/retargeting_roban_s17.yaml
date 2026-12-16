@@ -11,10 +11,17 @@ retargeting:
     canonical:
       use_sole_center_target: false
       max_planar_speed_m_s: 1.05
+      planar_speed_linear_frac: 0.70
       max_yaw_rate_rad_s: 3.0
       max_pelvis_z_m: 0.755
       min_pelvis_z_m: 0.56
       max_gravity_corr_deg: 24.0
+      contact_h_sigma_m: 0.022
+      contact_v_deadzone_m_s: 0.10
+      contact_v_sigma_m_s: 0.30
+      flight_clearance_thresh_m: 0.12
+      flight_az_thresh_m_s2: -7.8
+      flight_max_duration_s: 0.45
     solver:
       n_iters: 16
       lm_damping: 0.9
@@ -29,6 +36,8 @@ retargeting:
       w_pen: 3500.0
       w_stance_z: 2200.0
       w_stance_flat: 200.0
+      w_swing_z: 160.0
+      swing_z_soft_cap_m: 0.080
       w_com_hull: 950.0
       w_com_soft: 75.0
       com_heading_frame_hull: true
@@ -37,8 +46,13 @@ retargeting:
       com_toe_margin_m: 0.035
       com_lat_margin_m: 0.015
       com_forward_bias_m: 0.018
-      w_slip: 320.0
-      w_travel: 40.0
+      dcm_cap_m: 0.14
+      dcm_catch_ratio: 0.85
+      dcm_push_ratio: 0.85
+      dcm_bias_coef: 0.15
+      dcm_bias_cap_m: 0.045
+      w_slip: 240.0
+      w_travel: 100.0
       w_prior_base: 0.45
       w_prior_low_conf: 30.0
       w_limit: 2500.0

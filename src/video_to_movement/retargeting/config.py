@@ -59,10 +59,18 @@ class UnifiedKinodynamicConfig:
     # Canonical representation & physical feasibility envelope
     use_sole_center_target: bool = False
     max_planar_speed_m_s: float = 1.05
+    planar_speed_linear_frac: float = 0.70
     max_yaw_rate_rad_s: float = 3.0
     max_pelvis_z_m: float = 0.755
     min_pelvis_z_m: float = 0.56
     max_gravity_corr_deg: float = 24.0
+    # Continuous foot-contact complementarity & strict free-fall gate
+    contact_h_sigma_m: float = 0.022
+    contact_v_deadzone_m_s: float = 0.10
+    contact_v_sigma_m_s: float = 0.30
+    flight_clearance_thresh_m: float = 0.12
+    flight_az_thresh_m_s2: float = -7.8
+    flight_max_duration_s: float = 0.45
     # Coupled Gauss-Newton solver weights
     n_iters: int = 16
     lm_damping: float = 0.9
@@ -77,6 +85,8 @@ class UnifiedKinodynamicConfig:
     w_pen: float = 3500.0
     w_stance_z: float = 2200.0
     w_stance_flat: float = 200.0
+    w_swing_z: float = 160.0
+    swing_z_soft_cap_m: float = 0.080
     w_com_hull: float = 950.0
     w_com_soft: float = 75.0
     com_heading_frame_hull: bool = True
@@ -85,8 +95,13 @@ class UnifiedKinodynamicConfig:
     com_toe_margin_m: float = 0.035
     com_lat_margin_m: float = 0.015
     com_forward_bias_m: float = 0.018
-    w_slip: float = 320.0
-    w_travel: float = 40.0
+    dcm_cap_m: float = 0.14
+    dcm_catch_ratio: float = 0.85
+    dcm_push_ratio: float = 0.85
+    dcm_bias_coef: float = 0.15
+    dcm_bias_cap_m: float = 0.045
+    w_slip: float = 240.0
+    w_travel: float = 100.0
     w_prior_base: float = 0.45
     w_prior_low_conf: float = 30.0
     w_limit: float = 2500.0
@@ -156,10 +171,17 @@ def _load_unified_config(raw_unified: dict) -> UnifiedKinodynamicConfig:
         joint_limit_margin_rad=float(raw_unified.get("joint_limit_margin_rad", d.joint_limit_margin_rad)),
         use_sole_center_target=bool(can.get("use_sole_center_target", d.use_sole_center_target)),
         max_planar_speed_m_s=float(can.get("max_planar_speed_m_s", d.max_planar_speed_m_s)),
+        planar_speed_linear_frac=float(can.get("planar_speed_linear_frac", d.planar_speed_linear_frac)),
         max_yaw_rate_rad_s=float(can.get("max_yaw_rate_rad_s", d.max_yaw_rate_rad_s)),
         max_pelvis_z_m=float(can.get("max_pelvis_z_m", d.max_pelvis_z_m)),
         min_pelvis_z_m=float(can.get("min_pelvis_z_m", d.min_pelvis_z_m)),
         max_gravity_corr_deg=float(can.get("max_gravity_corr_deg", d.max_gravity_corr_deg)),
+        contact_h_sigma_m=float(can.get("contact_h_sigma_m", d.contact_h_sigma_m)),
+        contact_v_deadzone_m_s=float(can.get("contact_v_deadzone_m_s", d.contact_v_deadzone_m_s)),
+        contact_v_sigma_m_s=float(can.get("contact_v_sigma_m_s", d.contact_v_sigma_m_s)),
+        flight_clearance_thresh_m=float(can.get("flight_clearance_thresh_m", d.flight_clearance_thresh_m)),
+        flight_az_thresh_m_s2=float(can.get("flight_az_thresh_m_s2", d.flight_az_thresh_m_s2)),
+        flight_max_duration_s=float(can.get("flight_max_duration_s", d.flight_max_duration_s)),
         n_iters=int(sol.get("n_iters", d.n_iters)),
         lm_damping=float(sol.get("lm_damping", d.lm_damping)),
         max_step_norm_per_frame=float(sol.get("max_step_norm_per_frame", d.max_step_norm_per_frame)),
@@ -173,6 +195,8 @@ def _load_unified_config(raw_unified: dict) -> UnifiedKinodynamicConfig:
         w_pen=float(sol.get("w_pen", d.w_pen)),
         w_stance_z=float(sol.get("w_stance_z", d.w_stance_z)),
         w_stance_flat=float(sol.get("w_stance_flat", d.w_stance_flat)),
+        w_swing_z=float(sol.get("w_swing_z", d.w_swing_z)),
+        swing_z_soft_cap_m=float(sol.get("swing_z_soft_cap_m", d.swing_z_soft_cap_m)),
         w_com_hull=float(sol.get("w_com_hull", d.w_com_hull)),
         w_com_soft=float(sol.get("w_com_soft", d.w_com_soft)),
         com_heading_frame_hull=bool(sol.get("com_heading_frame_hull", d.com_heading_frame_hull)),
@@ -181,6 +205,11 @@ def _load_unified_config(raw_unified: dict) -> UnifiedKinodynamicConfig:
         com_toe_margin_m=float(sol.get("com_toe_margin_m", d.com_toe_margin_m)),
         com_lat_margin_m=float(sol.get("com_lat_margin_m", d.com_lat_margin_m)),
         com_forward_bias_m=float(sol.get("com_forward_bias_m", d.com_forward_bias_m)),
+        dcm_cap_m=float(sol.get("dcm_cap_m", d.dcm_cap_m)),
+        dcm_catch_ratio=float(sol.get("dcm_catch_ratio", d.dcm_catch_ratio)),
+        dcm_push_ratio=float(sol.get("dcm_push_ratio", d.dcm_push_ratio)),
+        dcm_bias_coef=float(sol.get("dcm_bias_coef", d.dcm_bias_coef)),
+        dcm_bias_cap_m=float(sol.get("dcm_bias_cap_m", d.dcm_bias_cap_m)),
         w_slip=float(sol.get("w_slip", d.w_slip)),
         w_travel=float(sol.get("w_travel", d.w_travel)),
         w_prior_base=float(sol.get("w_prior_base", d.w_prior_base)),
