@@ -368,6 +368,7 @@ def run_physics_rollout(
     hud_label: str | None = None,
     init_qvel_from_traj: bool = False,
     foot_bodies: Tuple[str, str] = ("leg_l6_link", "leg_r6_link"),
+    passive_joint_pd: Tuple[float, float, float] = (15.0, 1.5, 12.0),
     transcode_h264: bool = True,
     observe_joints: Callable[[np.ndarray, np.ndarray, float], None] | None = None,
 ) -> SimulationResult:
@@ -524,10 +525,11 @@ def run_physics_rollout(
                         )
                     data.ctrl[: len(ctrl)] = ctrl
                     if len(ctrl) < model.nu:
+                        p_kp, p_kd, p_lim = passive_joint_pd
                         for extra_idx in range(len(ctrl), model.nu):
                             q_e = data.qpos[7 + extra_idx] if (7 + extra_idx) < model.nq else 0.0
                             v_e = data.qvel[6 + extra_idx] if (6 + extra_idx) < model.nv else 0.0
-                            data.ctrl[extra_idx] = float(np.clip(-15.0 * q_e - 1.5 * v_e, -12.0, 12.0))
+                            data.ctrl[extra_idx] = float(np.clip(-p_kp * q_e - p_kd * v_e, -p_lim, p_lim))
                     interval_sat += int(np.sum(sat))
                     interval_ctrl += int(sat.size)
                     control_updates += 1

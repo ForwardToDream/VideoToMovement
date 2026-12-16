@@ -1,26 +1,54 @@
-# Human-to-Robot Motion Retargeting Configuration for Roban S17 (Mink Differential IK)
+# Human-to-Robot Motion Retargeting Configuration for Roban S17
+# U2 Unified Spatio-Temporal Kinodynamic Solver (OpenLET scene_rl.xml native)
 
 retargeting:
   robot: "roban_s17"
-  primary_backend: "leju_gmr"
 
-  leju_gmr:
-    solver: "daqp"
-    damping: 0.5
-    max_iter: 10
-    use_velocity_limit: true
-    max_joint_vel_rad_s: 9.424778  # 3 * pi
-    use_collision_avoidance: true
-    collision_min_distance_m: 0.008
-    collision_detection_distance_m: 0.06
-    collision_gain: 0.85
-    collision_body_pairs:
-      - [["leg_l2_link", "leg_l4_link", "leg_l6_link"], ["leg_r2_link", "leg_r4_link", "leg_r6_link"]]
-      - [["zarm_l3_link", "zarm_l4_link"], ["base_link", "torso", "zhead_1_link", "zhead_2_link", "leg_l1_link", "leg_l2_link", "leg_r1_link", "leg_r2_link"]]
-      - [["zarm_r3_link", "zarm_r4_link"], ["base_link", "torso", "zhead_1_link", "zhead_2_link", "leg_l1_link", "leg_l2_link", "leg_r1_link", "leg_r2_link"]]
-      - [["zarm_l3_link", "zarm_l4_link"], ["zarm_r3_link", "zarm_r4_link"]]
-    min_knee_angle_rad: 0.08
+  unified_kinodynamic:
+    output_fps: 50.0
     knee_joints: ["leg_l4_joint", "leg_r4_joint"]
-    ground_height_m: 0.0
-    initial_knee_flexion_fraction: 0.1
-    posture_weight: 0.05
+    joint_limit_margin_rad: 0.02
+    canonical:
+      use_sole_center_target: false
+      max_planar_speed_m_s: 1.05
+      max_yaw_rate_rad_s: 3.0
+      max_pelvis_z_m: 0.755
+      min_pelvis_z_m: 0.56
+      max_gravity_corr_deg: 24.0
+    solver:
+      n_iters: 16
+      lm_damping: 0.9
+      max_step_norm_per_frame: 0.55
+      w_upper_dir: 900.0
+      w_lower_rel: 100.0
+      w_pelvis_yaw: 50.0
+      w_torso_yaw: 45.0
+      w_torso_up: 150.0
+      w_foot_yaw: 25.0
+      w_pelvis_z: 30.0
+      w_pen: 3500.0
+      w_stance_z: 2200.0
+      w_stance_flat: 200.0
+      w_com_hull: 950.0
+      w_com_soft: 75.0
+      com_heading_frame_hull: true
+      com_margin_m: 0.018
+      com_heel_margin_m: 0.045
+      com_toe_margin_m: 0.035
+      com_lat_margin_m: 0.015
+      com_forward_bias_m: 0.018
+      w_slip: 320.0
+      w_travel: 40.0
+      w_prior_base: 0.45
+      w_prior_low_conf: 30.0
+      w_limit: 2500.0
+      min_knee_flex_rad: 0.22
+      w_knee_flex: 900.0
+      stance_z_target_m: 0.0003
+      resample_floor_lift_m: 0.0005
+      w_vel_root: 4.0
+      w_vel_leg: 2.0
+      w_vel_arm: 1.0
+      w_acc_root: 45.0
+      w_acc_leg: 20.0
+      w_acc_arm: 8.0

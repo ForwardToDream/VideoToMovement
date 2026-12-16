@@ -1,4 +1,4 @@
-"""Configuration dataclasses and YAML loaders for robot control, RL tracking, and simulation."""
+"""Configuration dataclasses and YAML loaders for robot control, SONIC tracking, and simulation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,40 @@ from typing import Dict, List, Tuple
 import numpy as np
 import yaml
 
-from video_to_movement.common import load_robot_config
+from video_to_movement.common import KinodynamicGeometry, load_robot_config
+
+
+@dataclass(frozen=True)
+class SonicStandingRampConfig:
+    """Standing ramp-in / ramp-out parameters for real-robot SONIC CSV export."""
+
+    enabled: bool = True
+    ramp_s: float = 0.8
+    hold_stand_s: float = 0.3
+    sole_clearance_m: float = 0.003
+
+
+@dataclass(frozen=True)
+class SonicTrackerConfig:
+    """Robot-specific OpenLET SONIC 5-input ONNX deployment contract (loaded from YAML)."""
+
+    policy_joint_order: Tuple[str, ...] = ()
+    joint_direction_by_joint: Dict[str, float] = field(default_factory=dict)
+    joint_default_pos_by_joint: Dict[str, float] = field(default_factory=dict)
+    action_scale: float = 0.5
+    history_length: int = 10
+    future_steps: Tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    boot_max: float = 12.0
+    fixed_reference_yaw: bool = True
+    imu_site: str = "imu"
+    torso_body: str = "torso"
+    waist_joint: str | None = None
+    head_pd_kp: float = 15.0
+    head_pd_kd: float = 1.5
+    head_torque_limit_nm: float = 12.0
+    standing_ramps: SonicStandingRampConfig = field(default_factory=SonicStandingRampConfig)
+    csv_export_enabled: bool = True
+    csv_export_delimiter: str = ","
 
 
 @dataclass(frozen=True)
@@ -34,29 +67,12 @@ class ExecutionQualityThresholds:
 
 @dataclass(frozen=True)
 class RLTrackerConfig:
-    """Formal RL whole-body tracking training & deployment parameters."""
+    """Formal whole-body physical tracking controller settings."""
 
-    backend: str = "supermimic_gencoord"
     require_for_pipeline: bool = True
     policy_checkpoint: Path | None = None
     control_freq_hz: float = 50.0
-    action_scale_mult: float = 0.55
-    action_scale_min: float = 0.35
-    action_scale_max: float = 0.60
-    actor_obs: str = "proprio"
-    history_length: int = 4
-    horizon: int = 16
-    iterations: int = 8001
-    model_size: str = "medium"
-    num_envs: int = 512
-    solver_iters: int = 25
-    solver_ls_iters: int = 40
-    nconmax: int = 48
-    njmax: int = 256
-    anchor_body_name: str = "base_link"
-    tracked_body_names: Tuple[str, ...] = ()
-    foot_capsules: Tuple[Tuple[str, float], ...] = ()
-    reward_terms: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    sonic: SonicTrackerConfig = field(default_factory=SonicTrackerConfig)
     execution_quality: ExecutionQualityThresholds = field(
         default_factory=ExecutionQualityThresholds
     )
@@ -64,7 +80,7 @@ class RLTrackerConfig:
 
 @dataclass
 class ControlConfig:
-    """Simulation, PD control, safety, RL tracker, and fall termination parameters."""
+    """Simulation, PD control, safety, SONIC tracker, and fall termination parameters."""
 
     robot: str
     mjcf_xml: Path
@@ -84,6 +100,9 @@ class ControlConfig:
     fall_max_roll_pitch_rad: float
     rl_policy_checkpoint: Path | None = None
     rl_tracker: RLTrackerConfig = field(default_factory=RLTrackerConfig)
+    joint_names_xml: Tuple[str, ...] = ()
+    default_standing_dof_pos_xml: Dict[str, float] = field(default_factory=dict)
+    kinodynamic_geometry: KinodynamicGeometry | None = None
 
 
 def load_control_config(
@@ -106,9 +125,11 @@ def load_control_config(
     robot_name = c_raw.get("robot", robot.name)
     mjcf_xml = sim.get("mjcf_xml", robot.mjcf_xml)
     if not robot.joints or robot_name is None or mjcf_xml is None or robot.xml_to_actuator_indices is None:
-        raise ValueError(f"Control requires a robot name, MuJoCo model and joint mapping in {robot_cfg_path}")
+        raise ValueError(
+            f"Control requires a robot name, MuJoCo model and joint mapping in {robot_cfg_path}"
+        )
     joints = robot.joints
-    sim_dt = float(sim.get("sim_dt", 0.002))
+    sim_dt = float(sim.get("sim_dt", 0.001))
     kp = np.array(
         [float(gains_map.get(j["name"], {}).get("kp", 60.0)) for j in joints],
         dtype=np.float64,
@@ -119,15 +140,7 @@ def load_control_config(
     )
     rl_ckpt_raw = rl.get("policy_checkpoint")
     rl_ckpt = Path(rl_ckpt_raw) if rl_ckpt_raw else None
-    foot_capsules = tuple(
-        (str(item["fromto"]), float(item["radius"]))
-        for item in (rl.get("foot_capsules") or ())
-    )
-    tracked_bodies = tuple(str(b) for b in (rl.get("tracked_body_names") or ()))
-    reward_terms = {
-        str(k): {str(pk): float(pv) for pk, pv in (v or {}).items()}
-        for k, v in (rl.get("reward_terms") or {}).items()
-    }
+
     eq = rl.get("execution_quality") or {}
     execution_quality = ExecutionQualityThresholds(
         max_dof_tracking_rmse_rad=float(eq.get("max_dof_tracking_rmse_rad", 0.35)),
@@ -145,33 +158,54 @@ def load_control_config(
         max_forearm_direction_err_deg=float(eq.get("max_forearm_direction_err_deg", 25.0)),
         max_torso_up_err_deg=float(eq.get("max_torso_up_err_deg", 15.0)),
     )
+
+    sonic_raw = rl.get("sonic") or {}
+    ramps_raw = sonic_raw.get("standing_ramps") or {}
+    csv_raw = sonic_raw.get("csv_export") or {}
+    kin_geo = robot.kinodynamic_geometry
+    default_imu = kin_geo.imu_site if (kin_geo is not None and kin_geo.imu_site) else "imu"
+    default_torso = kin_geo.torso_body if kin_geo is not None else "torso"
+    policy_order = tuple(str(n) for n in (sonic_raw.get("policy_joint_order") or ()))
+    if not policy_order:
+        policy_order = tuple(j["name"] for j in joints)
+    sonic_cfg = SonicTrackerConfig(
+        policy_joint_order=policy_order,
+        joint_direction_by_joint={
+            str(k): float(v)
+            for k, v in (sonic_raw.get("joint_direction_by_joint") or {}).items()
+        },
+        joint_default_pos_by_joint={
+            str(k): float(v)
+            for k, v in (sonic_raw.get("joint_default_pos_by_joint") or {}).items()
+        },
+        action_scale=float(sonic_raw.get("action_scale", 0.5)),
+        history_length=int(sonic_raw.get("history_length", 10)),
+        future_steps=tuple(
+            int(k) for k in (sonic_raw.get("future_steps") or range(11))
+        ),
+        boot_max=float(sonic_raw.get("boot_max", 12.0)),
+        fixed_reference_yaw=bool(sonic_raw.get("fixed_reference_yaw", True)),
+        imu_site=str(sonic_raw.get("imu_site", default_imu)),
+        torso_body=str(sonic_raw.get("torso_body", default_torso)),
+        waist_joint=str(sonic_raw["waist_joint"]) if sonic_raw.get("waist_joint") else None,
+        head_pd_kp=float(sonic_raw.get("head_pd_kp", 15.0)),
+        head_pd_kd=float(sonic_raw.get("head_pd_kd", 1.5)),
+        head_torque_limit_nm=float(sonic_raw.get("head_torque_limit_nm", 12.0)),
+        standing_ramps=SonicStandingRampConfig(
+            enabled=bool(ramps_raw.get("enabled", True)),
+            ramp_s=float(ramps_raw.get("ramp_s", 0.8)),
+            hold_stand_s=float(ramps_raw.get("hold_stand_s", 0.3)),
+            sole_clearance_m=float(ramps_raw.get("sole_clearance_m", 0.003)),
+        ),
+        csv_export_enabled=bool(csv_raw.get("enabled", True)),
+        csv_export_delimiter=str(csv_raw.get("delimiter", ",")),
+    )
+
     rl_tracker = RLTrackerConfig(
-        backend=str(rl.get("backend", "supermimic_gencoord")),
         require_for_pipeline=bool(rl.get("require_for_pipeline", True)),
         policy_checkpoint=rl_ckpt,
         control_freq_hz=float(rl.get("control_freq_hz", 50.0)),
-        action_scale_mult=float(rl.get("action_scale_mult", 0.55)),
-        action_scale_min=float(rl.get("action_scale_min", 0.35)),
-        action_scale_max=float(rl.get("action_scale_max", 0.60)),
-        actor_obs=str(rl.get("actor_obs", "proprio")),
-        history_length=int(rl.get("history_length", 4)),
-        horizon=int(rl.get("horizon", 16)),
-        iterations=int(rl.get("iterations", 8001)),
-        model_size=str(rl.get("model_size", "medium")),
-        num_envs=int(rl.get("num_envs", 512)),
-        solver_iters=int(rl.get("solver_iters", 25)),
-        solver_ls_iters=int(rl.get("solver_ls_iters", 40)),
-        nconmax=int(rl.get("nconmax", 48)),
-        njmax=int(rl.get("njmax", 256)),
-        anchor_body_name=str(
-            rl.get(
-                "anchor_body_name",
-                robot.pose_landmarks.torso if robot.pose_landmarks is not None else "base_link",
-            )
-        ),
-        tracked_body_names=tracked_bodies,
-        foot_capsules=foot_capsules,
-        reward_terms=reward_terms,
+        sonic=sonic_cfg,
         execution_quality=execution_quality,
     )
 
@@ -190,8 +224,11 @@ def load_control_config(
         enable_torque_clip=bool(safety.get("enable_torque_clip", True)),
         enable_joint_soft_limit=bool(safety.get("enable_joint_soft_limit", True)),
         soft_limit_margin_rad=float(safety.get("soft_limit_margin_rad", 0.02)),
-        fall_min_base_height_m=float(fall.get("min_base_height_m", 0.45)),
-        fall_max_roll_pitch_rad=float(fall.get("max_roll_pitch_rad", 0.70)),
+        fall_min_base_height_m=float(fall.get("min_base_height_m", 0.38)),
+        fall_max_roll_pitch_rad=float(fall.get("max_roll_pitch_rad", 1.2566)),
         rl_policy_checkpoint=rl_ckpt,
         rl_tracker=rl_tracker,
+        joint_names_xml=tuple(j["name"] for j in joints),
+        default_standing_dof_pos_xml=dict(robot.default_standing_dof_pos),
+        kinodynamic_geometry=robot.kinodynamic_geometry,
     )

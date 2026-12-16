@@ -1,4 +1,4 @@
-"""Configuration dataclasses and YAML loaders for Roban S17 retargeting."""
+"""Configuration dataclasses and YAML loaders for human-to-robot retargeting."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Dict, List, Tuple
 
 import yaml
 
-from video_to_movement.common import PoseLandmarks, load_robot_config
+from video_to_movement.common import KinodynamicGeometry, PoseLandmarks, load_robot_config
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,7 @@ class RobotSpec:
     xml_to_actuator_indices: List[int]
     default_standing_dof_pos: Dict[str, float] = field(default_factory=dict)
     pose_landmarks: PoseLandmarks | None = None
+    kinodynamic_geometry: KinodynamicGeometry | None = None
 
     @property
     def pos_limits_rad(self) -> Tuple[List[float], List[float]]:
@@ -48,68 +49,69 @@ class RobotSpec:
         return lo, hi
 
 
-def _default_s17_collision_body_pairs() -> List[Tuple[List[str], List[str]]]:
-    return [
-        (
-            ["leg_l2_link", "leg_l4_link", "leg_l6_link", "toe_l6_front"],
-            ["leg_r2_link", "leg_r4_link", "leg_r6_link", "toe_r6_front"],
-        ),
-        (
-            ["zarm_l3_link", "zarm_l4_link"],
-            [
-                "base_link",
-                "waist_yaw_link",
-                "zhead_1_link",
-                "zhead_2_link",
-                "leg_l1_link",
-                "leg_l2_link",
-                "leg_r1_link",
-                "leg_r2_link",
-            ],
-        ),
-        (
-            ["zarm_r3_link", "zarm_r4_link"],
-            [
-                "base_link",
-                "waist_yaw_link",
-                "zhead_1_link",
-                "zhead_2_link",
-                "leg_l1_link",
-                "leg_l2_link",
-                "leg_r1_link",
-                "leg_r2_link",
-            ],
-        ),
-        (["zarm_l3_link", "zarm_l4_link"], ["zarm_r3_link", "zarm_r4_link"]),
-    ]
+@dataclass(frozen=True)
+class UnifiedKinodynamicConfig:
+    """Robot-agnostic hyperparameters for the U2 unified spatio-temporal kinodynamic solver."""
+
+    output_fps: float = 50.0
+    knee_joints: Tuple[str, ...] = ()
+    joint_limit_margin_rad: float = 0.02
+    # Canonical representation & physical feasibility envelope
+    use_sole_center_target: bool = False
+    max_planar_speed_m_s: float = 1.05
+    max_yaw_rate_rad_s: float = 3.0
+    max_pelvis_z_m: float = 0.755
+    min_pelvis_z_m: float = 0.56
+    max_gravity_corr_deg: float = 24.0
+    # Coupled Gauss-Newton solver weights
+    n_iters: int = 16
+    lm_damping: float = 0.9
+    max_step_norm_per_frame: float = 0.55
+    w_upper_dir: float = 900.0
+    w_lower_rel: float = 100.0
+    w_pelvis_yaw: float = 50.0
+    w_torso_yaw: float = 45.0
+    w_torso_up: float = 150.0
+    w_foot_yaw: float = 25.0
+    w_pelvis_z: float = 30.0
+    w_pen: float = 3500.0
+    w_stance_z: float = 2200.0
+    w_stance_flat: float = 200.0
+    w_com_hull: float = 950.0
+    w_com_soft: float = 75.0
+    com_heading_frame_hull: bool = True
+    com_margin_m: float = 0.018
+    com_heel_margin_m: float = 0.045
+    com_toe_margin_m: float = 0.035
+    com_lat_margin_m: float = 0.015
+    com_forward_bias_m: float = 0.018
+    w_slip: float = 320.0
+    w_travel: float = 40.0
+    w_prior_base: float = 0.45
+    w_prior_low_conf: float = 30.0
+    w_limit: float = 2500.0
+    min_knee_flex_rad: float = 0.22
+    w_knee_flex: float = 900.0
+    stance_z_target_m: float = 0.0003
+    resample_floor_lift_m: float = 0.0005
+    w_vel_root: float = 4.0
+    w_vel_leg: float = 2.0
+    w_vel_arm: float = 1.0
+    w_acc_root: float = 45.0
+    w_acc_leg: float = 20.0
+    w_acc_arm: float = 8.0
 
 
 @dataclass
 class RetargetingConfig:
-    """Settings for human-to-robot kinematic motion retargeting."""
+    """Settings for U2 unified spatio-temporal kinodynamic motion retargeting."""
 
-    robot: str = "roban_s17"
-    primary_backend: str = "leju_gmr"
-    solver: str = "daqp"
-    damping: float = 0.5
-    max_iter: int = 12
-    use_velocity_limit: bool = True
-    max_joint_vel_rad_s: float = 9.424778
-    use_collision_avoidance: bool = True
-    collision_min_distance_m: float = 0.008
-    collision_detection_distance_m: float = 0.06
-    collision_gain: float = 0.85
-    collision_body_pairs: List[Tuple[List[str], List[str]]] = field(
-        default_factory=_default_s17_collision_body_pairs
-    )
-    min_knee_angle_rad: float = 0.08
-    knee_joints: List[str] = field(
-        default_factory=lambda: ["leg_l4_joint", "leg_r4_joint"]
-    )
-    ground_height_m: float = 0.0
-    initial_knee_flexion_fraction: float = 0.1
-    output_fps: float = 30.0
-    posture_weight: float = 0.05
+    robot: str = ""
+    unified: UnifiedKinodynamicConfig = field(default_factory=UnifiedKinodynamicConfig)
+
+    @property
+    def output_fps(self) -> float:
+        return self.unified.output_fps
 
 
 def load_robot_spec(path: str | Path) -> RobotSpec:
@@ -140,6 +142,60 @@ def load_robot_spec(path: str | Path) -> RobotSpec:
         xml_to_actuator_indices=robot.xml_to_actuator_indices,
         default_standing_dof_pos=robot.default_standing_dof_pos,
         pose_landmarks=robot.pose_landmarks,
+        kinodynamic_geometry=robot.kinodynamic_geometry,
+    )
+
+
+def _load_unified_config(raw_unified: dict) -> UnifiedKinodynamicConfig:
+    d = UnifiedKinodynamicConfig()
+    can = raw_unified.get("canonical") or {}
+    sol = raw_unified.get("solver") or {}
+    return UnifiedKinodynamicConfig(
+        output_fps=float(raw_unified.get("output_fps", d.output_fps)),
+        knee_joints=tuple(str(x) for x in (raw_unified.get("knee_joints") or ())),
+        joint_limit_margin_rad=float(raw_unified.get("joint_limit_margin_rad", d.joint_limit_margin_rad)),
+        use_sole_center_target=bool(can.get("use_sole_center_target", d.use_sole_center_target)),
+        max_planar_speed_m_s=float(can.get("max_planar_speed_m_s", d.max_planar_speed_m_s)),
+        max_yaw_rate_rad_s=float(can.get("max_yaw_rate_rad_s", d.max_yaw_rate_rad_s)),
+        max_pelvis_z_m=float(can.get("max_pelvis_z_m", d.max_pelvis_z_m)),
+        min_pelvis_z_m=float(can.get("min_pelvis_z_m", d.min_pelvis_z_m)),
+        max_gravity_corr_deg=float(can.get("max_gravity_corr_deg", d.max_gravity_corr_deg)),
+        n_iters=int(sol.get("n_iters", d.n_iters)),
+        lm_damping=float(sol.get("lm_damping", d.lm_damping)),
+        max_step_norm_per_frame=float(sol.get("max_step_norm_per_frame", d.max_step_norm_per_frame)),
+        w_upper_dir=float(sol.get("w_upper_dir", d.w_upper_dir)),
+        w_lower_rel=float(sol.get("w_lower_rel", d.w_lower_rel)),
+        w_pelvis_yaw=float(sol.get("w_pelvis_yaw", d.w_pelvis_yaw)),
+        w_torso_yaw=float(sol.get("w_torso_yaw", d.w_torso_yaw)),
+        w_torso_up=float(sol.get("w_torso_up", d.w_torso_up)),
+        w_foot_yaw=float(sol.get("w_foot_yaw", d.w_foot_yaw)),
+        w_pelvis_z=float(sol.get("w_pelvis_z", d.w_pelvis_z)),
+        w_pen=float(sol.get("w_pen", d.w_pen)),
+        w_stance_z=float(sol.get("w_stance_z", d.w_stance_z)),
+        w_stance_flat=float(sol.get("w_stance_flat", d.w_stance_flat)),
+        w_com_hull=float(sol.get("w_com_hull", d.w_com_hull)),
+        w_com_soft=float(sol.get("w_com_soft", d.w_com_soft)),
+        com_heading_frame_hull=bool(sol.get("com_heading_frame_hull", d.com_heading_frame_hull)),
+        com_margin_m=float(sol.get("com_margin_m", d.com_margin_m)),
+        com_heel_margin_m=float(sol.get("com_heel_margin_m", d.com_heel_margin_m)),
+        com_toe_margin_m=float(sol.get("com_toe_margin_m", d.com_toe_margin_m)),
+        com_lat_margin_m=float(sol.get("com_lat_margin_m", d.com_lat_margin_m)),
+        com_forward_bias_m=float(sol.get("com_forward_bias_m", d.com_forward_bias_m)),
+        w_slip=float(sol.get("w_slip", d.w_slip)),
+        w_travel=float(sol.get("w_travel", d.w_travel)),
+        w_prior_base=float(sol.get("w_prior_base", d.w_prior_base)),
+        w_prior_low_conf=float(sol.get("w_prior_low_conf", d.w_prior_low_conf)),
+        w_limit=float(sol.get("w_limit", d.w_limit)),
+        min_knee_flex_rad=float(sol.get("min_knee_flex_rad", d.min_knee_flex_rad)),
+        w_knee_flex=float(sol.get("w_knee_flex", d.w_knee_flex)),
+        stance_z_target_m=float(sol.get("stance_z_target_m", d.stance_z_target_m)),
+        resample_floor_lift_m=float(sol.get("resample_floor_lift_m", d.resample_floor_lift_m)),
+        w_vel_root=float(sol.get("w_vel_root", d.w_vel_root)),
+        w_vel_leg=float(sol.get("w_vel_leg", d.w_vel_leg)),
+        w_vel_arm=float(sol.get("w_vel_arm", d.w_vel_arm)),
+        w_acc_root=float(sol.get("w_acc_root", d.w_acc_root)),
+        w_acc_leg=float(sol.get("w_acc_leg", d.w_acc_leg)),
+        w_acc_arm=float(sol.get("w_acc_arm", d.w_acc_arm)),
     )
 
 
@@ -147,40 +203,8 @@ def load_retargeting_config(path: str | Path) -> RetargetingConfig:
     """Load RetargetingConfig from config/robots/*/retargeting_*.yaml."""
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
     rt = raw.get("retargeting", raw)
-    gmr = rt.get("leju_gmr", {}) or {}
-    out = gmr.get("output", {}) or {}
-    raw_pairs = gmr.get("collision_body_pairs")
-    if raw_pairs is not None:
-        collision_pairs = [
-            ([str(a) for a in pair[0]], [str(b) for b in pair[1]])
-            for pair in raw_pairs
-        ]
-    else:
-        collision_pairs = _default_s17_collision_body_pairs()
-
+    unified = _load_unified_config(rt.get("unified_kinodynamic") or {})
     return RetargetingConfig(
-        robot=str(rt.get("robot", "roban_s17")),
-        primary_backend=str(rt.get("primary_backend", "leju_gmr")),
-        solver=str(gmr.get("solver", "daqp")),
-        damping=float(gmr.get("damping", 0.5)),
-        max_iter=int(gmr.get("max_iter", 12)),
-        use_velocity_limit=bool(gmr.get("use_velocity_limit", True)),
-        max_joint_vel_rad_s=float(gmr.get("max_joint_vel_rad_s", 9.424778)),
-        use_collision_avoidance=bool(gmr.get("use_collision_avoidance", True)),
-        collision_min_distance_m=float(gmr.get("collision_min_distance_m", 0.008)),
-        collision_detection_distance_m=float(
-            gmr.get("collision_detection_distance_m", 0.06)
-        ),
-        collision_gain=float(gmr.get("collision_gain", 0.85)),
-        collision_body_pairs=collision_pairs,
-        min_knee_angle_rad=float(gmr.get("min_knee_angle_rad", 0.08)),
-        knee_joints=[
-            str(x) for x in (gmr.get("knee_joints") or ["leg_l4_joint", "leg_r4_joint"])
-        ],
-        ground_height_m=float(gmr.get("ground_height_m", 0.0)),
-        initial_knee_flexion_fraction=float(
-            gmr.get("initial_knee_flexion_fraction", 0.1)
-        ),
-        output_fps=float(out.get("fps", 50.0)),
-        posture_weight=float(gmr.get("posture_weight", 0.05)),
+        robot=str(rt.get("robot", "")),
+        unified=unified,
     )

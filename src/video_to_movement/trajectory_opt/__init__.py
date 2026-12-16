@@ -1,4 +1,4 @@
-"""Trajectory optimization stage: adaptive B-spline smoothing and kinematic limits."""
+"""Trajectory stage: resampling, FK CoM computation, and hard physical feasibility auditing."""
 
 from .config import (
     RobotLimits,
@@ -8,13 +8,9 @@ from .config import (
 )
 from .constraints import (
     audit_physical_constraints,
-    enforce_physical_constraints,
-    project_kinematic_limits,
-    resolve_self_collisions,
     summarize_physical_feasibility,
 )
 from .optimizer import (
-    detect_dance_keyframes,
     optimize_robot_trajectory,
     resample_trajectory,
 )
@@ -24,16 +20,12 @@ __all__ = [
     "RobotLimits",
     "TrajectoryOptConfig",
     "audit_physical_constraints",
-    "detect_dance_keyframes",
-    "enforce_physical_constraints",
     "load_robot_limits",
     "load_trajectory_opt_config",
     "load_trajectory_pkl",
     "optimize_robot_trajectory",
     "optimize_trajectory",
-    "project_kinematic_limits",
     "resample_trajectory",
-    "resolve_self_collisions",
     "save_trajectory_pkl",
     "summarize_physical_feasibility",
 ]

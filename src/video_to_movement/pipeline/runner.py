@@ -25,8 +25,10 @@ from video_to_movement.common import (
 )
 from video_to_movement.control import (
     JointPDController,
-    RLMotionTrackingController,
+    SonicMotionTrackingController,
+    build_sonic_motion_clip,
     load_control_config,
+    save_sonic_csv,
 )
 from video_to_movement.evaluation import (
     PhysicsLimitAudit,
@@ -45,7 +47,6 @@ from video_to_movement.simulation import (
 )
 from video_to_movement.trajectory_opt import (
     load_robot_limits,
-    load_trajectory_opt_config,
     optimize_trajectory,
 )
 from video_to_movement.vision import (
@@ -75,7 +76,7 @@ from .run_storage import (
     timestamp,
 )
 
-DEFAULT_PIPELINE_CONFIG = Path("experiments/roban_s17_inplace_dance/pipeline.yaml")
+DEFAULT_PIPELINE_CONFIG = Path("config/robots/roban_s17/pipeline_roban_s17.yaml")
 
 
 def _materialize_vision_artifacts(
@@ -347,9 +348,8 @@ def _resolve_rl_policy_path(
         return candidate
     if rl_policy is not None or ctrl_cfg.rl_tracker.require_for_pipeline:
         hint = (
-            "Train and install one via: "
-            "runtime/tracking-gpu/bin/python -m video_to_movement.control train <batch.json> --out <dir> --install "
-            "(or pass --allow-kinematic-only for diagnostic/bootstrap kinematic runs)."
+            "Configure a valid ONNX checkpoint under control.rl_tracker.policy_checkpoint "
+            "or pass --rl-policy <path> (or --allow-kinematic-only for diagnostic kinematic runs)."
         )
         raise FileNotFoundError(
             f"RL policy checkpoint required for physical execution was not found: {candidate}. {hint}"
@@ -361,7 +361,7 @@ def _build_rl_execution_summary(
     *,
     optimized_traj: RobotTrajectoryData,
     rl_sim,
-    rl_ctrl: RLMotionTrackingController,
+    rl_ctrl: SonicMotionTrackingController,
     rl_actions: list[np.ndarray],
     ctrl_cfg,
     robot_cfg,
@@ -535,8 +535,7 @@ def _run_stages(
         artifacts=artifacts,
     )
 
-    # 2. Human-to-robot retargeting
-    optimize_velocities = load_trajectory_opt_config(cfgs["trajectory_opt"]).enforce_velocity_limits
+    # 2. Human-to-robot retargeting (U2 unified spatio-temporal kinodynamic solver)
     retargeted_traj = retarget_human_motion(
         motion=human_motion,
         robot_config_path=cfgs["robot"],
@@ -544,7 +543,6 @@ def _run_stages(
         output_dir=retarget_dir,
         export_csv=True,
         artifacts=artifacts,
-        defer_arm_velocity_limits=optimize_velocities,
     )
 
     # 3. Rhythm-preserving trajectory optimization
@@ -561,23 +559,31 @@ def _run_stages(
     limits = load_robot_limits(cfgs["robot"])
     ctrl_cfg = load_control_config(cfgs["control"], cfgs["robot"])
     pd_ctrl = JointPDController.from_config(ctrl_cfg)
-    foot_bodies = (
-        robot_cfg.pose_landmarks.ankles
-        if robot_cfg.pose_landmarks is not None
-        else ("leg_l6_link", "leg_r6_link")
-    )
+    if robot_cfg.kinodynamic_geometry is not None:
+        foot_bodies = robot_cfg.kinodynamic_geometry.foot_bodies
+    elif robot_cfg.pose_landmarks is not None:
+        foot_bodies = robot_cfg.pose_landmarks.ankles
+    else:
+        raise ValueError(f"Robot config {cfgs['robot']} must define morphology.foot_bodies")
     resolved_rl_policy = _resolve_rl_policy_path(enable_rl_policy, rl_policy, ctrl_cfg)
 
     rl_sim = None
-    rl_ctrl: RLMotionTrackingController | None = None
+    rl_ctrl: SonicMotionTrackingController | None = None
     rl_exec_traj: RobotTrajectoryData | None = None
     policy_dt = 0.0
     final_motion_npz: Path | None = None
     final_motion_pkl: Path | None = None
+    sonic_motion_csv: Path | None = None
     rl_rollout_raw_npz: Path | None = None
     comparison_video_path: Path | None = None
     rl_metrics_report: Dict[str, Any] | None = None
     physical_execution: Dict[str, Any] = {"controller": "none", "status": "skipped"}
+    sonic_cfg = ctrl_cfg.rl_tracker.sonic
+    passive_pd = (
+        sonic_cfg.head_pd_kp,
+        sonic_cfg.head_pd_kd,
+        sonic_cfg.head_torque_limit_nm,
+    )
 
     # Open-loop PD baseline runs headless for quantitative comparison only (no redundant media files).
     phys_sim = run_physics_rollout(
@@ -593,6 +599,7 @@ def _run_stages(
         render_video=False,
         camera_distance=ctrl_cfg.camera_distance,
         foot_bodies=foot_bodies,
+        passive_joint_pd=passive_pd,
     )
 
     with tempfile.TemporaryDirectory(prefix="vtm_render_") as tmp_render_str:
@@ -617,7 +624,7 @@ def _run_stages(
         rl_actions: list[np.ndarray] = []
         rl_audit = PhysicsLimitAudit(robot_cfg)
         if resolved_rl_policy is not None:
-            rl_ctrl = RLMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
+            rl_ctrl = SonicMotionTrackingController.from_checkpoint(resolved_rl_policy, ctrl_cfg)
             rl_ctrl.reset(optimized_traj)
             policy_dt = 1.0 / rl_ctrl.control_freq_hz
             rl_out_dir = tmp_render_dir if render_video else sim_dir
@@ -645,10 +652,11 @@ def _run_stages(
                 camera_distance=ctrl_cfg.camera_distance,
                 mode="physics_rl",
                 artifact_prefix="sim_physics_rl",
-                hud_label="4. RL Physics",
+                hud_label="4. SONIC Physics",
                 init_qvel_from_traj=True,
                 observe_joints=rl_audit.observe,
                 foot_bodies=foot_bodies,
+                passive_joint_pd=passive_pd,
                 transcode_h264=False,
             )
             if render_video and rl_sim.preview_image_path is not None:
@@ -724,6 +732,18 @@ def _run_stages(
         if rl_sim.fell_at_step is None:
             final_motion_npz = save_robot_trajectory(rl_exec_traj, sim_dir / "physical_motion.npz")
             final_motion_pkl = save_trajectory_pkl(rl_exec_traj, sim_dir / "physical_motion.pkl")
+            if sonic_cfg.csv_export_enabled:
+                deploy_clip = build_sonic_motion_clip(
+                    optimized_traj,
+                    ctrl_cfg,
+                    name=run_dir.name,
+                    add_standing_ramps=sonic_cfg.standing_ramps.enabled,
+                )
+                sonic_motion_csv = save_sonic_csv(
+                    deploy_clip,
+                    sim_dir / "sonic_motion_50fps.csv",
+                    delimiter=sonic_cfg.csv_export_delimiter,
+                )
         else:
             # Never export a fallen rollout as physical_motion; keep diagnostic rollout separately.
             rl_rollout_raw_npz = save_robot_trajectory(
@@ -779,6 +799,7 @@ def _run_stages(
         "comparison_video": comparison_video_path,
         "final_motion_npz": final_motion_npz,
         "final_motion_pkl": final_motion_pkl,
+        "sonic_motion_csv": sonic_motion_csv,
         "rl_rollout_raw_npz": rl_rollout_raw_npz,
     }
     missing_outputs = [key for key, path in outputs.items() if path is not None and not path.is_file()]

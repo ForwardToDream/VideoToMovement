@@ -1,0 +1,12 @@
+# End-to-End Video-to-Movement Pipeline Configuration for Leju Roban S17
+# Vision (SAM3DBody) -> U2 Kinodynamic Retargeting -> Physical Feasibility Audit -> OpenLET SONIC
+
+pipeline:
+  name: "roban_s17_u2_sonic"
+  runs_dir: "runs"
+  configs:
+    vision: "config/robots/roban_s17/vision.yaml"
+    robot: "config/robots/roban_s17/robot_roban_s17.yaml"
+    retargeting: "config/robots/roban_s17/retargeting_roban_s17.yaml"
+    trajectory_opt: "config/robots/roban_s17/trajectory_opt_roban_s17.yaml"
+    control: "config/robots/roban_s17/control_roban_s17.yaml"

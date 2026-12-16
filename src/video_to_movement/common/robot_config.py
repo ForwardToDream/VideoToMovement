@@ -34,6 +34,29 @@ class PoseLandmarks:
 
 
 @dataclass(frozen=True)
+class KinodynamicGeometry:
+    """Robot-specific morphological geometry loaded strictly from robot_*.yaml."""
+
+    pelvis_body: str
+    torso_body: str
+    imu_site: str | None
+    shoulder_bodies: tuple[str, str]
+    elbow_bodies: tuple[str, str]
+    foot_bodies: tuple[str, str]
+    upper_arm_length_m: float
+    forearm_length_m: float
+    wrist_offset_local_m: tuple[float, float, float]
+    sole_center_local_m: tuple[float, float, float]
+    sole_corners_local_m: tuple[tuple[float, float, float], ...]
+    sole_bottom_z_local_m: float
+    nominal_leg_length_m: float
+    nominal_pelvis_height_m: float
+    neutral_ankle_rel_left_m: tuple[float, float, float]
+    neutral_ankle_rel_right_m: tuple[float, float, float]
+    passive_head_joints: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class RobotConfig:
     """Robot model paths, joint limits and mapping shared by multiple stages."""
 
@@ -48,6 +71,7 @@ class RobotConfig:
     xml_to_actuator_indices: list[int] | None
     default_standing_dof_pos: dict[str, float]
     pose_landmarks: PoseLandmarks | None = None
+    kinodynamic_geometry: KinodynamicGeometry | None = None
 
 
 def _load_pose_landmarks(morphology: dict) -> PoseLandmarks | None:
@@ -64,6 +88,42 @@ def _load_pose_landmarks(morphology: dict) -> PoseLandmarks | None:
         ankles=_body_pair(morphology["foot_bodies"]),
         toes=_body_pair(morphology["toe_bodies"]),
         wrist_offset_local_m=offset,
+    )
+
+
+def _vec3(raw: object, name: str) -> tuple[float, float, float]:
+    vals = tuple(float(x) for x in raw)  # type: ignore[arg-type]
+    if len(vals) != 3:
+        raise ValueError(f"{name} must contain exactly 3 coordinates")
+    return vals
+
+
+def _load_kinodynamic_geometry(morphology: dict) -> KinodynamicGeometry | None:
+    foot = morphology.get("foot_geometry")
+    arm = morphology.get("arm_geometry")
+    if not isinstance(foot, dict) or not isinstance(arm, dict):
+        return None
+    corners = tuple(_vec3(c, "foot_geometry.sole_corners_local_m") for c in foot["sole_corners_local_m"])
+    if not corners:
+        raise ValueError("foot_geometry.sole_corners_local_m must be non-empty")
+    return KinodynamicGeometry(
+        pelvis_body=str(morphology.get("pelvis_body", morphology["base_body"])),
+        torso_body=str(morphology.get("torso_body", morphology["base_body"])),
+        imu_site=str(morphology["imu_site"]) if morphology.get("imu_site") else None,
+        shoulder_bodies=_body_pair(morphology["shoulder_site_bodies"]),
+        elbow_bodies=_body_pair(morphology["forearm_bodies"]),
+        foot_bodies=_body_pair(morphology["foot_bodies"]),
+        upper_arm_length_m=float(arm["upper_arm_length_m"]),
+        forearm_length_m=float(arm["forearm_length_m"]),
+        wrist_offset_local_m=_vec3(morphology["wrist_offset_local_m"], "wrist_offset_local_m"),
+        sole_center_local_m=_vec3(foot["sole_center_local_m"], "foot_geometry.sole_center_local_m"),
+        sole_corners_local_m=corners,
+        sole_bottom_z_local_m=float(foot.get("sole_bottom_z_local_m", -0.04)),
+        nominal_leg_length_m=float(foot["nominal_leg_length_m"]),
+        nominal_pelvis_height_m=float(foot["nominal_pelvis_height_m"]),
+        neutral_ankle_rel_left_m=_vec3(foot["neutral_ankle_rel_left_m"], "foot_geometry.neutral_ankle_rel_left_m"),
+        neutral_ankle_rel_right_m=_vec3(foot["neutral_ankle_rel_right_m"], "foot_geometry.neutral_ankle_rel_right_m"),
+        passive_head_joints=tuple(str(j) for j in (morphology.get("passive_head_joints") or ())),
     )
 
 
@@ -148,4 +208,5 @@ def load_robot_config(path: str | Path) -> RobotConfig:
             for name, angle in (raw.get("default_standing_dof_pos_xml") or {}).items()
         },
         pose_landmarks=_load_pose_landmarks(morphology),
+        kinodynamic_geometry=_load_kinodynamic_geometry(morphology),
     )

@@ -8,7 +8,7 @@ from video_to_movement.common import HumanMotionData, RobotTrajectoryData
 
 from .config import load_retargeting_config, load_robot_spec
 from .io import export_leju_gmr_csv, save_robot_trajectory
-from .mink_retargeter import MinkHumanRetargeter
+from .unified_solver import UnifiedKinodynamicRetargeter
 
 DEFAULT_ROBOT_CONFIG = Path("config/robots/roban_s17/robot_roban_s17.yaml")
 DEFAULT_RETARGET_CONFIG = Path("config/robots/roban_s17/retargeting_roban_s17.yaml")
@@ -22,14 +22,11 @@ def retarget_human_motion(
     export_csv: bool = True,
     *,
     artifacts: dict[str, Path] | None = None,
-    defer_arm_velocity_limits: bool = False,
 ) -> RobotTrajectoryData:
-    """Retarget and optionally save PKL/CSV. Defer arm speed limits only before constrained optimization."""
+    """Retarget human motion with the U2 unified spatio-temporal kinodynamic solver."""
     robot_spec = load_robot_spec(robot_config_path)
     cfg = load_retargeting_config(retarget_config_path)
-    retargeter = MinkHumanRetargeter(
-        robot_spec=robot_spec, cfg=cfg, defer_arm_velocity_limits=defer_arm_velocity_limits,
-    )
+    retargeter = UnifiedKinodynamicRetargeter(robot_spec=robot_spec, cfg=cfg)
     traj = retargeter.retarget(motion)
 
     if output_dir is not None:

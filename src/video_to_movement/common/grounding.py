@@ -166,3 +166,103 @@ def estimate_smpl24_flight_clearance(
         clearance = gaussian_filter1d(clearance, sigma=1.2, mode="nearest")
         clearance[~is_air] = 0.0
     return clearance, is_air, base
+
+
+def detect_human_foot_contacts_hysteresis(
+    keypoints_3d: np.ndarray,
+    fps: float,
+    *,
+    double_enter_dz_m: float = 0.045,
+    double_exit_dz_m: float = 0.075,
+    jump_min_clr_m: float = 0.055,
+    jump_pelvis_az_thresh: float = -3.5,
+    max_jump_dur_s: float = 0.75,
+    min_stance_frames: int = 3,
+    min_swing_frames: int = 3,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Physics-invariant foot contact detector robust to monocular global XY/Z drift."""
+    k3 = np.asarray(keypoints_3d, dtype=np.float64)
+    t_len = k3.shape[0]
+    if t_len == 0:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0, 2), dtype=np.float64)
+    dt = 1.0 / max(float(fps), 1.0)
+    l_z = np.minimum(k3[:, 7, 2], k3[:, 10, 2])
+    r_z = np.minimum(k3[:, 8, 2], k3[:, 11, 2])
+    min_z = np.minimum(l_z, r_z)
+
+    pelvis_z = gaussian_filter1d(k3[:, 0, 2], sigma=max(1.0, 0.05 * fps), mode="nearest")
+    pelvis_vz = np.gradient(pelvis_z, dt) if t_len >= 2 else np.zeros(t_len)
+    pelvis_az = np.gradient(pelvis_vz, dt) if t_len >= 3 else np.zeros(t_len)
+
+    win = max(9, int(round(0.9 * fps)))
+    half = win // 2
+    gnd = np.zeros(t_len, dtype=np.float64)
+    for t in range(t_len):
+        s, e = max(0, t - half), min(t_len, t + half + 1)
+        gnd[t] = float(np.percentile(min_z[s:e], 10.0))
+    gnd = gaussian_filter1d(gnd, sigma=max(1.5, 0.12 * fps), mode="nearest")
+
+    both_clr = np.maximum(0.0, min_z - gnd)
+    raw_air = both_clr > jump_min_clr_m
+    is_flight = np.zeros(t_len, dtype=bool)
+    max_jump_frames = max(3, int(round(max_jump_dur_s * fps)))
+    i = 0
+    while i < t_len:
+        if raw_air[i]:
+            j = i
+            while j < t_len and raw_air[j]:
+                j += 1
+            seg_len = j - i
+            has_ballistic = float(np.min(pelvis_az[max(0, i - 2) : min(t_len, j + 2)])) < jump_pelvis_az_thresh
+            if 2 <= seg_len <= max_jump_frames and has_ballistic:
+                is_flight[i:j] = True
+            i = j
+        else:
+            i += 1
+
+    idx = np.arange(t_len)
+    if np.any(~is_flight):
+        floor_exact = np.interp(idx, idx[~is_flight], min_z[~is_flight])
+    else:
+        floor_exact = gnd.copy()
+    clr = np.stack([np.maximum(0.0, l_z - floor_exact), np.maximum(0.0, r_z - floor_exact)], axis=1)
+
+    contacts = np.zeros((t_len, 2), dtype=np.float64)
+    for side in range(2):
+        state = bool((not is_flight[0]) and (clr[0, side] <= double_enter_dz_m))
+        c = np.zeros(t_len, dtype=bool)
+        for t in range(t_len):
+            if is_flight[t]:
+                state = False
+            elif state:
+                if clr[t, side] > double_exit_dz_m:
+                    state = False
+            elif clr[t, side] <= double_enter_dz_m:
+                state = True
+            c[t] = state
+
+        def _clean_runs(arr: np.ndarray, val: bool, min_len: int) -> np.ndarray:
+            out = arr.copy()
+            k = 0
+            while k < len(out):
+                if out[k] == val:
+                    m = k
+                    while m < len(out) and out[m] == val:
+                        m += 1
+                    if m - k < min_len and k > 0 and m < len(out):
+                        out[k:m] = not val
+                    k = m
+                else:
+                    k += 1
+            return out
+
+        c = _clean_runs(c, False, min_swing_frames)
+        c = _clean_runs(c, True, min_stance_frames)
+        contacts[:, side] = c.astype(np.float64)
+
+    for t in range(t_len):
+        if (not is_flight[t]) and contacts[t, 0] < 0.5 and contacts[t, 1] < 0.5:
+            low_s = 0 if l_z[t] <= r_z[t] else 1
+            contacts[t, low_s] = 1.0
+
+    return contacts, clr

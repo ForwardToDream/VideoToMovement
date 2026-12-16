@@ -1,14 +1,14 @@
-# MuJoCo Simulation & Layered Stability Control Configuration for Roban S17
+# MuJoCo Simulation & OpenLET SONIC Physical Tracking Control Configuration for Roban S17
 
 control:
   robot: "roban_s17"
 
   simulation:
-    sim_dt: 0.002       # 500 Hz physics step
-    control_dt: 0.002   # PD update period. Reference playback follows trajectory FPS.
+    sim_dt: 0.001       # 1000 Hz physics step (matches OpenLET LejuLab-Deploy loop_dt)
+    control_dt: 0.001   # 1000 Hz PD update period
     camera_distance: 2.0
 
-  # Stage 1 baseline: Joint-space PD tracking (xml_order -> mapped to actuator_order at runtime)
+  # Joint-space PD gains (xml_order -> mapped to actuator_order at runtime)
   pd_controller:
     gains_by_joint:
       # Official OpenLET config_sonic.yaml PD gains for biped_s17.xml (damping=0, real motor armatures)
@@ -34,53 +34,57 @@ control:
       zarm_r3_joint: {kp: 14.25, kd: 1.907}
       zarm_r4_joint: {kp: 14.25, kd: 1.907}
 
-  # Stage 2 RL physical motion tracking (formal pipeline endpoint: SuperMimic GenCoord -> ONNX)
+  # OpenLET official Roban S17 SONIC cerebellum (5-input ONNX + 49-col 50 Hz CSV export)
   rl_tracker:
-    backend: "supermimic_gencoord"
     require_for_pipeline: true
     control_freq_hz: 50.0
-    action_scale_mult: 0.55
-    action_scale_min: 0.35
-    action_scale_max: 0.60
-    policy_checkpoint: "data/checkpoints/rl_tracker_roban_s17.onnx"
-    actor_obs: "proprio"
-    history_length: 4
-    horizon: 16
-    iterations: 8001
-    model_size: "medium"
-    num_envs: 512
-    solver_iters: 25
-    solver_ls_iters: 40
-    nconmax: 48
-    njmax: 256
-    anchor_body_name: "base_link"
-    tracked_body_names:
-      - "base_link"
-      - "leg_l2_link"
-      - "leg_l4_link"
-      - "leg_l6_link"
-      - "leg_l6_link_front"
-      - "leg_r2_link"
-      - "leg_r4_link"
-      - "leg_r6_link"
-      - "leg_r6_link_front"
-      - "torso"
-      - "zarm_l2_link"
-      - "zarm_l4_link"
-      - "zarm_l4_link_front"
-      - "zarm_r2_link"
-      - "zarm_r4_link"
-      - "zarm_r4_link_front"
-    # Differentiable world-model + simulator reward shaping (tuned Pareto optimum: zero-fall + fidelity + smooth)
-    reward_terms:
-      motion_global_root_pos: {weight: 1.5, std: 0.18}
-      motion_global_root_ori: {weight: 1.4, std: 0.38}
-      motion_body_pos: {weight: 3.0, std: 0.16}
-      motion_body_ori: {weight: 2.2, std: 0.72}
-      motion_body_lin_vel: {weight: 1.5, std: 0.50}
-      motion_body_ang_vel: {weight: 1.5, std: 1.50}
-      action_rate_l2: {weight: -1.4}
-      joint_limit: {weight: -2.5}
+    policy_checkpoint: "data/checkpoints/leju_roban_s17_sonic/sonic_1104_54500.onnx"
+    sonic:
+      # Exact OpenLET config_sonic.yaml contract (all Roban S17 specific data lives here)
+      policy_joint_order:
+        - "waist_yaw_joint"
+        - "zarm_l1_joint"
+        - "zarm_r1_joint"
+        - "leg_l1_joint"
+        - "leg_r1_joint"
+        - "zarm_l2_joint"
+        - "zarm_r2_joint"
+        - "leg_l2_joint"
+        - "leg_r2_joint"
+        - "zarm_l3_joint"
+        - "zarm_r3_joint"
+        - "leg_l3_joint"
+        - "leg_r3_joint"
+        - "zarm_l4_joint"
+        - "zarm_r4_joint"
+        - "leg_l4_joint"
+        - "leg_r4_joint"
+        - "leg_l5_joint"
+        - "leg_r5_joint"
+        - "leg_l6_joint"
+        - "leg_r6_joint"
+      joint_direction_by_joint:
+        waist_yaw_joint: -1.0
+      joint_default_pos_by_joint: {}
+      action_scale: 0.5
+      history_length: 10
+      future_steps: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      boot_max: 12.0
+      fixed_reference_yaw: true
+      imu_site: "imu"
+      torso_body: "torso"
+      waist_joint: "waist_yaw_joint"
+      head_pd_kp: 15.0
+      head_pd_kd: 1.5
+      head_torque_limit_nm: 12.0
+      standing_ramps:
+        enabled: true
+        ramp_s: 0.8
+        hold_stand_s: 0.3
+        sole_clearance_m: 0.003
+      csv_export:
+        enabled: true
+        delimiter: ","
     # Formal physical execution quality gates (fall is hard accident failure; others mark degraded)
     execution_quality:
       max_dof_tracking_rmse_rad: 0.35
@@ -97,14 +101,9 @@ control:
       max_root_ori_err_deg: 25.0
       max_forearm_direction_err_deg: 25.0
       max_torso_up_err_deg: 15.0
-    # Clean analytical foot sole capsules matching biped_s17.xml footprint (bottom z=-0.040)
-    foot_capsules:
-      - {fromto: "-0.048 -0.0365 -0.035 0.146 -0.0365 -0.035", radius: 0.005}
-      - {fromto: "-0.048 0.0 -0.035 0.146 0.0 -0.035", radius: 0.005}
-      - {fromto: "-0.048 0.0365 -0.035 0.146 0.0365 -0.035", radius: 0.005}
     fall_termination:
-      min_base_height_m: 0.45
-      max_roll_pitch_rad: 0.70
+      min_base_height_m: 0.38
+      max_roll_pitch_rad: 1.2566  # 72 deg (matches OpenLET SONIC dynamic dance tolerance)
 
   safety:
     enable_torque_clip: true

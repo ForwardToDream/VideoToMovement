@@ -32,8 +32,8 @@ def main() -> None:
     )
     stats = opt.metadata["trajectory_opt"]
     print(
-        f"[OK] Optimized {opt.dof_pos.shape[0]} frames @ {opt.fps:.1f} fps | "
-        f"jerk reduction = {stats['jerk_reduction_ratio']:.1f}x | pose_rmse = {stats['pose_rmse_rad']:.4f} rad"
+        f"[OK] Audited {opt.dof_pos.shape[0]} frames @ {opt.fps:.1f} fps | "
+        f"msj = {stats['optimized_msj']:.2f}"
     )
     feasibility = opt.metadata["physical_feasibility"]
     print(f"Physical feasibility: {feasibility['status']}")

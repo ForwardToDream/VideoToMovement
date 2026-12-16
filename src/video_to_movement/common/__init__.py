@@ -4,11 +4,12 @@ from .frames import fit_frame
 from .geometry import align_quat_hemisphere, quat_wxyz_to_xyzw, quat_xyzw_to_wxyz
 from .grounding import (
     compute_local_floor_baseline,
+    detect_human_foot_contacts_hysteresis,
     estimate_smpl24_flight_clearance,
     fit_floor_plane_heights,
 )
 from .motion_io import load_human_motion, save_human_motion, validate_human_motion
-from .robot_config import PoseLandmarks, RobotConfig, load_robot_config
+from .robot_config import KinodynamicGeometry, PoseLandmarks, RobotConfig, load_robot_config
 from .schemas import HumanMotionData, RobotTrajectoryData, require_joint_order
 from .trajectory_io import (
     load_robot_trajectory,
@@ -21,11 +22,13 @@ from .trajectory_io import (
 
 __all__ = [
     "HumanMotionData",
+    "KinodynamicGeometry",
     "PoseLandmarks",
     "RobotConfig",
     "RobotTrajectoryData",
     "align_quat_hemisphere",
     "compute_local_floor_baseline",
+    "detect_human_foot_contacts_hysteresis",
     "estimate_smpl24_flight_clearance",
     "fit_floor_plane_heights",
     "fit_frame",
