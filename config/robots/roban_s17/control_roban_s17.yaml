@@ -82,6 +82,20 @@ control:
         ramp_s: 0.8
         hold_stand_s: 0.3
         sole_clearance_m: 0.003
+      ilc:
+        enabled: true
+        max_evals: 3
+        vel_gain: 0.55
+        tilt_gain_deg_per_mps: 3.0
+        tilt_cap_deg: 3.8
+        arm_gain: 0.48
+        waist_gain: 0.30
+        leg_gain: 0.15
+        ankle_gain: 0.0
+        joint_cap_rad: 0.12
+        vel_sigma_s: 0.22
+        joint_sigma_s: 0.11
+        human_vel_blend: 0.35
       csv_export:
         enabled: true
         delimiter: ","

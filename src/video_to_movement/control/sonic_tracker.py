@@ -350,99 +350,133 @@ def build_sonic_motion_clip(
             body_quat[t] *= -1.0
 
     q_pol = dof_xml[:, xml_to_pol] * joint_dir[None, :]
-
+    qd_pol = np.gradient(q_pol, dt, axis=0) if t_len > 1 else np.zeros_like(q_pol)
+    clip = SonicMotionClip(
+        body_pos=body_pos,
+        body_quat=body_quat,
+        joint_pos=q_pol,
+        joint_vel=qd_pol,
+        fps=fps,
+        name=name,
+    )
     use_ramps = sonic.standing_ramps.enabled if add_standing_ramps is None else bool(add_standing_ramps)
     if use_ramps and t_len >= 1:
-        q_stand_xml = np.array(
-            [float(control_config.default_standing_dof_pos_xml.get(n, 0.0)) for n in xml_names],
-            dtype=np.float64,
-        )
-        stand_q_pol = q_stand_xml[xml_to_pol] * joint_dir
+        return add_standing_ramps_to_clip(clip, control_config, model=model, data=data)
+    return clip
 
-        yaw0 = _yaw_from_quat_wxyz(body_quat[0])
-        q_stand_start = _quat_from_yaw_wxyz(yaw0)
-        if np.dot(q_stand_start, body_quat[0]) < 0.0:
-            q_stand_start = -q_stand_start
-        z_stand = _compute_standing_anchor_z(
-            model,
-            data,
-            control_config,
-            q_stand_xml,
-            yaw0,
-            imu_site_id,
-            torso_body_id,
-            sole_clearance_m=sonic.standing_ramps.sole_clearance_m,
-        )
-        p_stand_start = np.array([body_pos[0, 0], body_pos[0, 1], z_stand], dtype=np.float64)
 
-        n_hold = max(1, int(round(sonic.standing_ramps.hold_stand_s * fps)))
-        n_ramp = max(2, int(round(sonic.standing_ramps.ramp_s * fps)))
-        s = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, n_ramp)))
+def add_standing_ramps_to_clip(
+    clip: SonicMotionClip,
+    control_config: ControlConfig,
+    *,
+    model: mj.MjModel | None = None,
+    data: mj.MjData | None = None,
+) -> SonicMotionClip:
+    """Wrap any SonicMotionClip with smooth cosine standing ramp-in and ramp-out segments."""
+    if clip.num_frames < 1:
+        return clip
+    sonic = control_config.rl_tracker.sonic
+    xml_names, _, xml_to_pol, _, joint_dir, _ = _resolve_joint_mappings(control_config)
+    if model is None:
+        model = mj.MjModel.from_xml_path(str(control_config.mjcf_xml))
+    if data is None:
+        data = mj.MjData(model)
+    imu_site_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_SITE, sonic.imu_site)
+    torso_body_id = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, sonic.torso_body)
 
-        pre_pos = np.vstack(
-            [
-                np.repeat(p_stand_start[None, :], n_hold, axis=0),
-                (1.0 - s[:, None]) * p_stand_start[None, :] + s[:, None] * body_pos[0:1],
-            ]
-        )
-        pre_q = np.vstack(
-            [
-                np.repeat(stand_q_pol[None, :], n_hold, axis=0),
-                (1.0 - s[:, None]) * stand_q_pol[None, :] + s[:, None] * q_pol[0:1],
-            ]
-        )
-        r_start = Rotation.from_quat([q_stand_start[1], q_stand_start[2], q_stand_start[3], q_stand_start[0]])
-        r_f0 = Rotation.from_quat([body_quat[0, 1], body_quat[0, 2], body_quat[0, 3], body_quat[0, 0]])
-        drot_in = (r_start.inv() * r_f0).as_rotvec()
-        ramp_in_q = []
-        for alpha in s:
-            qx, qy, qz, qw = (r_start * Rotation.from_rotvec(alpha * drot_in)).as_quat()
-            ramp_in_q.append([qw, qx, qy, qz])
-        pre_quat = np.vstack([np.repeat(q_stand_start[None, :], n_hold, axis=0), np.asarray(ramp_in_q)])
+    fps = float(clip.fps)
+    dt = 1.0 / max(fps, 1.0)
+    body_pos = clip.body_pos.copy()
+    body_quat = clip.body_quat.copy()
+    q_pol = clip.joint_pos.copy()
 
-        yaw_end = _yaw_from_quat_wxyz(body_quat[-1])
-        q_stand_end = _quat_from_yaw_wxyz(yaw_end)
-        if np.dot(q_stand_end, body_quat[-1]) < 0.0:
-            q_stand_end = -q_stand_end
-        p_stand_end = np.array([body_pos[-1, 0], body_pos[-1, 1], z_stand], dtype=np.float64)
+    q_stand_xml = np.array(
+        [float(control_config.default_standing_dof_pos_xml.get(n, 0.0)) for n in xml_names],
+        dtype=np.float64,
+    )
+    stand_q_pol = q_stand_xml[xml_to_pol] * joint_dir
 
-        post_pos = np.vstack(
-            [
-                (1.0 - s[:, None]) * body_pos[-1:] + s[:, None] * p_stand_end[None, :],
-                np.repeat(p_stand_end[None, :], n_hold, axis=0),
-            ]
-        )
-        post_q = np.vstack(
-            [
-                (1.0 - s[:, None]) * q_pol[-1:] + s[:, None] * stand_q_pol[None, :],
-                np.repeat(stand_q_pol[None, :], n_hold, axis=0),
-            ]
-        )
-        r_fend = Rotation.from_quat([body_quat[-1, 1], body_quat[-1, 2], body_quat[-1, 3], body_quat[-1, 0]])
-        r_end = Rotation.from_quat([q_stand_end[1], q_stand_end[2], q_stand_end[3], q_stand_end[0]])
-        drot_out = (r_fend.inv() * r_end).as_rotvec()
-        ramp_out_q = []
-        for alpha in s:
-            qx, qy, qz, qw = (r_fend * Rotation.from_rotvec(alpha * drot_out)).as_quat()
-            ramp_out_q.append([qw, qx, qy, qz])
-        post_quat = np.vstack([np.asarray(ramp_out_q), np.repeat(q_stand_end[None, :], n_hold, axis=0)])
+    yaw0 = _yaw_from_quat_wxyz(body_quat[0])
+    q_stand_start = _quat_from_yaw_wxyz(yaw0)
+    if np.dot(q_stand_start, body_quat[0]) < 0.0:
+        q_stand_start = -q_stand_start
+    z_stand = _compute_standing_anchor_z(
+        model,
+        data,
+        control_config,
+        q_stand_xml,
+        yaw0,
+        imu_site_id,
+        torso_body_id,
+        sole_clearance_m=sonic.standing_ramps.sole_clearance_m,
+    )
+    p_stand_start = np.array([body_pos[0, 0], body_pos[0, 1], z_stand], dtype=np.float64)
 
-        body_pos = np.vstack([pre_pos[:-1], body_pos, post_pos[1:]])
-        body_quat = np.vstack([pre_quat[:-1], body_quat, post_quat[1:]])
-        q_pol = np.vstack([pre_q[:-1], q_pol, post_q[1:]])
+    n_hold = max(1, int(round(sonic.standing_ramps.hold_stand_s * fps)))
+    n_ramp = max(2, int(round(sonic.standing_ramps.ramp_s * fps)))
+    s = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, n_ramp)))
+
+    pre_pos = np.vstack(
+        [
+            np.repeat(p_stand_start[None, :], n_hold, axis=0),
+            (1.0 - s[:, None]) * p_stand_start[None, :] + s[:, None] * body_pos[0:1],
+        ]
+    )
+    pre_q = np.vstack(
+        [
+            np.repeat(stand_q_pol[None, :], n_hold, axis=0),
+            (1.0 - s[:, None]) * stand_q_pol[None, :] + s[:, None] * q_pol[0:1],
+        ]
+    )
+    r_start = Rotation.from_quat([q_stand_start[1], q_stand_start[2], q_stand_start[3], q_stand_start[0]])
+    r_f0 = Rotation.from_quat([body_quat[0, 1], body_quat[0, 2], body_quat[0, 3], body_quat[0, 0]])
+    drot_in = (r_start.inv() * r_f0).as_rotvec()
+    ramp_in_q = []
+    for alpha in s:
+        qx, qy, qz, qw = (r_start * Rotation.from_rotvec(alpha * drot_in)).as_quat()
+        ramp_in_q.append([qw, qx, qy, qz])
+    pre_quat = np.vstack([np.repeat(q_stand_start[None, :], n_hold, axis=0), np.asarray(ramp_in_q)])
+
+    yaw_end = _yaw_from_quat_wxyz(body_quat[-1])
+    q_stand_end = _quat_from_yaw_wxyz(yaw_end)
+    if np.dot(q_stand_end, body_quat[-1]) < 0.0:
+        q_stand_end = -q_stand_end
+    p_stand_end = np.array([body_pos[-1, 0], body_pos[-1, 1], z_stand], dtype=np.float64)
+
+    post_pos = np.vstack(
+        [
+            (1.0 - s[:, None]) * body_pos[-1:] + s[:, None] * p_stand_end[None, :],
+            np.repeat(p_stand_end[None, :], n_hold, axis=0),
+        ]
+    )
+    post_q = np.vstack(
+        [
+            (1.0 - s[:, None]) * q_pol[-1:] + s[:, None] * stand_q_pol[None, :],
+            np.repeat(stand_q_pol[None, :], n_hold, axis=0),
+        ]
+    )
+    r_fend = Rotation.from_quat([body_quat[-1, 1], body_quat[-1, 2], body_quat[-1, 3], body_quat[-1, 0]])
+    r_end = Rotation.from_quat([q_stand_end[1], q_stand_end[2], q_stand_end[3], q_stand_end[0]])
+    drot_out = (r_fend.inv() * r_end).as_rotvec()
+    ramp_out_q = []
+    for alpha in s:
+        qx, qy, qz, qw = (r_fend * Rotation.from_rotvec(alpha * drot_out)).as_quat()
+        ramp_out_q.append([qw, qx, qy, qz])
+    post_quat = np.vstack([np.asarray(ramp_out_q), np.repeat(q_stand_end[None, :], n_hold, axis=0)])
+
+    body_pos = np.vstack([pre_pos[:-1], body_pos, post_pos[1:]])
+    body_quat = np.vstack([pre_quat[:-1], body_quat, post_quat[1:]])
+    q_pol = np.vstack([pre_q[:-1], q_pol, post_q[1:]])
 
     t_all = body_pos.shape[0]
     for t in range(1, t_all):
         if np.dot(body_quat[t], body_quat[t - 1]) < 0.0:
             body_quat[t] *= -1.0
 
+    qd_pol = np.gradient(q_pol, dt, axis=0) if t_all > 1 else np.zeros_like(q_pol)
     if t_all > 1:
-        qd_pol = np.gradient(q_pol, dt, axis=0)
-        if use_ramps:
-            qd_pol[0] = 0.0
-            qd_pol[-1] = 0.0
-    else:
-        qd_pol = np.zeros_like(q_pol)
+        qd_pol[0] = 0.0
+        qd_pol[-1] = 0.0
 
     return SonicMotionClip(
         body_pos=body_pos,
@@ -450,7 +484,7 @@ def build_sonic_motion_clip(
         joint_pos=q_pol,
         joint_vel=qd_pol,
         fps=fps,
-        name=name,
+        name=clip.name,
     )
 
 

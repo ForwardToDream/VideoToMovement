@@ -7,4 +7,5 @@
 - `load_control_config(control_yaml, robot_yaml)`：读取仿真步长、PD 增益、安全限幅、`SonicTrackerConfig` 与跌倒/质量阈值。
 - `JointPDController.from_config(config)`：XML 顺序状态/目标 → 执行器顺序力矩与饱和掩码。
 - `SonicMotionTrackingController.from_checkpoint(onnx_path, config)`：通过 `onnxruntime` 加载 OpenLET SONIC 5 输入 ONNX（`prop`/`boot`/`tracking_error`/`target`/`rbt_cmd_mf`），50 Hz 推理并驱动 1000 Hz PD 内环；通过 MuJoCo FK 精确读取 IMU 姿态与本地角速度。
-- `build_sonic_motion_clip(traj, config, add_standing_ramps=...)` / `save_sonic_csv` / `load_sonic_csv`：将 XML 顺序轨迹转换为策略空间 `SonicMotionClip`（可选起止站姿平滑过渡斜坡），并读写实机部署 49 列 50 Hz CSV。
+- `build_sonic_motion_clip(traj, config, add_standing_ramps=...)` / `add_standing_ramps_to_clip` / `save_sonic_csv` / `load_sonic_csv`：将 XML 顺序轨迹转换为策略空间 `SonicMotionClip`（可选起止站姿平滑过渡斜坡），并读写实机部署 49 列 50 Hz CSV。
+- `refine_sonic_clip_ilc(...)`（[sonic_ilc.py](sonic_ilc.py)）：基于依赖倒置的闭环物理迭代学习控制（ILC），通过回溯验证单调精修可部署 50 Hz `SonicMotionClip`（保护远端踝关节，严格遵守关节限位）。

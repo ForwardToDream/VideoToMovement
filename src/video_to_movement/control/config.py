@@ -23,6 +23,25 @@ class SonicStandingRampConfig:
 
 
 @dataclass(frozen=True)
+class SonicILCConfig:
+    """Closed-loop physics-in-the-loop Iterative Learning Control (ILC) polish settings."""
+
+    enabled: bool = False
+    max_evals: int = 3
+    vel_gain: float = 0.55
+    tilt_gain_deg_per_mps: float = 3.0
+    tilt_cap_deg: float = 3.8
+    arm_gain: float = 0.48
+    waist_gain: float = 0.30
+    leg_gain: float = 0.15
+    ankle_gain: float = 0.0
+    joint_cap_rad: float = 0.12
+    vel_sigma_s: float = 0.22
+    joint_sigma_s: float = 0.11
+    human_vel_blend: float = 0.35
+
+
+@dataclass(frozen=True)
 class SonicTrackerConfig:
     """Robot-specific OpenLET SONIC 5-input ONNX deployment contract (loaded from YAML)."""
 
@@ -41,6 +60,7 @@ class SonicTrackerConfig:
     head_pd_kd: float = 1.5
     head_torque_limit_nm: float = 12.0
     standing_ramps: SonicStandingRampConfig = field(default_factory=SonicStandingRampConfig)
+    ilc: SonicILCConfig = field(default_factory=SonicILCConfig)
     csv_export_enabled: bool = True
     csv_export_delimiter: str = ","
 
@@ -161,6 +181,7 @@ def load_control_config(
 
     sonic_raw = rl.get("sonic") or {}
     ramps_raw = sonic_raw.get("standing_ramps") or {}
+    ilc_raw = sonic_raw.get("ilc") or {}
     csv_raw = sonic_raw.get("csv_export") or {}
     kin_geo = robot.kinodynamic_geometry
     default_imu = kin_geo.imu_site if (kin_geo is not None and kin_geo.imu_site) else "imu"
@@ -196,6 +217,21 @@ def load_control_config(
             ramp_s=float(ramps_raw.get("ramp_s", 0.8)),
             hold_stand_s=float(ramps_raw.get("hold_stand_s", 0.3)),
             sole_clearance_m=float(ramps_raw.get("sole_clearance_m", 0.003)),
+        ),
+        ilc=SonicILCConfig(
+            enabled=bool(ilc_raw.get("enabled", False)),
+            max_evals=int(ilc_raw.get("max_evals", 3)),
+            vel_gain=float(ilc_raw.get("vel_gain", 0.55)),
+            tilt_gain_deg_per_mps=float(ilc_raw.get("tilt_gain_deg_per_mps", 3.0)),
+            tilt_cap_deg=float(ilc_raw.get("tilt_cap_deg", 3.8)),
+            arm_gain=float(ilc_raw.get("arm_gain", 0.48)),
+            waist_gain=float(ilc_raw.get("waist_gain", 0.30)),
+            leg_gain=float(ilc_raw.get("leg_gain", 0.15)),
+            ankle_gain=float(ilc_raw.get("ankle_gain", 0.0)),
+            joint_cap_rad=float(ilc_raw.get("joint_cap_rad", 0.12)),
+            vel_sigma_s=float(ilc_raw.get("vel_sigma_s", 0.22)),
+            joint_sigma_s=float(ilc_raw.get("joint_sigma_s", 0.11)),
+            human_vel_blend=float(ilc_raw.get("human_vel_blend", 0.35)),
         ),
         csv_export_enabled=bool(csv_raw.get("enabled", True)),
         csv_export_delimiter=str(csv_raw.get("delimiter", ",")),
