@@ -4,7 +4,8 @@
 
 - `compute_vision_metrics`：计算人体 3D 骨架 RMS Jerk、骨盆 `>2 Hz` 分轴抖动及 `>4 Hz` 加速度高频能量占比
 - `compute_trajectory_metrics`：计算优化前后 Jerk、速度/加速度峰值、`>6 Hz` 高频能量占比与关节限位超限率
-- `compute_tracking_and_stability_metrics`：计算关节跟踪 RMSE、支撑期足部滑移、质心到支撑中心距离、力矩饱和率与仿真存活率
+- `compute_tracking_and_stability_metrics`：计算关节跟踪 RMSE、支撑期足部滑移、落步窗 P95 滑移、最差 0.5 s 滑移与 Top-3 异常时间戳、短时接触颤振率（`<=200 ms`）、质心到支撑中心距离、力矩饱和率与仿真存活率
+- `compute_rl_execution_metrics`：汇总存活区间追踪、全片/落步窗腿部 Jerk、高频加速度占比、动作平滑度与限位超限率
 - `save_evaluation_report`：输出结构化 JSON 评测报告
 
 物理支撑指标优先使用同步的仿真触地标签。RL 执行按存活区间记录自碰撞最大穿透深度 `worst_self_collision_mm`。

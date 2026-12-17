@@ -3,6 +3,7 @@
 from .frames import fit_frame
 from .geometry import align_quat_hemisphere, quat_wxyz_to_xyzw, quat_xyzw_to_wxyz
 from .grounding import (
+    compute_foot_contact_diagnostics,
     compute_local_floor_baseline,
     detect_human_foot_contacts_hysteresis,
     estimate_smpl24_flight_clearance,
@@ -27,6 +28,7 @@ __all__ = [
     "RobotConfig",
     "RobotTrajectoryData",
     "align_quat_hemisphere",
+    "compute_foot_contact_diagnostics",
     "compute_local_floor_baseline",
     "detect_human_foot_contacts_hysteresis",
     "estimate_smpl24_flight_clearance",

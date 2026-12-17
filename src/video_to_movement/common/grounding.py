@@ -266,3 +266,102 @@ def detect_human_foot_contacts_hysteresis(
             contacts[t, low_s] = 1.0
 
     return contacts, clr
+
+
+def compute_foot_contact_diagnostics(
+    foot_pos_l: np.ndarray,
+    foot_pos_r: np.ndarray,
+    foot_contact: np.ndarray,
+    fps: float,
+    *,
+    chatter_max_s: float = 0.20,
+    touchdown_win_s: float = 0.30,
+    worst_win_s: float = 0.50,
+) -> dict[str, object]:
+    """Compute localized contact chatter, touchdown-window slip P95, and worst-window slip.
+
+    All arrays must already be sliced to the valid/survived prefix `(N, ...)`.
+    """
+    n = min(len(foot_pos_l), len(foot_pos_r), len(foot_contact))
+    fps_safe = max(float(fps), 1.0)
+    if n < 2:
+        return {
+            "contact_chatter_count": 0,
+            "contact_chatter_per_min": 0.0,
+            "touchdown_event_count": 0,
+            "mean_slip_m": None,
+            "touchdown_slip_p95_m": 0.0,
+            "worst_05s_foot_slip_m": 0.0,
+            "top3_slip_times_s": [],
+            "touchdown_mask": np.zeros(0, dtype=bool),
+        }
+
+    feet = np.stack(
+        (
+            np.asarray(foot_pos_l[:n, :2], dtype=np.float64),
+            np.asarray(foot_pos_r[:n, :2], dtype=np.float64),
+        ),
+        axis=1,
+    )
+    contact = np.asarray(foot_contact[:n], dtype=np.float64)
+    stance = np.isfinite(contact) & (contact > 0.5) & np.all(np.isfinite(feet), axis=2)
+
+    chatter_thresh = max(1, int(round(float(chatter_max_s) * fps_safe)))
+    chatter_runs = 0
+    for s in (0, 1):
+        c = stance[:, s].astype(np.int8)
+        changes = np.flatnonzero(np.diff(c) != 0) + 1
+        starts = np.r_[0, changes]
+        ends = np.r_[changes, n]
+        for k in range(1, len(starts) - 1):
+            if (ends[k] - starts[k]) <= chatter_thresh:
+                chatter_runs += 1
+    dur_s = max((n - 1) / fps_safe, 1e-6)
+    chatter_per_min = float(chatter_runs / (dur_s / 60.0))
+
+    step_disp = np.linalg.norm(np.diff(feet, axis=0), axis=2)
+    both_stance = stance[:-1] & stance[1:]
+    all_slips = step_disp[both_stance]
+    mean_slip_m = float(np.mean(all_slips)) if all_slips.size else None
+
+    win_td = max(2, int(round(float(touchdown_win_s) * fps_safe)))
+    td_mask = np.zeros(n - 1, dtype=bool)
+    td_events = 0
+    for s in (0, 1):
+        tds = np.flatnonzero((~stance[:-1, s]) & stance[1:, s]) + 1
+        td_events += int(tds.size)
+        for t in tds:
+            if t < n - 1:
+                td_mask[int(t) : min(n - 1, int(t) + win_td)] = True
+
+    td_slips = step_disp[both_stance & td_mask[:, None]]
+    td_slip_p95_m = float(np.percentile(td_slips, 95.0)) if td_slips.size else 0.0
+
+    frame_slip = np.where(both_stance, step_disp, 0.0).max(axis=1)
+    w05 = min(len(frame_slip), max(1, int(round(float(worst_win_s) * fps_safe))))
+    csum = np.concatenate(([0.0], np.cumsum(frame_slip)))
+    win_means = (csum[w05:] - csum[:-w05]) / float(w05)
+    worst_05s_slip_m = float(np.max(win_means)) if win_means.size else 0.0
+
+    top3_ts: list[float] = []
+    if win_means.size:
+        order = np.argsort(win_means)[::-1]
+        for idx in order:
+            if float(win_means[idx]) <= 1e-6:
+                break
+            ts = round(float(idx) / fps_safe, 2)
+            if all(abs(ts - prev) >= 0.75 for prev in top3_ts):
+                top3_ts.append(ts)
+            if len(top3_ts) >= 3:
+                break
+
+    return {
+        "contact_chatter_count": int(chatter_runs),
+        "contact_chatter_per_min": chatter_per_min,
+        "touchdown_event_count": int(td_events),
+        "mean_slip_m": mean_slip_m,
+        "touchdown_slip_p95_m": td_slip_p95_m,
+        "worst_05s_foot_slip_m": worst_05s_slip_m,
+        "top3_slip_times_s": top3_ts,
+        "touchdown_mask": td_mask,
+    }

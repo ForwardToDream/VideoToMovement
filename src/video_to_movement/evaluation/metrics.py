@@ -12,6 +12,7 @@ from video_to_movement.common import (
     HumanMotionData,
     RobotConfig,
     RobotTrajectoryData,
+    compute_foot_contact_diagnostics,
     quat_wxyz_to_xyzw,
     slice_robot_trajectory,
 )
@@ -191,6 +192,11 @@ def compute_tracking_and_stability_metrics(
     mean_slip: float | None = None
     stance_transitions = 0
     com_dist = np.empty(0)
+    chatter_count: int | None = None
+    chatter_per_min: float | None = None
+    td_slip_p95_m: float | None = None
+    worst_05s_slip_m: float | None = None
+    top3_slip_times_s: list[float] = []
     if active_contact_full is not None and n_ok > 0:
         if active_contact_full.shape != (len(foot_pos_l), 2):
             raise ValueError(
@@ -207,6 +213,14 @@ def compute_tracking_and_stability_metrics(
             stance_transitions = int(slip_values.size)
             if stance_transitions > 0:
                 mean_slip = float(np.mean(slip_values))
+            diag = compute_foot_contact_diagnostics(
+                foot_pos_l[:n_ok], foot_pos_r[:n_ok], contact, float(ref_traj.fps)
+            )
+            chatter_count = int(diag["contact_chatter_count"])
+            chatter_per_min = float(diag["contact_chatter_per_min"])
+            td_slip_p95_m = float(diag["touchdown_slip_p95_m"])
+            worst_05s_slip_m = float(diag["worst_05s_foot_slip_m"])
+            top3_slip_times_s = list(diag["top3_slip_times_s"])
 
         com_xy = sim_com_pos[:n_ok, :2]
         supported = np.any(stance, axis=1) & np.all(np.isfinite(com_xy), axis=1)
@@ -231,6 +245,11 @@ def compute_tracking_and_stability_metrics(
         "dof_tracking_rmse_rad": dof_rmse,
         "root_tracking_rmse_m": root_rmse,
         "mean_foot_slip_per_step_m": mean_slip,
+        "touchdown_slip_p95_m": td_slip_p95_m,
+        "worst_05s_foot_slip_m": worst_05s_slip_m,
+        "contact_chatter_count": chatter_count,
+        "contact_chatter_per_min": chatter_per_min,
+        "top3_slip_times_s": top3_slip_times_s,
         "stance_transition_count": stance_transitions,
         "mean_com_to_support_dist_m": float(np.mean(com_dist)) if com_dist.size else None,
         "max_com_to_support_dist_m": float(np.max(com_dist)) if com_dist.size else None,
@@ -345,10 +364,33 @@ def compute_rl_execution_metrics(
             "acc_limit_violation_rate": smooth["acc_limit_violation_rate"] if acc_max is not None else None,
         }
         dt = 1.0 / fps
+        td_leg_jerk_p95: float | None = 0.0
+        worst_05s_leg_jerk: float | None = 0.0
         if n_ok >= 4:
             jerk = np.diff(sim_dof_pos[:n_ok], n=3, axis=0) / (dt**3)
             leg_jerk = float(np.sqrt(np.mean(jerk[:, leg_idx] ** 2))) if leg_idx else 0.0
             upper_jerk = float(np.sqrt(np.mean(jerk[:, upper_idx] ** 2))) if upper_idx else 0.0
+            if leg_idx:
+                leg_jerk_step = np.sqrt(np.mean(jerk[:, leg_idx] ** 2, axis=1))
+                w05 = min(len(leg_jerk_step), max(1, int(round(0.5 * fps))))
+                csum_j = np.concatenate(([0.0], np.cumsum(leg_jerk_step)))
+                worst_05s_leg_jerk = float(np.max((csum_j[w05:] - csum_j[:-w05]) / float(w05)))
+                active_c = (
+                    np.asarray(sim_foot_contact)[:n_ok]
+                    if sim_foot_contact is not None
+                    else (
+                        np.asarray(ref_traj.foot_contact)[:n_ok]
+                        if ref_traj.foot_contact is not None
+                        else None
+                    )
+                )
+                if active_c is not None:
+                    td_mask = compute_foot_contact_diagnostics(
+                        foot_pos_l[:n_ok], foot_pos_r[:n_ok], active_c, fps
+                    )["touchdown_mask"]
+                    td_slice = td_mask[: len(leg_jerk_step)]
+                    if np.any(td_slice):
+                        td_leg_jerk_p95 = float(np.percentile(leg_jerk_step[td_slice], 95.0))
         else:
             leg_jerk, upper_jerk = 0.0, 0.0
     else:
@@ -359,7 +401,7 @@ def compute_rl_execution_metrics(
             "vel_limit_violation_rate": None,
             "acc_limit_violation_rate": None,
         }
-        leg_jerk = upper_jerk = None
+        leg_jerk = upper_jerk = td_leg_jerk_p95 = worst_05s_leg_jerk = None
 
     action_da_rms: float | None = None
     if actions is not None:
@@ -386,6 +428,8 @@ def compute_rl_execution_metrics(
         "rms_jerk_rad_s3": rms_jerk,
         "ref_rms_jerk_rad_s3": ref_rms_jerk,
         "leg_rms_jerk_rad_s3": leg_jerk,
+        "touchdown_leg_jerk_p95_rad_s3": td_leg_jerk_p95,
+        "worst_05s_leg_jerk_rad_s3": worst_05s_leg_jerk,
         "upper_rms_jerk_rad_s3": upper_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
         "ref_acc_power_above_6hz_ratio": ref_acc_gt6,

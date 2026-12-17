@@ -283,3 +283,52 @@ def test_pipeline_requires_sonic_checkpoint_and_allows_kinematic_only(tmp_path, 
     assert rep_kin["physical_execution"] == {"controller": "none", "status": "skipped"}
     assert rep_kin["outputs"]["final_motion_npz"] is None
     assert rep_kin["outputs"]["sonic_motion_csv"] is None
+
+
+def test_foot_contact_chatter_and_touchdown_window_metrics():
+    """Verify localized chatter, touchdown slip P95, worst 0.5s window, and survived-only slicing."""
+    t_len, fps = 200, 50.0  # 4.0 s
+    traj = _make_standing_traj(t_len=t_len, fps=fps)
+    robot_cfg = load_robot_config(ROBOT_CFG)
+    joint_groups = [str(j.get("group", "")) for j in robot_cfg.joints]
+
+    foot_l = np.zeros((t_len, 3), dtype=np.float64)
+    foot_r = np.zeros((t_len, 3), dtype=np.float64)
+    sim_contact = np.ones((t_len, 2), dtype=np.float32)
+
+    # Create a deliberate 1 -> 0 -> 1 chatter (3 frames = 60 ms <= 200 ms) at t=50..52 on left foot,
+    # followed by a localized 10 mm/step slip right after touchdown (t=53..60)
+    sim_contact[50:53, 0] = 0.0
+    for k in range(53, 61):
+        foot_l[k:, 0] += 0.010
+
+    # Inject huge fake chatter/slip AFTER fall at t=140 to verify survived_steps strictly excludes it
+    sim_contact[150:153, 1] = 0.0
+    foot_r[155:, 0] += 0.25
+
+    sim_dof = traj.dof_pos.copy()
+    sim_dof[53:61, 0] += np.array([0.0, 0.08, -0.06, 0.05, -0.04, 0.03, -0.02, 0.0])
+
+    metrics = compute_rl_execution_metrics(
+        ref_traj=traj,
+        sim_root_pos=traj.root_pos,
+        sim_root_rot_xyzw=traj.root_rot,
+        sim_dof_pos=sim_dof,
+        sim_dof_vel=np.zeros_like(sim_dof),
+        sim_com_pos=traj.root_pos,
+        foot_pos_l=foot_l,
+        foot_pos_r=foot_r,
+        torque_saturation_rate=0.0,
+        survived_steps=140,
+        total_steps=t_len,
+        fell_at_step=140,
+        joint_groups=joint_groups,
+        sim_foot_contact=sim_contact,
+    )
+    assert metrics["contact_chatter_count"] == 1
+    assert metrics["contact_chatter_per_min"] == pytest.approx(1.0 / (139.0 / 50.0 / 60.0), rel=1e-3)
+    assert metrics["touchdown_slip_p95_m"] == pytest.approx(0.010, abs=1e-4)
+    assert metrics["worst_05s_foot_slip_m"] > 0.002
+    assert metrics["top3_slip_times_s"] and abs(metrics["top3_slip_times_s"][0] - 1.0) < 0.6
+    assert metrics["touchdown_leg_jerk_p95_rad_s3"] > 0.0
+    assert metrics["worst_05s_leg_jerk_rad_s3"] > 0.0
