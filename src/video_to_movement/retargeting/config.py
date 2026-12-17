@@ -56,6 +56,12 @@ class UnifiedKinodynamicConfig:
     output_fps: float = 50.0
     knee_joints: Tuple[str, ...] = ()
     joint_limit_margin_rad: float = 0.02
+    # Empirical-Bayes zero-phase perception purification & per-limb observability
+    enable_perception_purify: bool = True
+    purify_clean_noise_floor_m: float = 0.006
+    purify_huber_min_thresh_m: float = 0.045
+    purify_max_smooth_sigma_frames: float = 3.2
+    purify_leg_obs_full_thresh: float = 0.85
     # Canonical representation & physical feasibility envelope
     use_sole_center_target: bool = False
     max_planar_speed_m_s: float = 1.05
@@ -169,6 +175,13 @@ def _load_unified_config(raw_unified: dict) -> UnifiedKinodynamicConfig:
         output_fps=float(raw_unified.get("output_fps", d.output_fps)),
         knee_joints=tuple(str(x) for x in (raw_unified.get("knee_joints") or ())),
         joint_limit_margin_rad=float(raw_unified.get("joint_limit_margin_rad", d.joint_limit_margin_rad)),
+        enable_perception_purify=bool(can.get("enable_perception_purify", d.enable_perception_purify)),
+        purify_clean_noise_floor_m=float(can.get("purify_clean_noise_floor_m", d.purify_clean_noise_floor_m)),
+        purify_huber_min_thresh_m=float(can.get("purify_huber_min_thresh_m", d.purify_huber_min_thresh_m)),
+        purify_max_smooth_sigma_frames=float(
+            can.get("purify_max_smooth_sigma_frames", d.purify_max_smooth_sigma_frames)
+        ),
+        purify_leg_obs_full_thresh=float(can.get("purify_leg_obs_full_thresh", d.purify_leg_obs_full_thresh)),
         use_sole_center_target=bool(can.get("use_sole_center_target", d.use_sole_center_target)),
         max_planar_speed_m_s=float(can.get("max_planar_speed_m_s", d.max_planar_speed_m_s)),
         planar_speed_linear_frac=float(can.get("planar_speed_linear_frac", d.planar_speed_linear_frac)),

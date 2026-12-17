@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 from video_to_movement.common import HumanMotionData, detect_human_foot_contacts_hysteresis
 
 from .config import UnifiedKinodynamicConfig
+from .purify import purify_keypoints_empirical_bayes
 
 
 @dataclass
@@ -275,6 +276,18 @@ def extract_canonical_targets(
     dt = 1.0 / max(fps, 1.0)
     t_len = k_raw.shape[0]
 
+    # 0. Empirical-Bayes zero-phase outlier/tremor purification & per-limb observability completion
+    purify_stats: Dict[str, float] = {}
+    if cfg.enable_perception_purify:
+        k_raw, purify_stats = purify_keypoints_empirical_bayes(
+            k_raw,
+            fps,
+            clean_noise_floor_m=cfg.purify_clean_noise_floor_m,
+            huber_min_thresh_m=cfg.purify_huber_min_thresh_m,
+            max_smooth_sigma_frames=cfg.purify_max_smooth_sigma_frames,
+            leg_obs_full_thresh=cfg.purify_leg_obs_full_thresh,
+        )
+
     # 1. Single rigid gravity leveling
     R_grav, grav_deg = _estimate_global_gravity_rotation(k_raw, fps, cfg.max_gravity_corr_deg)
     piv = k_raw[0, 0].copy()
@@ -442,6 +455,7 @@ def extract_canonical_targets(
         "mean_w_vis": float(np.mean(w_vis)),
         "mean_w_biped": float(np.mean(w_biped)),
         "low_biped_frac": float(np.mean(w_biped < 0.3)),
+        **purify_stats,
     }
     return CanonicalMotionTargets(
         fps=fps,

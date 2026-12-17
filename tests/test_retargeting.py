@@ -230,3 +230,49 @@ def test_pipeline_reports_artifacts_returned_by_each_stage(tmp_path, monkeypatch
         assert fidelity[name]["left"]["foot_clearance_mm"]["sample_count"] == arm["sample_count"]
     assert report["physical_feasibility"]["status"] in {"passed", "failed"}
     assert json.loads((run_dir / "run.json").read_text())["status"] == "succeeded"
+
+
+def test_empirical_bayes_purify_clean_passthrough_glitch_and_lower_corruption():
+    from video_to_movement.retargeting import compute_offline_limb_observability, purify_keypoints_empirical_bayes
+
+    motion = _make_synthetic_smpl24_motion(t_len=30, fps=30.0)
+    k_clean_in = np.asarray(motion.keypoints_3d, dtype=np.float64)
+
+    # 1) Clean motion passes through with zero distortion
+    k_out, stats = purify_keypoints_empirical_bayes(k_clean_in, fps=30.0)
+    np.testing.assert_allclose(k_out, k_clean_in, atol=1e-6)
+    assert stats["purify_noise_med_mm"] < 2.0
+    assert stats["purify_min_lower_obs"] > 0.9
+
+    # 2) Single-frame 0.6 m wrist teleport is surgically removed without disturbing other frames
+    k_glitch = k_clean_in.copy()
+    k_glitch[15, 21, 0] += 0.60
+    k_despiked, st_g = purify_keypoints_empirical_bayes(k_glitch, fps=30.0)
+    assert abs(k_despiked[15, 21, 0] - k_clean_in[15, 21, 0]) < 0.05
+    assert st_g["purify_outlier_frac"] > 0.0
+
+    # 3) Smooth high dance kick (ankle near hip height, valid bone lengths) stays high-observability
+    k_kick = k_clean_in.copy()
+    for t in range(30):
+        a = max(0.0, np.sin(np.pi * (t - 6) / 18.0)) if 6 <= t <= 24 else 0.0
+        ang = 1.45 * a  # ~83 deg forward leg lift
+        th_dir = np.array([np.sin(ang), 0.0, -np.cos(ang)])
+        sh_dir = np.array([np.sin(ang), 0.0, -np.cos(ang)])
+        k_kick[t, 5] = k_kick[t, 2] + 0.40 * th_dir
+        k_kick[t, 8] = k_kick[t, 5] + 0.40 * sh_dir
+    obs_kick = compute_offline_limb_observability(k_kick, fps=30.0)
+    assert float(np.min(obs_kick["r_leg"])) > 0.75
+
+    # 4) Severely hallucinated/corrupted lower body is smoothly completed while upper arm stays intact
+    k_junk = k_clean_in.copy()
+    k_junk[8:22, 4] = k_junk[8:22, 0] + np.array([0.3, 0.5, 0.3])
+    k_junk[8:22, 7] = k_junk[8:22, 0] + np.array([-0.4, 0.9, 0.4])
+    k_junk[8:22, 5] = k_junk[8:22, 0] + np.array([-0.3, -0.5, 0.3])
+    k_junk[8:22, 8] = k_junk[8:22, 0] + np.array([0.4, -0.9, 0.4])
+    k_fix, st_j = purify_keypoints_empirical_bayes(k_junk, fps=30.0)
+    assert st_j["purify_min_lower_obs"] < 0.3
+    # Ankles restored cleanly below pelvis
+    assert float(np.max(k_fix[12:18, 7, 2])) < 0.25
+    assert float(np.max(k_fix[12:18, 8, 2])) < 0.25
+    # Right wrist arm raise preserved
+    np.testing.assert_allclose(k_fix[:, 21], k_clean_in[:, 21], atol=1e-4)

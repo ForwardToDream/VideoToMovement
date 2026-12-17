@@ -9,6 +9,11 @@ retargeting:
     knee_joints: ["leg_l4_joint", "leg_r4_joint"]
     joint_limit_margin_rad: 0.02
     canonical:
+      enable_perception_purify: true
+      purify_clean_noise_floor_m: 0.006
+      purify_huber_min_thresh_m: 0.045
+      purify_max_smooth_sigma_frames: 3.2
+      purify_leg_obs_full_thresh: 0.85
       use_sole_center_target: false
       max_planar_speed_m_s: 1.05
       planar_speed_linear_frac: 0.70
