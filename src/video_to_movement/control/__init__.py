@@ -10,7 +10,7 @@ from .config import (
     load_control_config,
 )
 from .pd import JointPDController
-from .sonic_ilc import SonicILCResult, refine_sonic_clip_ilc
+from .sonic_ilc import SonicILCResult, SonicILCRollout, refine_sonic_clip_ilc
 from .sonic_tracker import (
     SonicMotionClip,
     SonicMotionTrackingController,
@@ -29,6 +29,7 @@ __all__ = [
     "RLTrackerConfig",
     "SonicILCConfig",
     "SonicILCResult",
+    "SonicILCRollout",
     "SonicMotionClip",
     "SonicMotionTrackingController",
     "SonicPolicyMeta",

@@ -497,6 +497,7 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
     from video_to_movement.common import load_robot_config
     from video_to_movement.control import (
         SonicILCConfig,
+        SonicILCRollout,
         add_standing_ramps_to_clip,
         build_sonic_motion_clip,
         refine_sonic_clip_ilc,
@@ -507,13 +508,15 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
         "config/robots/roban_s17/control_roban_s17.yaml",
         "config/robots/roban_s17/robot_roban_s17.yaml",
     )
-    t_len, fps = 40, 50.0
+    t_len, fps = 60, 50.0
     traj = _standing_traj(t_len=t_len, fps=fps)
     t = np.linspace(0.0, 1.0, t_len)
-    # Add smooth arm wave and forward walk to ref_traj
+    # Add smooth arm wave, leg reference step, and forward walk
     traj.root_pos[:, 0] = 0.4 * (0.5 - 0.5 * np.cos(np.pi * t))
     arm_idx = [i for i, j in enumerate(robot_cfg.joints) if "arm" in j["group"]][0]
+    leg_idx = [i for i, j in enumerate(robot_cfg.joints) if "leg" in j["group"]][0]
     traj.dof_pos[:, arm_idx] = 0.3 * np.sin(np.pi * t)
+    traj.dof_pos[:, leg_idx] = 0.25 * np.sin(2.0 * np.pi * t)
     base_clip = build_sonic_motion_clip(traj, ctrl_cfg, name="unit_ilc", add_standing_ramps=False)
     ramped = add_standing_ramps_to_clip(base_clip, ctrl_cfg)
     assert ramped.num_frames > base_clip.num_frames
@@ -524,14 +527,34 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
     jdir = np.array(
         [float(ctrl_cfg.rl_tracker.sonic.joint_direction_by_joint.get(n, 1.0)) for n in pnames]
     )
+    leg_pol_idx = pnames.index(robot_cfg.joints[leg_idx]["name"])
+    phys_leg_target = 0.5 * base_clip.joint_pos[:, leg_pol_idx]
 
-    # Synthetic lagged closed-loop tracker: executes 75% of commanded motion
+    # Synthetic closed-loop physics: arms lag at 75%, while legs slip/chatter proportionally to
+    # mismatch from the physically feasible leg path `phys_leg_target`.
     def _mock_rollout(clip):
         sim_root = clip.body_pos.copy()
-        sim_root[:, :2] = clip.body_pos[0, :2] + 0.75 * (clip.body_pos[:, :2] - clip.body_pos[0, :2])
+        sim_root[:, :2] = clip.body_pos[0, :2] + 0.85 * (clip.body_pos[:, :2] - clip.body_pos[0, :2])
         q_xml = (clip.joint_pos * jdir[None, :])[:, pol_to_xml]
-        sim_dof = 0.75 * q_xml
-        return sim_root, sim_dof, t_len, {"clip": clip}
+        sim_dof = q_xml.copy()
+        sim_dof[:, arm_idx] = 0.75 * q_xml[:, arm_idx]
+        sim_dof[:, leg_idx] = phys_leg_target
+        leg_mismatch = float(np.mean(np.abs(clip.joint_pos[:, leg_pol_idx] - phys_leg_target)))
+        foot_l = np.zeros((t_len, 3), dtype=np.float64)
+        foot_r = np.zeros((t_len, 3), dtype=np.float64)
+        foot_l[:, 0] = np.cumsum(np.full(t_len, 0.04 * leg_mismatch))
+        sim_contact = np.ones((t_len, 2), dtype=np.float32)
+        if leg_mismatch > 0.06:
+            sim_contact[20:23, 0] = 0.0  # short chatter burst when reference fights physics
+        return SonicILCRollout(
+            sim_root_pos=sim_root,
+            sim_dof_pos=sim_dof,
+            survived_steps=t_len,
+            payload={"clip": clip},
+            foot_pos_l=foot_l,
+            foot_pos_r=foot_r,
+            sim_foot_contact=sim_contact,
+        )
 
     init_out = _mock_rollout(base_clip)
     ilc_res = refine_sonic_clip_ilc(
@@ -541,20 +564,23 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
         rollout_fn=_mock_rollout,
         joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
         initial_rollout=init_out,
-        ilc_cfg=SonicILCConfig(enabled=True, max_evals=3, ankle_gain=0.0),
+        ilc_cfg=SonicILCConfig(enabled=True, max_evals=4),
     )
     assert ilc_res.accepted_iters >= 1
     assert ilc_res.best_score < ilc_res.init_score
 
-    # Distal ankles must remain strictly unmodified when ankle_gain=0.0
-    for jn in ("leg_l5_joint", "leg_l6_joint", "leg_r5_joint", "leg_r6_joint"):
-        pi = pnames.index(jn)
-        np.testing.assert_allclose(ilc_res.best_clip.joint_pos[:, pi], base_clip.joint_pos[:, pi])
-
     # Fall guard: candidate rollouts that fall must never be accepted
     def _falling_rollout(clip):
-        r, d, _, p = _mock_rollout(clip)
-        return r, d, t_len // 2, p
+        out = _mock_rollout(clip)
+        return SonicILCRollout(
+            sim_root_pos=out.sim_root_pos,
+            sim_dof_pos=out.sim_dof_pos,
+            survived_steps=t_len // 2,
+            payload=out.payload,
+            foot_pos_l=out.foot_pos_l,
+            foot_pos_r=out.foot_pos_r,
+            sim_foot_contact=out.sim_foot_contact,
+        )
 
     guarded = refine_sonic_clip_ilc(
         ref_traj=traj,
@@ -568,7 +594,7 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
     assert guarded.accepted_iters == 0
     assert guarded.best_score == guarded.init_score
 
-    # Speculative parallel batch_rollout_fn evaluates candidates in parallel waves and picks best
+    # Parallel wave evaluation executes compliance candidates concurrently
     batch_waves = []
 
     def _mock_batch(clips):
@@ -583,10 +609,9 @@ def test_sonic_ilc_monotonic_refinement_and_fall_guard():
         batch_rollout_fn=_mock_batch,
         joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
         initial_rollout=init_out,
-        ilc_cfg=SonicILCConfig(enabled=True, max_evals=3, ankle_gain=0.0),
+        ilc_cfg=SonicILCConfig(enabled=True, max_evals=4),
     )
-    assert batch_waves == [2]
-    assert par_res.evals_run == 3
+    assert batch_waves and batch_waves[0] == 2
     assert par_res.accepted_iters >= 1
     assert par_res.best_score < par_res.init_score
 

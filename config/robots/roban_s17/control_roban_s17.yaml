@@ -84,18 +84,18 @@ control:
         sole_clearance_m: 0.003
       ilc:
         enabled: true
-        max_evals: 3
-        vel_gain: 0.55
-        tilt_gain_deg_per_mps: 3.0
-        tilt_cap_deg: 3.8
-        arm_gain: 0.48
-        waist_gain: 0.30
-        leg_gain: 0.15
-        ankle_gain: 0.0
-        joint_cap_rad: 0.12
-        vel_sigma_s: 0.22
-        joint_sigma_s: 0.11
-        human_vel_blend: 0.35
+        max_evals: 6
+        arm_gain: 0.35
+        waist_gain: 0.0
+        leg_compliance_alphas: [0.25, 0.45]
+        leg_smooth_sigma_s: 0.05
+        root_xy_smooth_sigma_s: 0.06
+        arm_smooth_sigma_s: 0.04
+        joint_cap_rad: 0.25
+        w_chatter: 1.0
+        w_slip_mm: 35.0
+        w_td_slip_p95_mm: 10.0
+        w_dof_rmse: 300.0
       csv_export:
         enabled: true
         delimiter: ","

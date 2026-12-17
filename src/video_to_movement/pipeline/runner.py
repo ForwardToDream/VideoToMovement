@@ -27,6 +27,7 @@ from video_to_movement.common import (
 )
 from video_to_movement.control import (
     JointPDController,
+    SonicILCRollout,
     SonicMotionTrackingController,
     add_standing_ramps_to_clip,
     build_sonic_motion_clip,
@@ -43,11 +44,7 @@ from video_to_movement.evaluation import (
     compute_vision_metrics,
     save_evaluation_report,
 )
-from video_to_movement.retargeting import (
-    extract_canonical_targets,
-    load_retargeting_config,
-    retarget_human_motion,
-)
+from video_to_movement.retargeting import retarget_human_motion
 from video_to_movement.simulation import (
     render_four_panel_comparison,
     run_kinematic_playback,
@@ -754,33 +751,6 @@ def _run_stages(
             active_sonic_clip = base_clip
 
             if ilc_cfg.enabled and rl_sim.fell_at_step is None:
-                target_xy = optimized_traj.root_pos[:, :2] - optimized_traj.root_pos[0, :2]
-                if (
-                    ilc_cfg.human_vel_blend > 0.0
-                    and human_motion.keypoints_3d is not None
-                    and robot_cfg.kinodynamic_geometry is not None
-                ):
-                    rcfg = load_retargeting_config(cfgs["retargeting"])
-                    can_tgt = extract_canonical_targets(
-                        human_motion,
-                        nominal_leg_length_m=robot_cfg.kinodynamic_geometry.nominal_leg_length_m,
-                        cfg=rcfg.unified,
-                    )
-                    dt_src = 1.0 / max(can_tgt.fps, 1.0)
-                    h_xy_src = (
-                        np.vstack([np.zeros((1, 2)), np.cumsum(can_tgt.macro_vel_xy * dt_src, axis=0)])
-                        if can_tgt.macro_vel_xy.shape[0] > 0
-                        else np.zeros((1, 2))
-                    )
-                    t_src_g = np.linspace(0.0, 1.0, h_xy_src.shape[0])
-                    t_out_g = np.linspace(0.0, 1.0, len(target_xy))
-                    h_xy_out = np.column_stack([
-                        np.interp(t_out_g, t_src_g, h_xy_src[:, 0]),
-                        np.interp(t_out_g, t_src_g, h_xy_src[:, 1]),
-                    ])
-                    b_vel = float(np.clip(ilc_cfg.human_vel_blend, 0.0, 1.0))
-                    target_xy = (1.0 - b_vel) * target_xy + b_vel * h_xy_out
-
                 def _ilc_rollout(cand_clip, ctrl_inst=None, with_prev=(not render_video)):
                     c_sim, c_act, c_aud, _ = _exec_sonic_clip(
                         cand_clip,
@@ -789,11 +759,14 @@ def _run_stages(
                         record_timing=False,
                         ctrl_instance=ctrl_inst,
                     )
-                    return (
-                        c_sim.sim_root_pos,
-                        c_sim.sim_dof_pos,
-                        int(c_sim.survived_steps),
-                        (c_sim, c_act, c_aud),
+                    return SonicILCRollout(
+                        sim_root_pos=c_sim.sim_root_pos,
+                        sim_dof_pos=c_sim.sim_dof_pos,
+                        survived_steps=int(c_sim.survived_steps),
+                        payload=(c_sim, c_act, c_aud),
+                        foot_pos_l=c_sim.foot_pos_l,
+                        foot_pos_r=c_sim.foot_pos_r,
+                        sim_foot_contact=c_sim.sim_foot_contact,
                     )
 
                 # Speculative parallel ILC across 2 threads when running single-video on multi-core CPUs
@@ -826,13 +799,15 @@ def _run_stages(
                     rollout_fn=_ilc_rollout,
                     batch_rollout_fn=ilc_batch_fn,
                     joint_groups_xml=[str(j.get("group", "")) for j in robot_cfg.joints],
-                    initial_rollout=(
-                        rl_sim.sim_root_pos,
-                        rl_sim.sim_dof_pos,
-                        int(rl_sim.survived_steps),
-                        (rl_sim, rl_actions, rl_audit),
+                    initial_rollout=SonicILCRollout(
+                        sim_root_pos=rl_sim.sim_root_pos,
+                        sim_dof_pos=rl_sim.sim_dof_pos,
+                        survived_steps=int(rl_sim.survived_steps),
+                        payload=(rl_sim, rl_actions, rl_audit),
+                        foot_pos_l=rl_sim.foot_pos_l,
+                        foot_pos_r=rl_sim.foot_pos_r,
+                        sim_foot_contact=rl_sim.sim_foot_contact,
                     ),
-                    target_xy=target_xy,
                     ilc_cfg=ilc_cfg,
                 )
                 ilc_time_s = ilc_res.ilc_time_s

@@ -24,21 +24,21 @@ class SonicStandingRampConfig:
 
 @dataclass(frozen=True)
 class SonicILCConfig:
-    """Closed-loop physics-in-the-loop Iterative Learning Control (ILC) polish settings."""
+    """Closed-loop contact-aware physical-compliance Iterative Learning Control (ILC) settings."""
 
     enabled: bool = False
-    max_evals: int = 3
-    vel_gain: float = 0.55
-    tilt_gain_deg_per_mps: float = 3.0
-    tilt_cap_deg: float = 3.8
-    arm_gain: float = 0.48
-    waist_gain: float = 0.30
-    leg_gain: float = 0.15
-    ankle_gain: float = 0.0
-    joint_cap_rad: float = 0.12
-    vel_sigma_s: float = 0.22
-    joint_sigma_s: float = 0.11
-    human_vel_blend: float = 0.35
+    max_evals: int = 6
+    arm_gain: float = 0.35
+    waist_gain: float = 0.0
+    leg_compliance_alphas: Tuple[float, ...] = (0.25, 0.45)
+    leg_smooth_sigma_s: float = 0.05
+    root_xy_smooth_sigma_s: float = 0.06
+    arm_smooth_sigma_s: float = 0.04
+    joint_cap_rad: float = 0.25
+    w_chatter: float = 1.0
+    w_slip_mm: float = 35.0
+    w_td_slip_p95_mm: float = 10.0
+    w_dof_rmse: float = 300.0
 
 
 @dataclass(frozen=True)
@@ -220,18 +220,20 @@ def load_control_config(
         ),
         ilc=SonicILCConfig(
             enabled=bool(ilc_raw.get("enabled", False)),
-            max_evals=int(ilc_raw.get("max_evals", 3)),
-            vel_gain=float(ilc_raw.get("vel_gain", 0.55)),
-            tilt_gain_deg_per_mps=float(ilc_raw.get("tilt_gain_deg_per_mps", 3.0)),
-            tilt_cap_deg=float(ilc_raw.get("tilt_cap_deg", 3.8)),
-            arm_gain=float(ilc_raw.get("arm_gain", 0.48)),
-            waist_gain=float(ilc_raw.get("waist_gain", 0.30)),
-            leg_gain=float(ilc_raw.get("leg_gain", 0.15)),
-            ankle_gain=float(ilc_raw.get("ankle_gain", 0.0)),
-            joint_cap_rad=float(ilc_raw.get("joint_cap_rad", 0.12)),
-            vel_sigma_s=float(ilc_raw.get("vel_sigma_s", 0.22)),
-            joint_sigma_s=float(ilc_raw.get("joint_sigma_s", 0.11)),
-            human_vel_blend=float(ilc_raw.get("human_vel_blend", 0.35)),
+            max_evals=int(ilc_raw.get("max_evals", 6)),
+            arm_gain=float(ilc_raw.get("arm_gain", 0.35)),
+            waist_gain=float(ilc_raw.get("waist_gain", 0.0)),
+            leg_compliance_alphas=tuple(
+                float(x) for x in (ilc_raw.get("leg_compliance_alphas") or (0.25, 0.45))
+            ),
+            leg_smooth_sigma_s=float(ilc_raw.get("leg_smooth_sigma_s", 0.05)),
+            root_xy_smooth_sigma_s=float(ilc_raw.get("root_xy_smooth_sigma_s", 0.06)),
+            arm_smooth_sigma_s=float(ilc_raw.get("arm_smooth_sigma_s", 0.04)),
+            joint_cap_rad=float(ilc_raw.get("joint_cap_rad", 0.25)),
+            w_chatter=float(ilc_raw.get("w_chatter", 1.0)),
+            w_slip_mm=float(ilc_raw.get("w_slip_mm", 35.0)),
+            w_td_slip_p95_mm=float(ilc_raw.get("w_td_slip_p95_mm", 10.0)),
+            w_dof_rmse=float(ilc_raw.get("w_dof_rmse", 300.0)),
         ),
         csv_export_enabled=bool(csv_raw.get("enabled", True)),
         csv_export_delimiter=str(csv_raw.get("delimiter", ",")),
