@@ -1,7 +1,13 @@
 """Common data schemas shared across vision, retargeting, optimization, and control."""
 
 from .frames import fit_frame
-from .geometry import align_quat_hemisphere, quat_wxyz_to_xyzw, quat_xyzw_to_wxyz
+from .geometry import (
+    align_quat_hemisphere,
+    compute_self_collision_residuals,
+    quat_wxyz_to_xyzw,
+    quat_xyzw_to_wxyz,
+    resolve_self_collision_geom_pairs,
+)
 from .grounding import (
     compute_foot_contact_diagnostics,
     compute_local_floor_baseline,
@@ -30,6 +36,7 @@ __all__ = [
     "align_quat_hemisphere",
     "compute_foot_contact_diagnostics",
     "compute_local_floor_baseline",
+    "compute_self_collision_residuals",
     "detect_human_foot_contacts_hysteresis",
     "estimate_smpl24_flight_clearance",
     "fit_floor_plane_heights",
@@ -41,6 +48,7 @@ __all__ = [
     "quat_wxyz_to_xyzw",
     "quat_xyzw_to_wxyz",
     "require_joint_order",
+    "resolve_self_collision_geom_pairs",
     "save_human_motion",
     "save_robot_trajectory",
     "save_trajectory_pkl",

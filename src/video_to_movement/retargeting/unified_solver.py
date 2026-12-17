@@ -23,6 +23,8 @@ from video_to_movement.common import (
     KinodynamicGeometry,
     RobotTrajectoryData,
     align_quat_hemisphere,
+    compute_self_collision_residuals,
+    resolve_self_collision_geom_pairs,
 )
 
 from .canonical import CanonicalMotionTargets, extract_canonical_targets
@@ -346,7 +348,13 @@ class UnifiedKinodynamicRetargeter:
             [_soft_upright_target(targets.torso_up[t], float(targets.w_biped[t]), 14.0) for t in range(T)],
             dtype=np.float64,
         )
-        max_rows = 48 + 2 * n_corners
+        self_coll_groups = (
+            resolve_self_collision_geom_pairs(model, geom.self_collision_body_pairs)
+            if (ucfg.w_self_coll > 0.0 and ucfg.self_collision_margin_m > 0.0)
+            else []
+        )
+        fromto_buf = np.zeros(6, dtype=np.float64)
+        max_rows = 48 + 2 * n_corners + len(self_coll_groups)
         J_buf = np.empty((max_rows, nv), dtype=np.float64)
         r_buf = np.empty(max_rows, dtype=np.float64)
         w_buf = np.empty(max_rows, dtype=np.float64)
@@ -646,6 +654,24 @@ class UnifiedKinodynamicRetargeter:
                         ),
                         ucfg.w_com_soft * dyn_soft * (1.0 + 3.0 * (1.0 - wb)) * c_max,
                     )
+
+                # 1e-sc. Analytical geometry-native MuJoCo self-collision barrier (steeper inside d < 0)
+                if self_coll_groups and it >= 2:
+                    for j_sc_row, r_sc_val in compute_self_collision_residuals(
+                        model,
+                        data,
+                        self_coll_groups,
+                        ucfg.self_collision_margin_m,
+                        nv,
+                        jp1,
+                        jp2,
+                        fromto_buf,
+                    ):
+                        d_cur = r_sc_val + ucfg.self_collision_margin_m
+                        w_sc = ucfg.w_self_coll * (
+                            1.0 + 4.0 * max(0.0, -d_cur / max(ucfg.self_collision_margin_m, 1e-3))
+                        )
+                        _push1(j_sc_row, r_sc_val, w_sc)
 
                 # Single BLAS dgemm per frame for all spatial residuals
                 Jm = J_buf[:m_rows]

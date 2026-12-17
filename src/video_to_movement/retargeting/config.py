@@ -89,6 +89,8 @@ class UnifiedKinodynamicConfig:
     w_foot_yaw: float = 25.0
     w_pelvis_z: float = 30.0
     w_pen: float = 3500.0
+    w_self_coll: float = 4500.0
+    self_collision_margin_m: float = 0.025
     w_stance_z: float = 2200.0
     w_stance_flat: float = 200.0
     w_swing_z: float = 160.0
@@ -210,6 +212,8 @@ def _load_unified_config(raw_unified: dict) -> UnifiedKinodynamicConfig:
         w_foot_yaw=float(sol.get("w_foot_yaw", d.w_foot_yaw)),
         w_pelvis_z=float(sol.get("w_pelvis_z", d.w_pelvis_z)),
         w_pen=float(sol.get("w_pen", d.w_pen)),
+        w_self_coll=float(sol.get("w_self_coll", d.w_self_coll)),
+        self_collision_margin_m=float(sol.get("self_collision_margin_m", d.self_collision_margin_m)),
         w_stance_z=float(sol.get("w_stance_z", d.w_stance_z)),
         w_stance_flat=float(sol.get("w_stance_flat", d.w_stance_flat)),
         w_swing_z=float(sol.get("w_swing_z", d.w_swing_z)),

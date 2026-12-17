@@ -304,3 +304,31 @@ def test_unified_retargeter_smooth_support_transition_no_pelvis_spike():
     traj = retarget_human_motion(motion)
     pel_vxy = np.linalg.norm(np.diff(traj.root_pos[:, :2], axis=0) * float(traj.fps), axis=1)
     assert float(np.max(pel_vxy)) < 0.75
+
+
+def test_unified_retargeter_avoids_arm_torso_self_collision():
+    """Arms directed inward across torso/hips must be kept clear by analytical self-collision barrier."""
+    motion = _make_synthetic_smpl24_motion(t_len=15, fps=30.0)
+    # Drive both wrists deep across the pelvis/torso centerline
+    motion.keypoints_3d[:, 18] = [0.02, 0.04, 1.12]
+    motion.keypoints_3d[:, 20] = [0.02, -0.10, 0.90]
+    motion.keypoints_3d[:, 19] = [0.02, -0.04, 1.12]
+    motion.keypoints_3d[:, 21] = [0.02, 0.10, 0.90]
+
+    traj = retarget_human_motion(motion)
+    spec = load_robot_spec("config/robots/roban_s17/robot_roban_s17.yaml")
+    model = mj.MjModel.from_xml_path(str(spec.mjcf_xml))
+    data = mj.MjData(model)
+    q_wxyz = traj.root_rot[:, [3, 0, 1, 2]]
+    worst_self_mm = 0.0
+    for t in range(len(traj.root_pos)):
+        data.qpos[:] = 0.0
+        data.qpos[:3] = traj.root_pos[t]
+        data.qpos[3:7] = q_wxyz[t]
+        data.qpos[7 : 7 + 21] = traj.dof_pos[t]
+        mj.mj_forward(model, data)
+        for ci in range(int(data.ncon)):
+            g1, g2 = int(data.contact.geom1[ci]), int(data.contact.geom2[ci])
+            if model.geom_bodyid[g1] > 0 and model.geom_bodyid[g2] > 0 and data.contact.dist[ci] < 0.0:
+                worst_self_mm = max(worst_self_mm, -float(data.contact.dist[ci]) * 1000.0)
+    assert worst_self_mm < 2.0
