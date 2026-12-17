@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -16,13 +18,25 @@ from streaming_movement import (
     CausalRetargetConfig,
     LiveBufferConfig,
     LiveSonicReferenceBuffer,
+    SimulatedCameraConfig,
+    SimulatedSkeletonCameraStream,
+    SimulatedVideoCameraStream,
     SonicRefFrame,
+    StreamingPipelineConfig,
     ZeroLagAnisoHuberGate,
     assemble_smpl24_conf,
     build_streaming_filters,
     frustum_observability,
+    run_streaming_pipeline,
 )
-from video_to_movement.control import load_control_config
+from video_to_movement.common import (
+    HumanMotionData,
+    load_human_motion,
+    load_robot_trajectory,
+    load_trajectory_pkl,
+    save_human_motion,
+)
+from video_to_movement.control import load_control_config, load_sonic_csv
 
 ROOT = Path(__file__).resolve().parents[1]
 ROBOT_CFG = ROOT / "config/robots/roban_s17/robot_roban_s17.yaml"
@@ -289,3 +303,104 @@ def test_build_streaming_filters_rejects_unknown_preset():
             vel_max=np.array([5.0]),
             acc_max=np.array([20.0]),
         )
+
+
+def test_simulated_video_and_skeleton_camera_streams(tmp_path):
+    mp4_path = tmp_path / "sim_cam.mp4"
+    writer = cv2.VideoWriter(str(mp4_path), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (160, 120))
+    for i in range(30):
+        frame = np.full((120, 160, 3), i * 5, dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+
+    with SimulatedVideoCameraStream(
+        mp4_path,
+        cfg=SimulatedCameraConfig(target_fps=15.0, max_frames=10, timestamp_jitter_ms=2.0, seed=11),
+    ) as stream:
+        packets = list(stream)
+    assert len(packets) == 10
+    ts = [p.timestamp_s for p in packets]
+    assert all(ts[i + 1] > ts[i] for i in range(len(ts) - 1))
+    assert packets[0].frame_bgr is not None and packets[0].frame_bgr.shape == (120, 160, 3)
+
+    # Skeleton stream
+    kpts = np.stack([_make_standing_smpl24(left_arm_raise=0.3 * math.sin(i * 0.2)) for i in range(25)], axis=0)
+    hm = HumanMotionData(
+        fps=30.0,
+        model_type="smpl",
+        root_transl=kpts[:, 0, :].astype(np.float32),
+        global_orient=np.zeros((25, 3), dtype=np.float32),
+        body_pose=np.zeros((25, 21, 3), dtype=np.float32),
+        keypoints_3d=kpts.astype(np.float32),
+    )
+    with SimulatedSkeletonCameraStream(hm, cfg=SimulatedCameraConfig(max_frames=12)) as sstream:
+        spackets = list(sstream)
+    assert len(spackets) == 12
+    assert spackets[0].kpts_24 is not None and spackets[0].kpts_24.shape == (24, 3)
+
+
+def test_streaming_pipeline_matches_offline_outputs(tmp_path):
+    n_frames = 45  # 1.5 seconds at 30 Hz
+    kpts = np.stack([_make_standing_smpl24(left_arm_raise=0.45 * math.sin(i * 0.15)) for i in range(n_frames)], axis=0)
+    hm = HumanMotionData(
+        fps=30.0,
+        model_type="smpl",
+        root_transl=kpts[:, 0, :].astype(np.float32),
+        global_orient=np.zeros((n_frames, 3), dtype=np.float32),
+        body_pose=np.zeros((n_frames, 21, 3), dtype=np.float32),
+        keypoints_3d=kpts.astype(np.float32),
+        foot_contact=np.ones((n_frames, 2), dtype=np.float32),
+    )
+    motion_path = save_human_motion(hm, tmp_path / "stand_wave" / "motion.npz")
+
+    rep = run_streaming_pipeline(
+        motion_path=motion_path,
+        cfg=StreamingPipelineConfig(
+            filter_preset="balanced",
+            runs_dir=tmp_path / "runs",
+            experiment="test_streaming",
+            render_video=False,
+        ),
+    )
+    run_dir = Path(rep["run_dir"])
+    assert (run_dir / "manifest.json").is_file()
+    assert (run_dir / "report.json").is_file()
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "succeeded"
+
+    # Offline-parity top-level report keys
+    for key in (
+        "run_id",
+        "experiment",
+        "vision_source",
+        "robot",
+        "outputs",
+        "performance",
+        "vision_metrics",
+        "motion_fidelity",
+        "retargeting_metrics",
+        "physical_execution",
+        "physics_rl_sim_metrics",
+    ):
+        assert key in report, f"Missing offline-parity report key: {key}"
+
+    assert report["physical_execution"]["fell"] is False
+    assert (run_dir / "vision/motion.npz").is_file()
+    assert (run_dir / "retargeting/retargeted_motion.npz").is_file()
+    assert (run_dir / "simulation/physical_motion.npz").is_file()
+    assert (run_dir / "simulation/physical_motion.pkl").is_file()
+    assert (run_dir / "simulation/sonic_motion_50fps.csv").is_file()
+    assert (run_dir / "simulation/sim_physics_rl_preview.jpg").is_file()
+
+    # All saved artifacts load cleanly with offline loaders
+    loaded_hm = load_human_motion(run_dir / "vision/motion.npz")
+    loaded_ref = load_robot_trajectory(run_dir / "retargeting/retargeted_motion.npz")
+    loaded_phys = load_robot_trajectory(run_dir / "simulation/physical_motion.npz")
+    loaded_pkl = load_trajectory_pkl(run_dir / "simulation/physical_motion.pkl")
+    loaded_csv = load_sonic_csv(run_dir / "simulation/sonic_motion_50fps.csv")
+    assert loaded_hm.keypoints_3d is not None and len(loaded_hm.keypoints_3d) == n_frames
+    assert loaded_ref.dof_pos.shape == loaded_phys.dof_pos.shape
+    assert loaded_pkl.dof_pos.shape == loaded_phys.dof_pos.shape
+    assert loaded_csv.joint_pos.shape[0] >= loaded_ref.dof_pos.shape[0]
+
