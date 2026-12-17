@@ -276,3 +276,31 @@ def test_empirical_bayes_purify_clean_passthrough_glitch_and_lower_corruption():
     assert float(np.max(k_fix[12:18, 8, 2])) < 0.25
     # Right wrist arm raise preserved
     np.testing.assert_allclose(k_fix[:, 21], k_clean_in[:, 21], atol=1e-4)
+
+
+def test_unified_retargeter_smooth_support_transition_no_pelvis_spike():
+    """Smooth step transition crossing contact_prob=0.25 must not induce pelvis XY velocity spikes."""
+    cfg = load_retargeting_config("config/robots/roban_s17/retargeting_roban_s17.yaml")
+    assert cfg.unified.support_hull_beta_lo == pytest.approx(0.05)
+    assert cfg.unified.support_hull_beta_hi == pytest.approx(0.45)
+    assert cfg.unified.slip_huber_delta_m == pytest.approx(0.020)
+    assert cfg.unified.w_acc_root_xy == pytest.approx(95.0)
+
+    t_len, fps = 45, 30.0
+    motion = _make_synthetic_smpl24_motion(t_len=t_len, fps=fps)
+    k3 = motion.keypoints_3d.copy()
+    # Smoothly shift weight to left foot, lift right foot 10 cm, and step 15 cm forward
+    for t in range(t_len):
+        u = t / (t_len - 1)
+        lift = 0.10 * np.sin(np.pi * np.clip((u - 0.2) / 0.6, 0.0, 1.0)) ** 2
+        fwd = 0.15 * (0.5 - 0.5 * np.cos(np.pi * np.clip((u - 0.2) / 0.6, 0.0, 1.0)))
+        k3[t, 8, 2] += lift
+        k3[t, 11, 2] += lift
+        k3[t, 8, 0] += fwd
+        k3[t, 11, 0] += fwd
+        k3[t, 5, 0] += 0.5 * fwd
+        k3[t, 5, 2] += 0.5 * lift
+    motion.keypoints_3d = k3
+    traj = retarget_human_motion(motion)
+    pel_vxy = np.linalg.norm(np.diff(traj.root_pos[:, :2], axis=0) * float(traj.fps), axis=1)
+    assert float(np.max(pel_vxy)) < 0.75

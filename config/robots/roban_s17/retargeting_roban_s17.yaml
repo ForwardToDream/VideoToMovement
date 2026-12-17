@@ -51,12 +51,15 @@ retargeting:
       com_toe_margin_m: 0.035
       com_lat_margin_m: 0.015
       com_forward_bias_m: 0.018
+      support_hull_beta_lo: 0.05
+      support_hull_beta_hi: 0.45
       dcm_cap_m: 0.14
       dcm_catch_ratio: 0.85
       dcm_push_ratio: 0.85
       dcm_bias_coef: 0.15
       dcm_bias_cap_m: 0.045
-      w_slip: 240.0
+      w_slip: 480.0
+      slip_huber_delta_m: 0.020
       w_travel: 100.0
       w_prior_base: 0.45
       w_prior_low_conf: 30.0
@@ -68,6 +71,7 @@ retargeting:
       w_vel_root: 4.0
       w_vel_leg: 2.0
       w_vel_arm: 1.0
+      w_acc_root_xy: 95.0
       w_acc_root: 45.0
       w_acc_leg: 20.0
       w_acc_arm: 8.0
