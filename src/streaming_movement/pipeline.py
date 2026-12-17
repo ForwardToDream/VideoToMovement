@@ -296,6 +296,16 @@ def _build_execution_verdict(
         if isinstance(human_rl_fid, dict)
         else None
     )
+    knee_l_deg = (
+        ((human_rl_fid.get("left") or {}).get("knee_angle_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
+    knee_r_deg = (
+        ((human_rl_fid.get("right") or {}).get("knee_angle_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
     torso_up_deg = (
         (human_rl_fid.get("torso_up_error_deg") or {}).get("mean")
         if isinstance(human_rl_fid, dict)
@@ -371,6 +381,8 @@ def _build_execution_verdict(
         "root_ori_err_deg": root_ori_err_deg,
         "forearm_err_l_deg": float(forearm_l_deg) if forearm_l_deg is not None else None,
         "forearm_err_r_deg": float(forearm_r_deg) if forearm_r_deg is not None else None,
+        "knee_err_l_deg": float(knee_l_deg) if knee_l_deg is not None else None,
+        "knee_err_r_deg": float(knee_r_deg) if knee_r_deg is not None else None,
         "torso_up_err_deg": float(torso_up_deg) if torso_up_deg is not None else None,
         "root_xy_range_ratio": float(root_xy_range_ratio) if root_xy_range_ratio is not None else None,
         "root_xy_vel_corr": float(root_xy_vel_corr) if root_xy_vel_corr is not None else None,

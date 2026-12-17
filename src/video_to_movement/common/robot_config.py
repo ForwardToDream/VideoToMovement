@@ -31,6 +31,9 @@ class PoseLandmarks:
     ankles: tuple[str, str]
     toes: tuple[str, str]
     wrist_offset_local_m: tuple[float, ...]
+    pelvis: str | None = None
+    hips: tuple[str, str] | None = None
+    knees: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,7 @@ class KinodynamicGeometry:
     neutral_ankle_rel_left_m: tuple[float, float, float]
     neutral_ankle_rel_right_m: tuple[float, float, float]
     passive_head_joints: tuple[str, ...] = ()
+    self_collision_body_pairs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +92,9 @@ def _load_pose_landmarks(morphology: dict) -> PoseLandmarks | None:
         ankles=_body_pair(morphology["foot_bodies"]),
         toes=_body_pair(morphology["toe_bodies"]),
         wrist_offset_local_m=offset,
+        pelvis=str(morphology.get("pelvis_body", morphology["base_body"])),
+        hips=_body_pair(morphology["hip_bodies"]) if morphology.get("hip_bodies") else None,
+        knees=_body_pair(morphology["knee_bodies"]) if morphology.get("knee_bodies") else None,
     )
 
 
@@ -124,6 +131,11 @@ def _load_kinodynamic_geometry(morphology: dict) -> KinodynamicGeometry | None:
         neutral_ankle_rel_left_m=_vec3(foot["neutral_ankle_rel_left_m"], "foot_geometry.neutral_ankle_rel_left_m"),
         neutral_ankle_rel_right_m=_vec3(foot["neutral_ankle_rel_right_m"], "foot_geometry.neutral_ankle_rel_right_m"),
         passive_head_joints=tuple(str(j) for j in (morphology.get("passive_head_joints") or ())),
+        self_collision_body_pairs=tuple(
+            (str(pair[0]), str(pair[1]))
+            for pair in (morphology.get("self_collision_body_pairs") or ())
+            if len(pair) == 2
+        ),
     )
 
 

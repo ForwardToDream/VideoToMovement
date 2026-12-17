@@ -332,3 +332,73 @@ def test_foot_contact_chatter_and_touchdown_window_metrics():
     assert metrics["top3_slip_times_s"] and abs(metrics["top3_slip_times_s"][0] - 1.0) < 0.6
     assert metrics["touchdown_leg_jerk_p95_rad_s3"] > 0.0
     assert metrics["worst_05s_leg_jerk_rad_s3"] > 0.0
+
+    # Verify ref_stance_skating_ratio catches fast sliding reference stance foot
+    ref_fl = np.zeros((t_len, 3), dtype=np.float64)
+    ref_fr = np.zeros((t_len, 3), dtype=np.float64)
+    ref_fl[:, 0] = np.arange(t_len) * (0.50 / fps)  # 0.50 m/s > 0.20 m/s skating on left foot
+    m_sk = compute_rl_execution_metrics(
+        ref_traj=traj,
+        sim_root_pos=traj.root_pos,
+        sim_root_rot_xyzw=traj.root_rot,
+        sim_dof_pos=sim_dof,
+        sim_dof_vel=np.zeros_like(sim_dof),
+        sim_com_pos=traj.root_pos,
+        foot_pos_l=foot_l,
+        foot_pos_r=foot_r,
+        torque_saturation_rate=0.0,
+        survived_steps=140,
+        total_steps=t_len,
+        fell_at_step=None,
+        joint_groups=joint_groups,
+        sim_foot_contact=sim_contact,
+        ref_foot_pos_l=ref_fl,
+        ref_foot_pos_r=ref_fr,
+    )
+    assert m_sk["ref_stance_skating_ratio"] == pytest.approx(0.5, abs=0.05)
+
+
+def test_motion_fidelity_lower_limb_and_heading_alignment():
+    """Verify lower-limb fidelity fields exist and body-frame arm error is yaw-invariant."""
+    from video_to_movement.evaluation import compute_motion_fidelity
+
+    t_len, fps = 12, 30.0
+    k3 = np.zeros((t_len, 24, 3), dtype=np.float32)
+    k3[:, 0] = [0.0, 0.0, 0.90]
+    k3[:, 1], k3[:, 2] = [0.0, 0.11, 0.88], [0.0, -0.11, 0.88]
+    k3[:, 3], k3[:, 12], k3[:, 15] = [0.0, 0.0, 1.02], [0.0, 0.0, 1.44], [0.0, 0.0, 1.62]
+    k3[:, 4], k3[:, 5] = [0.04, 0.11, 0.48], [0.04, -0.11, 0.48]
+    k3[:, 7], k3[:, 8] = [0.0, 0.11, 0.06], [0.0, -0.11, 0.06]
+    k3[:, 10], k3[:, 11] = [0.14, 0.11, 0.01], [0.14, -0.11, 0.01]
+    k3[:, 16], k3[:, 17] = [0.0, 0.19, 1.38], [0.0, -0.19, 1.38]
+    k3[:, 18], k3[:, 19] = [0.0, 0.22, 1.12], [0.0, -0.22, 1.12]
+    k3[:, 20], k3[:, 21] = [0.15, 0.22, 1.02], [0.15, -0.22, 1.02]
+    motion = HumanMotionData(
+        fps=fps,
+        model_type="smpl",
+        root_transl=k3[:, 0].copy(),
+        global_orient=np.zeros((t_len, 3), dtype=np.float32),
+        body_pose=np.zeros((t_len, 63), dtype=np.float32),
+        foot_contact=np.ones((t_len, 2), dtype=np.float32),
+        keypoints_3d=k3,
+    )
+    traj = _make_standing_traj(t_len=t_len, fps=fps)
+    fid0 = compute_motion_fidelity(motion, None, traj, ROBOT_CFG)["optimized"]
+    for side in ("left", "right"):
+        assert fid0[side]["thigh_direction_error_deg"]["mean"] is not None
+        assert fid0[side]["shin_direction_error_deg"]["mean"] is not None
+        assert fid0[side]["knee_angle_error_deg"]["mean"] is not None
+
+    # Rotate robot yaw by 120 deg without changing pose -> body-frame limb errors stay identical
+    ang = np.deg2rad(120.0)
+    traj_rot = replace(
+        traj,
+        root_rot=np.tile(np.array([0.0, 0.0, np.sin(0.5 * ang), np.cos(0.5 * ang)]), (t_len, 1)),
+    )
+    fid_rot = compute_motion_fidelity(motion, None, traj_rot, ROBOT_CFG)["optimized"]
+    assert fid_rot["left"]["forearm_direction_error_deg"]["mean"] == pytest.approx(
+        fid0["left"]["forearm_direction_error_deg"]["mean"], abs=1e-4
+    )
+    assert fid_rot["left"]["thigh_direction_error_deg"]["mean"] == pytest.approx(
+        fid0["left"]["thigh_direction_error_deg"]["mean"], abs=1e-4
+    )

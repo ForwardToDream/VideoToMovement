@@ -375,6 +375,8 @@ def _build_rl_execution_summary(
     resolved_rl_policy: Path,
     human_rl_fid: dict[str, Any] | None,
     physics_audit: PhysicsLimitAudit | None = None,
+    ref_foot_pos_l: np.ndarray | None = None,
+    ref_foot_pos_r: np.ndarray | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compute RL tracking, smoothness, and quality verdict via unified evaluation metrics."""
     rl_metrics = compute_rl_execution_metrics(
@@ -392,6 +394,8 @@ def _build_rl_execution_summary(
         fell_at_step=rl_sim.fell_at_step,
         joint_groups=[str(j.get("group", "")) for j in robot_cfg.joints],
         sim_foot_contact=rl_sim.sim_foot_contact,
+        ref_foot_pos_l=ref_foot_pos_l,
+        ref_foot_pos_r=ref_foot_pos_r,
         actions=rl_actions,
         physics_audit=physics_audit,
         pos_min=limits.pos_min,
@@ -434,6 +438,16 @@ def _build_rl_execution_summary(
     )
     forearm_r_deg = (
         ((human_rl_fid.get("right") or {}).get("forearm_direction_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
+    knee_l_deg = (
+        ((human_rl_fid.get("left") or {}).get("knee_angle_error_deg") or {}).get("mean")
+        if isinstance(human_rl_fid, dict)
+        else None
+    )
+    knee_r_deg = (
+        ((human_rl_fid.get("right") or {}).get("knee_angle_error_deg") or {}).get("mean")
         if isinstance(human_rl_fid, dict)
         else None
     )
@@ -497,6 +511,8 @@ def _build_rl_execution_summary(
         "root_ori_err_deg": root_ori_err_deg,
         "forearm_err_l_deg": float(forearm_l_deg) if forearm_l_deg is not None else None,
         "forearm_err_r_deg": float(forearm_r_deg) if forearm_r_deg is not None else None,
+        "knee_err_l_deg": float(knee_l_deg) if knee_l_deg is not None else None,
+        "knee_err_r_deg": float(knee_r_deg) if knee_r_deg is not None else None,
         "torso_up_err_deg": float(torso_up_deg) if torso_up_deg is not None else None,
         "root_xy_range_ratio": float(root_xy_range_ratio) if root_xy_range_ratio is not None else None,
         "root_xy_vel_corr": float(root_xy_vel_corr) if root_xy_vel_corr is not None else None,
@@ -504,6 +520,7 @@ def _build_rl_execution_summary(
         "acc_power_above_6hz_ratio": acc_gt6,
         "action_da_rms": rl_metrics["action_da_rms"],
         "mean_foot_slip_per_step_m": slip_val,
+        "ref_stance_skating_ratio": rl_metrics["ref_stance_skating_ratio"],
         "touchdown_slip_p95_m": rl_metrics["touchdown_slip_p95_m"],
         "worst_05s_foot_slip_m": rl_metrics["worst_05s_foot_slip_m"],
         "contact_chatter_per_min": rl_metrics["contact_chatter_per_min"],
@@ -931,6 +948,8 @@ def _run_stages(
             resolved_rl_policy=resolved_rl_policy,
             human_rl_fid=human_rl_fid,
             physics_audit=rl_audit,
+            ref_foot_pos_l=kin_sim.foot_pos_l,
+            ref_foot_pos_r=kin_sim.foot_pos_r,
         )
         rl_exec_traj.metadata["physical_execution"] = dict(physical_execution)
         if rl_sim.fell_at_step is None:

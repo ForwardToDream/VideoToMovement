@@ -35,9 +35,31 @@ morphology:
   foot_bodies:
     left: "leg_l6_link"
     right: "leg_r6_link"
+  hip_bodies:
+    left: "leg_l1_link"
+    right: "leg_r1_link"
+  knee_bodies:
+    left: "leg_l4_link"
+    right: "leg_r4_link"
   toe_bodies:
     left: "leg_l6_link_front"
     right: "leg_r6_link_front"
+  self_collision_body_pairs:
+    - ["zarm_l4_link", "leg_l2_link"]
+    - ["zarm_r4_link", "leg_r2_link"]
+    - ["zarm_l4_link", "leg_l4_link"]
+    - ["zarm_r4_link", "leg_r4_link"]
+    - ["zarm_l4_link", "torso"]
+    - ["zarm_r4_link", "torso"]
+    - ["zarm_l4_link", "base_link"]
+    - ["zarm_r4_link", "base_link"]
+    - ["zarm_l4_link", "zarm_r4_link"]
+    - ["zarm_l3_link", "torso"]
+    - ["zarm_r3_link", "torso"]
+    - ["leg_l6_link", "leg_r6_link"]
+    - ["leg_l4_link", "leg_r4_link"]
+    - ["leg_l6_link", "leg_r4_link"]
+    - ["leg_r6_link", "leg_l4_link"]
   foot_geometry:
     sole_center_local_m: [0.0486, 0.0, -0.040]
     sole_corners_local_m:

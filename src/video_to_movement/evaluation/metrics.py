@@ -281,6 +281,8 @@ def compute_rl_execution_metrics(
     joint_groups: Sequence[str],
     physics_audit: PhysicsLimitAudit | None = None,
     sim_foot_contact: np.ndarray | None = None,
+    ref_foot_pos_l: np.ndarray | None = None,
+    ref_foot_pos_r: np.ndarray | None = None,
     actions: np.ndarray | Sequence[np.ndarray] | None = None,
     pos_min: np.ndarray | None = None,
     pos_max: np.ndarray | None = None,
@@ -415,8 +417,28 @@ def compute_rl_execution_metrics(
                 else 0.0
             )
 
+    ref_skating_ratio: float | None = None
+    if (
+        n_ok >= 2
+        and ref_foot_pos_l is not None
+        and ref_foot_pos_r is not None
+        and ref_traj.foot_contact is not None
+    ):
+        rc = np.asarray(ref_traj.foot_contact[:n_ok], dtype=np.float64) > 0.5
+        rf = np.stack(
+            (
+                np.asarray(ref_foot_pos_l[:n_ok, :2], dtype=np.float64),
+                np.asarray(ref_foot_pos_r[:n_ok, :2], dtype=np.float64),
+            ),
+            axis=1,
+        )
+        rv = np.linalg.norm(np.gradient(rf, 1.0 / max(fps, 1.0), axis=0), axis=2)
+        if np.any(rc):
+            ref_skating_ratio = float(np.mean(rv[rc] > 0.20))
+
     return {
         **tracking,
+        "ref_stance_skating_ratio": ref_skating_ratio,
         "survived_s": float(survived_s),
         "completed": fell_at_step is None,
         "fell_at_step": fell_at_step,

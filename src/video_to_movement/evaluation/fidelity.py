@@ -111,6 +111,26 @@ def _locomotion_fidelity(
     return range_ratio, vel_corr
 
 
+def _rotate_z(vecs: np.ndarray, yaw: np.ndarray) -> np.ndarray:
+    """Rotate (..., 3) vectors around +Z by per-frame yaw angles (T,)."""
+    c = np.cos(yaw)
+    s = np.sin(yaw)
+    while c.ndim < vecs.ndim - 1:
+        c = c[..., None]
+        s = s[..., None]
+    out = np.asarray(vecs, dtype=np.float64).copy()
+    out[..., 0] = c * vecs[..., 0] - s * vecs[..., 1]
+    out[..., 1] = s * vecs[..., 0] + c * vecs[..., 1]
+    return out
+
+
+def _human_pelvis_yaw(h: np.ndarray) -> np.ndarray:
+    """Extract per-frame pelvis heading yaw from SMPL-24 hip left-right vector."""
+    hip_lr = h[:, 1, :2] - h[:, 2, :2]
+    fwd_x, fwd_y = hip_lr[:, 1], -hip_lr[:, 0]
+    return np.arctan2(fwd_y, fwd_x)
+
+
 def _robot_landmarks(mj, model, config, traj, times):
     landmarks = config.pose_landmarks
     data = mj.MjData(model)
@@ -131,10 +151,13 @@ def _robot_landmarks(mj, model, config, traj, times):
         return [model.body(name).id for name in names]
 
     torso, head = body_ids((landmarks.torso, landmarks.head))
+    pelvis = model.body(landmarks.pelvis).id if landmarks.pelvis else torso
     shoulder = body_ids(landmarks.shoulders)
     elbow = body_ids(landmarks.forearms)
     ankle = body_ids(landmarks.ankles)
     toe = body_ids(landmarks.toes)
+    hip = body_ids(landmarks.hips) if landmarks.hips else None
+    knee = body_ids(landmarks.knees) if landmarks.knees else None
     floor = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "floor")
     feet = [
         [
@@ -147,6 +170,9 @@ def _robot_landmarks(mj, model, config, traj, times):
     forearms = []
     torso_up = []
     foot_vectors = []
+    thighs = []
+    shins = []
+    pelvis_yaws = []
     clearance = np.full((len(times), 2), np.nan)
     for idx, (position, rotation_wxyz, joints) in enumerate(zip(
         _resample(traj.root_pos, traj.fps, times), rotations_wxyz, _resample(traj.dof_pos, traj.fps, times)
@@ -161,6 +187,11 @@ def _robot_landmarks(mj, model, config, traj, times):
         wrist_vectors.append((data.xpos[elbow] + forearm - data.xpos[head]) / length[:, None])
         forearms.append(forearm)
         torso_up.append(data.xmat[torso].reshape(3, 3)[:, 2].copy())
+        R_pel = data.xmat[pelvis].reshape(3, 3)
+        pelvis_yaws.append(float(np.arctan2(R_pel[1, 0], R_pel[0, 0])))
+        if hip is not None and knee is not None:
+            thighs.append(data.xpos[knee] - data.xpos[hip])
+            shins.append(data.xpos[ankle] - data.xpos[knee])
         foot_diff = data.xpos[toe] - data.xpos[ankle]
         foot_norms = np.linalg.norm(foot_diff, axis=1, keepdims=True)
         foot_fwd = np.stack([data.xmat[a].reshape(3, 3)[:, 0] for a in ankle], axis=0)
@@ -171,7 +202,16 @@ def _robot_landmarks(mj, model, config, traj, times):
                     clearance[idx, side] = 1000 * min(
                         mj.mj_geomDistance(model, data, floor, geom, 2.0, None) for geom in geoms
                     )
-    return tuple(np.asarray(x) for x in (wrist_vectors, forearms, torso_up, foot_vectors, clearance))
+    return (
+        np.asarray(wrist_vectors),
+        np.asarray(forearms),
+        np.asarray(torso_up),
+        np.asarray(foot_vectors),
+        clearance,
+        np.asarray(pelvis_yaws, dtype=np.float64),
+        np.asarray(thighs) if thighs else None,
+        np.asarray(shins) if shins else None,
+    )
 
 
 def compute_motion_fidelity(
@@ -209,10 +249,15 @@ def compute_motion_fidelity(
     if not len(times):
         return {"status": "unavailable", "reason": "No overlapping timestamps"}
     h = _resample(points, human.fps, times)
-    forearm = h[:, [20, 21]] - h[:, [18, 19]]
-    length = np.linalg.norm(forearm, axis=-1) + np.linalg.norm(h[:, [18, 19]] - h[:, [16, 17]], axis=-1)
+    h_yaw = _human_pelvis_yaw(h)
+    forearm_local = _rotate_z(h[:, [20, 21]] - h[:, [18, 19]], -h_yaw)
+    thigh_local = _rotate_z(h[:, [4, 5]] - h[:, [1, 2]], -h_yaw)
+    shin_local = _rotate_z(h[:, [7, 8]] - h[:, [4, 5]], -h_yaw)
+    h_knee_deg = _angle_deg(thigh_local, shin_local)
+    length = np.linalg.norm(forearm_local, axis=-1) + np.linalg.norm(h[:, [18, 19]] - h[:, [16, 17]], axis=-1)
     length = np.where(length > 1e-8, length, np.nan)
-    wrist = (h[:, [20, 21]] - h[:, 15, None]) / length[..., None]
+    wrist_local = _rotate_z((h[:, [20, 21]] - h[:, 15, None]) / length[..., None], -h_yaw)
+    torso_up_local = _rotate_z(h[:, 12] - h[:, 3], -h_yaw)
     pitch = _pitch_deg(h[:, [10, 11]] - h[:, [7, 8]])
     contact = None
     if human.foot_contact is not None and human.foot_contact.shape == (len(points), 2):
@@ -225,14 +270,35 @@ def compute_motion_fidelity(
     )
     result = {"status": "measured", "fps": optimized.fps, "sample_count": int(len(times))}
     for name, trajectory in stages:
-        r_wrist, r_forearm, r_torso, r_foot, clearance = _robot_landmarks(mj, model, config, trajectory, times)
+        (
+            r_wrist,
+            r_forearm,
+            r_torso,
+            r_foot,
+            clearance,
+            r_yaw,
+            r_thigh,
+            r_shin,
+        ) = _robot_landmarks(mj, model, config, trajectory, times)
         r_root_xy = _resample(trajectory.root_pos[:, :2], trajectory.fps, times)
         xy_range_ratio, xy_vel_corr = _locomotion_fidelity(h, r_root_xy, times, nominal_leg)
-        angles = _angle_deg(forearm, r_forearm)
-        wrist_error = np.linalg.norm(wrist - r_wrist, axis=-1)
+        angles = _angle_deg(forearm_local, _rotate_z(r_forearm, -r_yaw))
+        wrist_error = np.linalg.norm(wrist_local - _rotate_z(r_wrist, -r_yaw), axis=-1)
+        torso_err = _angle_deg(torso_up_local, _rotate_z(r_torso, -r_yaw))
+        thigh_err = (
+            _angle_deg(thigh_local, _rotate_z(r_thigh, -r_yaw)) if r_thigh is not None else None
+        )
+        shin_err = (
+            _angle_deg(shin_local, _rotate_z(r_shin, -r_yaw)) if r_shin is not None else None
+        )
+        knee_err = (
+            np.abs(_angle_deg(r_thigh, r_shin) - h_knee_deg)
+            if (r_thigh is not None and r_shin is not None)
+            else None
+        )
         pitch_delta = _pitch_deg(r_foot) - pitch
         stage = {
-            "torso_up_error_deg": _summary(_angle_deg(h[:, 12] - h[:, 3], r_torso), times),
+            "torso_up_error_deg": _summary(torso_err, times),
             "root_xy_range_ratio": xy_range_ratio,
             "root_xy_vel_corr": xy_vel_corr,
         }
@@ -240,7 +306,7 @@ def compute_motion_fidelity(
             offset = pitch_delta[:, side]
             if np.any(np.isfinite(offset)):
                 offset = offset - np.nanmedian(offset)
-            stage[label] = {
+            side_dict = {
                 "wrist_head_vector_error_arm_lengths": _summary(wrist_error[:, side], times),
                 "forearm_direction_error_deg": _summary(angles[:, side], times),
                 "foot_pitch_change_error_deg": _summary(np.abs(offset), times),
@@ -250,5 +316,10 @@ def compute_motion_fidelity(
                     if contact is not None else None
                 ),
             }
+            if thigh_err is not None and shin_err is not None and knee_err is not None:
+                side_dict["thigh_direction_error_deg"] = _summary(thigh_err[:, side], times)
+                side_dict["shin_direction_error_deg"] = _summary(shin_err[:, side], times)
+                side_dict["knee_angle_error_deg"] = _summary(knee_err[:, side], times)
+            stage[label] = side_dict
         result[name] = stage
     return result

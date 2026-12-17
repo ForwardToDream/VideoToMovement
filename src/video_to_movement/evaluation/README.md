@@ -12,4 +12,4 @@
 
 RL 关节限位按物理步统计，位置与速度含初始状态，加速度取相邻物理步速度差除以 `sim_dt`。平滑度仍按输出帧率计算。
 
-`compute_motion_fidelity` 在相同时间戳比较人体骨架、重定向、优化及物理执行轨迹，报告双侧腕向量、前臂方向、脚部俯仰、逐脚净空、躯干直立与腿长归一化水平位移指标（`root_xy_range_ratio`、`root_xy_vel_corr`）。
+`compute_motion_fidelity` 在相同时间戳、骨盆朝向对齐坐标系下比较人体骨架与机器人轨迹，报告双侧腕向量、前臂/大小腿方向、屈膝角、脚部俯仰、逐脚净空、躯干直立与腿长归一化水平位移（`root_xy_range_ratio`、`root_xy_vel_corr`）。
