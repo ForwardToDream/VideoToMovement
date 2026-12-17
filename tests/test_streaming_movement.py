@@ -404,3 +404,34 @@ def test_streaming_pipeline_matches_offline_outputs(tmp_path):
     assert loaded_pkl.dof_pos.shape == loaded_phys.dof_pos.shape
     assert loaded_csv.joint_pos.shape[0] >= loaded_ref.dof_pos.shape[0]
 
+
+def test_causal_retargeter_zero_runaway_and_no_filter_windup():
+    """Sustained walking + arm swing must stay velocity-bounded with no Huber filter lock-loss."""
+    ctrl_cfg = load_control_config(CONTROL_CFG, ROBOT_CFG)
+    rt = CausalKinodynamicRetargeter(
+        ROBOT_CFG, RETARGET_CFG, ctrl_cfg, CausalRetargetConfig(filter_preset="balanced")
+    )
+    dt = 1.0 / 30.0
+    xys = []
+    for i in range(90):  # 3.0 s of forward walking + vigorous arm raising
+        t = i * dt
+        raise_l = 0.5 * (1.0 - math.cos(2.0 * math.pi * 0.6 * t))
+        raise_r = 0.5 * (1.0 - math.cos(2.0 * math.pi * 0.6 * t + math.pi))
+        k = _make_standing_smpl24(left_arm_raise=raise_l, right_arm_raise=raise_r)
+        k[:, 0] += 0.45 * t  # steady 0.45 m/s forward walk along X
+        out = rt.step(k, t)
+        xys.append(out.qpos_xml[:2].copy())
+    xys_arr = np.asarray(xys)
+    vxy = np.linalg.norm(np.diff(xys_arr, axis=0) / dt, axis=1)
+    assert float(np.max(vxy)) <= rt.cfg.max_planar_speed_m_s * 1.25
+    assert float(np.linalg.norm(xys_arr[-1])) < 2.5
+    # Verify filter never loses lock on moving wrist
+    flt = ZeroLagAnisoHuberGate()
+    errs = []
+    for i in range(60):
+        k = _make_standing_smpl24(left_arm_raise=0.5 * (1.0 - math.cos(0.15 * i)))
+        k[:, 0] += 0.02 * i
+        kf = flt.filter(k, dt)
+        errs.append(float(np.linalg.norm(kf[20] - k[20])))
+    assert max(errs) < 0.12
+

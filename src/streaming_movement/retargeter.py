@@ -22,13 +22,22 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from video_to_movement.common import load_robot_config
+from video_to_movement.common import (
+    compute_self_collision_residuals,
+    load_robot_config,
+    resolve_self_collision_geom_pairs,
+)
 from video_to_movement.control import ControlConfig
 from video_to_movement.retargeting import load_retargeting_config
 
 from .filters import FilterPreset, build_streaming_filters
 from .live_buffer import SonicRefFrame, quat_norm_wxyz
 from .observability import CausalObservabilityTracker, SMPL24_LR_SWAP
+
+
+def _smoothstep(edge0: float, edge1: float, x: float) -> float:
+    t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 1e-6)))
+    return t * t * (3.0 - 2.0 * t)
 
 
 def _unit3(v: np.ndarray, fallback: Tuple[float, float, float] = (0.0, 0.0, 1.0)) -> np.ndarray:
@@ -182,6 +191,11 @@ class CausalKinodynamicRetargeter:
 
         groups = [str(j.get("group", "")) for j in self.robot_cfg.joints]
         self.joint_groups = groups
+        self.l_arm_idx = [i for i, g in enumerate(groups) if g == "left_arm"]
+        self.r_arm_idx = [i for i, g in enumerate(groups) if g == "right_arm"]
+        self.elbow_idx = [
+            idx[-1] for idx in (self.l_arm_idx, self.r_arm_idx) if idx
+        ]
         self.w_vel_vec = np.empty(self.nv, dtype=np.float64)
         self.w_acc_vec = np.empty(self.nv, dtype=np.float64)
         self.w_vel_vec[:6] = self.cfg.w_vel_root
@@ -210,8 +224,16 @@ class CausalKinodynamicRetargeter:
         self.q_stand_full[7 : 7 + self.n_dof] = self.q_stand_xml
 
         self._jp_buf = np.zeros((3, self.nv_full), dtype=np.float64)
+        self._jp2_buf = np.zeros((3, self.nv_full), dtype=np.float64)
         self._jr_buf = np.zeros((3, self.nv_full), dtype=np.float64)
         self._jcom_buf = np.zeros((3, self.nv_full), dtype=np.float64)
+        self._fromto_buf = np.zeros(6, dtype=np.float64)
+        self._omega_lipm = float(math.sqrt(9.81 / max(self.geom.nominal_pelvis_height_m, 0.30)))
+        self._self_coll_groups = (
+            resolve_self_collision_geom_pairs(self.model, self.geom.self_collision_body_pairs)
+            if (self.ucfg.w_self_coll > 0.0 and self.ucfg.self_collision_margin_m > 0.0)
+            else []
+        )
 
         self.reset()
 
@@ -613,11 +635,6 @@ class CausalKinodynamicRetargeter:
                 self._stance_anchor_xy[s] = (1.0 - blend) * self._stance_anchor_xy[s] + blend * cur_xy
 
         pel_xy_target = self._q_curr[:2] + pel_vel_xy * dt
-        dcm_off = self.cfg.dcm_gain_s * self._com_vel
-        dn = float(np.linalg.norm(dcm_off))
-        if dn > self.cfg.dcm_cap_m:
-            dcm_off = dcm_off * (self.cfg.dcm_cap_m / dn)
-
         n_iters = self.cfg.init_iters if is_first else self.cfg.n_iters
         uc = self.ucfg
         z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
@@ -626,7 +643,7 @@ class CausalKinodynamicRetargeter:
         dq_tmp_full = np.zeros(self.nv_full, dtype=np.float64)
         dq_last_full = np.zeros(self.nv_full, dtype=np.float64)
 
-        for _ in range(n_iters):
+        for it in range(n_iters):
             self.data.qpos[:] = q_work
             mj.mj_fwdPosition(self.model, self.data)
             mj.mj_comPos(self.model, self.data)
@@ -636,6 +653,8 @@ class CausalKinodynamicRetargeter:
                 e_prev_dq[:] = dq_tmp_full[: self.nv]
                 mj.mj_differentiatePos(self.model, dq_last_full, 1.0, self._q_prev2, self._q_prev)
                 e_prev2_dq[:] = e_prev_dq - self.cfg.acc_momentum_gamma * dq_last_full[: self.nv]
+                # Keep planar root XY strictly non-oscillatory (zero overshoot momentum)
+                e_prev2_dq[:2] = e_prev_dq[:2]
 
             rows_J = []
             rows_r = []
@@ -646,7 +665,7 @@ class CausalKinodynamicRetargeter:
                 rows_r.append(w_sqrt * np.atleast_1d(r))
                 rows_J.append(w_sqrt * np.atleast_2d(J))
 
-            # 1) Observability-weighted arm link directions
+            # 1) Well-conditioned position-scaled arm link direction residuals (matches U2)
             for b_sh, b_el, u_tgt, f_tgt, o_u, o_f in (
                 (self.b_lsh, self.b_lel, l_uarm_t, l_farm_t, o_l_uarm, o_l_farm),
                 (self.b_rsh, self.b_rel, r_uarm_t, r_farm_t, o_r_uarm, o_r_farm),
@@ -660,17 +679,16 @@ class CausalKinodynamicRetargeter:
                 J_el = self._jac_body_pos(b_el)
                 J_wr = self._jac_point(b_el, p_wr)
 
-                vu = p_el - p_sh
-                nu = max(float(np.linalg.norm(vu)), 1e-5)
-                u_cur = vu / nu
-                Ju = ((np.eye(3) - np.outer(u_cur, u_cur)) / nu) @ (J_el - J_sh)
-                _push(math.sqrt(uc.w_upper_dir * o_u), u_cur - u_tgt, Ju)
-
-                vf = p_wr - p_el
-                nf = max(float(np.linalg.norm(vf)), 1e-5)
-                f_cur = vf / nf
-                Jf = ((np.eye(3) - np.outer(f_cur, f_cur)) / nf) @ (J_wr - J_el)
-                _push(math.sqrt(uc.w_upper_dir * o_f), f_cur - f_tgt, Jf)
+                _push(
+                    math.sqrt(uc.w_upper_dir * o_u),
+                    (p_el - p_sh) - self.geom.upper_arm_length_m * u_tgt,
+                    J_el - J_sh,
+                )
+                _push(
+                    math.sqrt(uc.w_upper_dir * 1.15 * o_f),
+                    (p_wr - p_el) - self.geom.forearm_length_m * f_tgt,
+                    J_wr - J_el,
+                )
 
             # 2) Observability-weighted relative ankle targets
             p_pel = self.data.xpos[self.b_pelvis]
@@ -710,15 +728,20 @@ class CausalKinodynamicRetargeter:
             )
             _push(math.sqrt(uc.w_torso_yaw), (tx_cur - tx_tgt)[:2], (skew_tx @ J_tor_r)[:2])
 
-            # 4) Sole zero-penetration, stance flat, swing clearance, stance anchor, and unobserved home
+            # 4) Sole zero-penetration, stance flat, swing clearance, Huber stance anchor, unobserved home
             foot_centers_xy = []
+            foot_J_sc = []
+            foot_cw_xy = []
             for s, bid in enumerate((self.b_lfoot, self.b_rfoot)):
                 cs = c_l if s == 0 else c_r
                 R_f = self.data.xmat[bid].reshape(3, 3)
                 p_f = self.data.xpos[bid]
                 sc_w = p_f + R_f @ self.sole_center
+                J_sc = self._jac_point(bid, sc_w)
                 foot_centers_xy.append(sc_w[:2])
+                foot_J_sc.append(J_sc[:2])
                 cw = p_f[None, :] + (self.sole_corners @ R_f.T)
+                foot_cw_xy.append(cw[:, :2])
                 min_ci = int(np.argmin(cw[:, 2]))
 
                 for ci in range(len(self.sole_corners)):
@@ -736,12 +759,12 @@ class CausalKinodynamicRetargeter:
                     )
                     _push(math.sqrt(uc.w_stance_flat * cs), (fz_cur - z_axis)[:2], (skew_fz @ J_fr)[:2])
                     if self.cfg.use_stance_anchor and o_legs_pair[s] > 1e-3:
-                        J_sc = self._jac_point(bid, sc_w)
-                        _push(
-                            math.sqrt(self.cfg.w_anchor_slip * cs * o_legs_pair[s]),
-                            sc_w[:2] - self._stance_anchor_xy[s],
-                            J_sc[:2],
-                        )
+                        r_sl = sc_w[:2] - self._stance_anchor_xy[s]
+                        w_anc = self.cfg.w_anchor_slip * cs * o_legs_pair[s]
+                        if uc.slip_huber_delta_m > 0.0:
+                            rn = float(np.linalg.norm(r_sl))
+                            w_anc *= min(1.0, uc.slip_huber_delta_m / max(rn, 1e-6))
+                        _push(math.sqrt(w_anc), r_sl, J_sc[:2])
                 if cs < 0.85 and o_legs_pair[s] > 1e-3:
                     _push(
                         math.sqrt(uc.w_swing_z * (1.0 - cs) * o_legs_pair[s]),
@@ -772,48 +795,122 @@ class CausalKinodynamicRetargeter:
                     lat_sign = 1.0 if s == 0 else -1.0
                     lat_vec = np.array([-math.sin(pel_yaw), math.cos(pel_yaw)], dtype=np.float64)
                     home_xy = q_work[:2] + (lat_sign * self.cfg.nominal_stance_half_width_m) * lat_vec
-                    J_sc_h = self._jac_point(bid, sc_w)
-                    J_rel_h = J_sc_h[:2].copy()
+                    J_rel_h = J_sc[:2].copy()
                     J_rel_h[:, :2] -= np.eye(2)
                     _push(math.sqrt(self.cfg.w_unobs_foot_home * (unobs_s ** 2)), sc_w[:2] - home_xy, J_rel_h)
 
-            # 5) Causal Instantaneous DCM support hull balance
-            if self.cfg.use_dcm_balance:
+            # 5) Exact relative CoM-over-support balance (J_com - J_sup) with C1 smoothstep envelope
+            # and observed human-velocity DCM margin (eliminates unstable _com_vel self-feedback).
+            c_max = max(c_l, c_r)
+            if self.cfg.use_dcm_balance and c_max > 0.10:
                 mj.mj_jacSubtreeCom(self.model, self.data, self._jcom_buf, self.b_root)
                 J_com = self._jcom_buf[:2, : self.nv].copy()
                 com_xy = self.data.subtree_com[self.b_root, :2].copy()
-                xi_xy = com_xy + dcm_off
+
+                w_tot = c_l + c_r
+                p_sup_mean = (c_l * foot_centers_xy[0] + c_r * foot_centers_xy[1]) / w_tot
+                J_sup_mean = (c_l * foot_J_sc[0] + c_r * foot_J_sc[1]) / w_tot
+                J_rel_com = J_com - J_sup_mean
 
                 ch, sh = math.cos(pel_yaw), math.sin(pel_yaw)
-                R_h = np.array([[ch, sh], [-sh, ch]], dtype=np.float64)
-                active_pts = []
-                if c_l > 0.25:
-                    active_pts.append(foot_centers_xy[0])
-                if c_r > 0.25:
-                    active_pts.append(foot_centers_xy[1])
-                if not active_pts:
-                    active_pts = foot_centers_xy
-                pts_h = np.array([R_h @ p for p in active_pts])
-                xi_h = R_h @ xi_xy
-                lo_h = np.array(
-                    [float(pts_h[:, 0].min()) - uc.com_heel_margin_m, float(pts_h[:, 1].min()) - uc.com_lat_margin_m]
-                )
-                hi_h = np.array(
-                    [float(pts_h[:, 0].max()) + uc.com_toe_margin_m, float(pts_h[:, 1].max()) + uc.com_lat_margin_m]
-                )
-                err_h = xi_h - np.clip(xi_h, lo_h, hi_h)
-                if float(np.linalg.norm(err_h)) > 1e-5:
-                    _push(math.sqrt(self.cfg.w_dcm_hull), err_h, R_h @ J_com)
-                sup_c = (c_l * foot_centers_xy[0] + c_r * foot_centers_xy[1]) / max(c_l + c_r, 1e-4)
-                _push(math.sqrt(uc.w_com_soft), com_xy - sup_c, J_com)
+                R2 = np.array([[ch, -sh], [sh, ch]], dtype=np.float64)
+                c0_loc = (foot_cw_xy[0] - p_sup_mean[None, :]) @ R2
+                c1_loc = (foot_cw_xy[1] - p_sup_mean[None, :]) @ R2
+                lo0_f0 = float(c0_loc[:, 0].min()) + uc.com_heel_margin_m
+                hi0_f0 = float(c0_loc[:, 0].max()) - uc.com_toe_margin_m
+                lo1_f0 = float(c0_loc[:, 1].min()) + uc.com_lat_margin_m
+                hi1_f0 = float(c0_loc[:, 1].max()) - uc.com_lat_margin_m
+                lo0_f1 = float(c1_loc[:, 0].min()) + uc.com_heel_margin_m
+                hi0_f1 = float(c1_loc[:, 0].max()) - uc.com_toe_margin_m
+                lo1_f1 = float(c1_loc[:, 1].min()) + uc.com_lat_margin_m
+                hi1_f1 = float(c1_loc[:, 1].max()) - uc.com_lat_margin_m
 
-            # 6) Knee flexion + joint limits + continuous Bayesian MAP postural prior
+                c0p, c1p = c_l ** 4, c_r ** 4
+                a0 = c0p / max(c0p + c1p, 1e-12)
+                a1 = 1.0 - a0
+                beta = _smoothstep(uc.support_hull_beta_lo, uc.support_hull_beta_hi, min(c_l, c_r))
+                single_deg = 1.0 - beta
+                lo0 = (1.0 - beta) * (a0 * lo0_f0 + a1 * lo0_f1) + beta * min(lo0_f0, lo0_f1)
+                hi0 = (1.0 - beta) * (a0 * hi0_f0 + a1 * hi0_f1) + beta * max(hi0_f0, hi0_f1)
+                lo1 = (1.0 - beta) * (a0 * lo1_f0 + a1 * lo1_f1) + beta * min(lo1_f0, lo1_f1)
+                hi1 = (1.0 - beta) * (a0 * hi1_f0 + a1 * hi1_f1) + beta * max(hi1_f0, hi1_f1)
+                if lo0 > hi0:
+                    lo0 = hi0 = 0.5 * (lo0 + hi0)
+                if lo1 > hi1:
+                    lo1 = hi1 = 0.5 * (lo1 + hi1)
+
+                v_spd = float(np.linalg.norm(pel_vel_xy))
+                if uc.dcm_cap_m > 0.0 and single_deg > 0.15 and v_spd > 1e-3:
+                    s_d = single_deg / self._omega_lipm
+                    dl_x = float(pel_vel_xy[0]) * s_d
+                    dl_y = float(pel_vel_xy[1]) * s_d
+                    dn = math.hypot(dl_x, dl_y)
+                    if dn > uc.dcm_cap_m:
+                        dl_x *= uc.dcm_cap_m / dn
+                        dl_y *= uc.dcm_cap_m / dn
+                    d0 = ch * dl_x + sh * dl_y
+                    d1 = -sh * dl_x + ch * dl_y
+                    cr, pr = float(uc.dcm_catch_ratio), float(uc.dcm_push_ratio)
+                    lo0 += min(0.0, -cr * d0) + min(0.0, pr * d0)
+                    hi0 += max(0.0, -cr * d0) + max(0.0, pr * d0)
+                    lo1 += min(0.0, -cr * d1) + min(0.0, pr * d1)
+                    hi1 += max(0.0, -cr * d1) + max(0.0, pr * d1)
+
+                dx_c = float(com_xy[0] - p_sup_mean[0])
+                dy_c = float(com_xy[1] - p_sup_mean[1])
+                cl0 = ch * dx_c + sh * dy_c
+                cl1 = -sh * dx_c + ch * dy_c
+                e0 = cl0 - min(max(cl0, lo0), hi0)
+                e1 = cl1 - min(max(cl1, lo1), hi1)
+                if math.hypot(e0, e1) > 1e-4:
+                    _push(
+                        math.sqrt(self.cfg.w_dcm_hull * c_max),
+                        np.array([ch * e0 - sh * e1, sh * e0 + ch * e1], dtype=np.float64),
+                        J_rel_com,
+                    )
+                _push(
+                    math.sqrt(uc.w_com_soft * c_max),
+                    np.array(
+                        [
+                            dx_c - uc.com_forward_bias_m * ch,
+                            dy_c - uc.com_forward_bias_m * sh,
+                        ],
+                        dtype=np.float64,
+                    ),
+                    J_rel_com,
+                )
+
+            # 5b) Geometry-native MuJoCo self-collision barrier
+            if self._self_coll_groups and (not is_first or it >= 2):
+                for j_sc_row, r_sc_val in compute_self_collision_residuals(
+                    self.model,
+                    self.data,
+                    self._self_coll_groups,
+                    uc.self_collision_margin_m,
+                    self.nv,
+                    self._jp_buf,
+                    self._jp2_buf,
+                    self._fromto_buf,
+                ):
+                    d_cur = r_sc_val + uc.self_collision_margin_m
+                    w_sc = uc.w_self_coll * (
+                        1.0 + 4.0 * max(0.0, -d_cur / max(uc.self_collision_margin_m, 1e-3))
+                    )
+                    _push(math.sqrt(w_sc), np.array([r_sc_val]), j_sc_row[None, :])
+
+            # 6) Knee/elbow singularity guards + joint limits + continuous Bayesian MAP postural prior
             q_j = q_work[7 : 7 + self.n_dof]
             for ki in self.knee_idx:
                 if q_j[ki] < uc.min_knee_flex_rad:
                     jk = np.zeros((1, self.nv), dtype=np.float64)
                     jk[0, 6 + ki] = 1.0
                     _push(math.sqrt(uc.w_knee_flex), np.array([q_j[ki] - uc.min_knee_flex_rad]), jk)
+            for ei in self.elbow_idx:
+                # Keep elbow slightly bent (<= -0.10 rad) to prevent straight-arm singularity lock
+                if self.pos_lo[ei] < -0.10 and q_j[ei] > -0.10:
+                    je = np.zeros((1, self.nv), dtype=np.float64)
+                    je[0, 6 + ei] = 1.0
+                    _push(math.sqrt(uc.w_knee_flex * 0.4), np.array([q_j[ei] + 0.10]), je)
             viol = np.maximum(0.0, q_j - self.pos_hi) + np.minimum(0.0, q_j - self.pos_lo)
             if np.any(viol != 0.0):
                 nz = np.flatnonzero(viol)
@@ -866,10 +963,75 @@ class CausalKinodynamicRetargeter:
             mj.mj_integratePos(self.model, q_work, dq_full, 1.0)
             q_work[7 : 7 + self.n_dof] = np.clip(q_work[7 : 7 + self.n_dof], self.pos_lo, self.pos_hi)
 
+        # Escape flipped-shoulder local minima: if an observable arm has large residual, test a
+        # quick neutral-branch restart on that arm's DoFs only and keep strictly lower error.
+        self.data.qpos[:] = q_work
+        mj.mj_fwdPosition(self.model, self.data)
+        for arm_idxs, b_sh, b_el, u_tgt, f_tgt, o_arm in (
+            (self.l_arm_idx, self.b_lsh, self.b_lel, l_uarm_t, l_farm_t, min(o_l_uarm, o_l_farm)),
+            (self.r_arm_idx, self.b_rsh, self.b_rel, r_uarm_t, r_farm_t, min(o_r_uarm, o_r_farm)),
+        ):
+            if not arm_idxs or o_arm < 0.5:
+                continue
+            p_sh = self.data.xpos[b_sh]
+            p_el = self.data.xpos[b_el]
+            p_wr = p_el + self.data.xmat[b_el].reshape(3, 3) @ self.wrist_local
+            err_cur = float(
+                np.linalg.norm((p_el - p_sh) - self.geom.upper_arm_length_m * u_tgt)
+                + np.linalg.norm((p_wr - p_el) - self.geom.forearm_length_m * f_tgt)
+            )
+            if err_cur <= 0.14:
+                continue
+            q_try = q_work.copy()
+            q_try[[7 + i for i in arm_idxs]] = self.q_stand_xml[arm_idxs]
+            cols = [6 + i for i in arm_idxs]
+            for _ in range(5):
+                self.data.qpos[:] = q_try
+                mj.mj_fwdPosition(self.model, self.data)
+                p_sh = self.data.xpos[b_sh]
+                p_el = self.data.xpos[b_el]
+                p_wr = p_el + self.data.xmat[b_el].reshape(3, 3) @ self.wrist_local
+                J_sh = self._jac_body_pos(b_sh)[:, cols]
+                J_el = self._jac_body_pos(b_el)[:, cols]
+                J_wr = self._jac_point(b_el, p_wr)[:, cols]
+                Ja = np.vstack([J_el - J_sh, 1.15 * (J_wr - J_el)])
+                ra = np.concatenate([
+                    (p_el - p_sh) - self.geom.upper_arm_length_m * u_tgt,
+                    1.15 * ((p_wr - p_el) - self.geom.forearm_length_m * f_tgt),
+                ])
+                Ha = Ja.T @ Ja + 0.02 * np.eye(len(cols))
+                ga = Ja.T @ ra + 0.002 * (q_try[[7 + i for i in arm_idxs]] - self.q_stand_xml[arm_idxs])
+                da = np.linalg.solve(Ha, -ga)
+                dn_a = float(np.linalg.norm(da))
+                if dn_a > 0.6:
+                    da *= 0.6 / dn_a
+                for loc_i, j_i in enumerate(arm_idxs):
+                    q_try[7 + j_i] = float(np.clip(q_try[7 + j_i] + da[loc_i], self.pos_lo[j_i], self.pos_hi[j_i]))
+            self.data.qpos[:] = q_try
+            mj.mj_fwdPosition(self.model, self.data)
+            p_sh = self.data.xpos[b_sh]
+            p_el = self.data.xpos[b_el]
+            p_wr = p_el + self.data.xmat[b_el].reshape(3, 3) @ self.wrist_local
+            err_try = float(
+                np.linalg.norm((p_el - p_sh) - self.geom.upper_arm_length_m * u_tgt)
+                + np.linalg.norm((p_wr - p_el) - self.geom.forearm_length_m * f_tgt)
+            )
+            if err_try + 0.03 < err_cur:
+                for j_i in arm_idxs:
+                    q_work[7 + j_i] = q_try[7 + j_i]
+            self.data.qpos[:] = q_work
+            mj.mj_fwdPosition(self.model, self.data)
+
         if self.cfg.use_slew_clamp and not is_first:
             max_dq = self.vel_max * self.cfg.max_joint_vel_scale * dt
             dq_j = np.clip(q_work[7 : 7 + self.n_dof] - self._q_curr[7 : 7 + self.n_dof], -max_dq, max_dq)
             q_work[7 : 7 + self.n_dof] = np.clip(self._q_curr[7 : 7 + self.n_dof] + dq_j, self.pos_lo, self.pos_hi)
+            # Hard planar root speed ceiling prevents runaway drift under monocular noise
+            dxy = q_work[:2] - self._q_curr[:2]
+            dxy_n = float(np.linalg.norm(dxy))
+            max_dxy = self.cfg.max_planar_speed_m_s * dt
+            if dxy_n > max_dxy:
+                q_work[:2] = self._q_curr[:2] + dxy * (max_dxy / dxy_n)
 
         self._enforce_floor_lift(q_work)
         mj.mj_comPos(self.model, self.data)

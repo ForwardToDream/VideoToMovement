@@ -137,12 +137,13 @@ class AnisotropicCoherenceOneEuro:
             self._coh_ema = np.zeros(n_j, dtype=np.float64)
             return z.copy()
 
+        coh_pos_prev = np.maximum(0.0, self._coh_ema)
         innov = z - self._x_prev
-        max_step = self.max_step_vel_m_s * dt
+        max_step = (self.max_step_vel_m_s * (1.0 + 1.8 * coh_pos_prev[:, None])) * dt
         inorm = np.linalg.norm(innov, axis=1, keepdims=True)
         scale_h = np.where(
             inorm > 1e-6,
-            (max_step * np.tanh(inorm / max(max_step, 1e-4))) / np.maximum(inorm, 1e-6),
+            (max_step * np.tanh(inorm / np.maximum(max_step, 1e-4))) / np.maximum(inorm, 1e-6),
             1.0,
         )
         z_clean = self._x_prev + innov * scale_h
@@ -166,8 +167,13 @@ class AnisotropicCoherenceOneEuro:
         dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
 
         obs_gate = 0.35 + 0.65 * obs[:, None]
-        min_c = self.min_cutoff[None, :] * obs_gate * (1.0 - (1.0 - self.tremor_cutoff_scale) * coh_neg[:, None])
-        eff_beta = self.beta[None, :] * obs_gate * (0.20 + 0.80 * coh_pos[:, None])
+        # Open depth-axis bandwidth smoothly on coherent motion to prevent anisotropic 3D bone lag
+        depth_open = (1.0 - coh_pos[:, None]) * self.min_cutoff[0] + coh_pos[:, None] * self.min_cutoff[1]
+        base_min_c = np.column_stack([depth_open[:, 0], np.full(n_j, self.min_cutoff[1]), np.full(n_j, self.min_cutoff[2])])
+        depth_beta = (1.0 - coh_pos[:, None]) * self.beta[0] + coh_pos[:, None] * self.beta[1]
+        base_beta = np.column_stack([depth_beta[:, 0], np.full(n_j, self.beta[1]), np.full(n_j, self.beta[2])])
+        min_c = base_min_c * obs_gate * (1.0 - (1.0 - self.tremor_cutoff_scale) * coh_neg[:, None])
+        eff_beta = base_beta * obs_gate * (0.20 + 0.80 * coh_pos[:, None])
         a = _lpf_alpha(min_c + eff_beta * np.abs(dx_hat), dt)
 
         x_hat = a * z_clean + (1.0 - a) * self._x_prev
@@ -194,35 +200,58 @@ class ZeroLagAnisoHuberGate:
         self.depth_cutoff_hz = float(depth_cutoff_hz)
         self.img_cutoff_hz = float(img_cutoff_hz)
         self._x_prev: np.ndarray | None = None
+        self._dz_prev: np.ndarray | None = None
+        self._coh_ema: np.ndarray | None = None
 
     def reset(self) -> None:
         self._x_prev = None
+        self._dz_prev = None
+        self._coh_ema = None
 
     def filter(self, kpts: np.ndarray, dt: float, conf: np.ndarray | None = None) -> np.ndarray:
         z = np.asarray(kpts, dtype=np.float64)
         dt = float(np.clip(dt, 0.005, 0.18))
+        n_j = z.shape[0]
         obs = (
-            np.ones(z.shape[0], dtype=np.float64)
+            np.ones(n_j, dtype=np.float64)
             if conf is None
             else np.clip(np.asarray(conf, dtype=np.float64), 0.05, 1.0)
         )
         if self._x_prev is None:
             self._x_prev = z.copy()
+            self._dz_prev = np.zeros_like(z)
+            self._coh_ema = np.zeros(n_j, dtype=np.float64)
             return z.copy()
 
+        coh_pos_prev = np.maximum(0.0, self._coh_ema)
         innov = z - self._x_prev
-        max_step = self.max_step_vel_m_s * dt
+        max_step = (self.max_step_vel_m_s * (1.0 + 1.8 * coh_pos_prev[:, None])) * dt
         inorm = np.linalg.norm(innov, axis=1, keepdims=True)
         scale_h = np.where(
             inorm > 1e-6,
-            (max_step * np.tanh(inorm / max(max_step, 1e-4))) / np.maximum(inorm, 1e-6),
+            (max_step * np.tanh(inorm / np.maximum(max_step, 1e-4))) / np.maximum(inorm, 1e-6),
             1.0,
         )
         z_clean = self._x_prev + innov * scale_h
 
-        a_depth = float(_lpf_alpha(self.depth_cutoff_hz, dt))
+        dz = z_clean - self._x_prev
+        n_cur = np.linalg.norm(dz, axis=1)
+        n_prv = np.linalg.norm(self._dz_prev, axis=1)
+        raw_cos = np.where(
+            (n_cur > 0.003) & (n_prv > 0.003),
+            np.sum(dz * self._dz_prev, axis=1) / np.maximum(n_cur * n_prv, 1e-6),
+            0.0,
+        )
+        self._coh_ema = 0.50 * self._coh_ema + 0.50 * np.clip(raw_cos, -1.0, 1.0)
+        self._dz_prev = dz
+        coh_pos = np.maximum(0.0, self._coh_ema)
+
+        # Keep depth damping strict on alternating jitter (coh_pos == 0), open smoothly to img_cutoff
+        # on coherent real motion so 3D bone directions suffer zero anisotropic phase distortion.
+        depth_hz = self.depth_cutoff_hz + coh_pos * (self.img_cutoff_hz - self.depth_cutoff_hz)
+        a_depth = _lpf_alpha(depth_hz, dt)
         a_img = float(_lpf_alpha(self.img_cutoff_hz, dt))
-        a_vec = np.array([a_depth, a_img, a_img], dtype=np.float64)[None, :] * (0.35 + 0.65 * obs[:, None])
+        a_vec = np.column_stack([a_depth, np.full(n_j, a_img), np.full(n_j, a_img)]) * (0.35 + 0.65 * obs[:, None])
         x_hat = a_vec * z_clean + (1.0 - a_vec) * self._x_prev
         self._x_prev = x_hat
         return x_hat.copy()
@@ -331,7 +360,11 @@ class JointCriticallyDampedFilter:
             aj = (wj * wj) * (j_t - self._j) - (2.0 * wj) * self._vj
             aj = np.clip(aj, -self.acc_max, self.acc_max)
             self._vj = np.clip(self._vj + aj * h, -self.vel_max, self.vel_max)
-            self._j = np.clip(self._j + self._vj * h, self.pos_lo, self.pos_hi)
+            j_next = self._j + self._vj * h
+            hit_lo = j_next <= self.pos_lo
+            hit_hi = j_next >= self.pos_hi
+            self._j = np.clip(j_next, self.pos_lo, self.pos_hi)
+            self._vj = np.where((hit_lo & (self._vj < 0.0)) | (hit_hi & (self._vj > 0.0)), 0.0, self._vj)
 
         return self._p.copy(), self._qrot.copy(), self._j.copy(), self._vj.copy()
 
@@ -429,7 +462,7 @@ def build_streaming_filters(
             ZeroLagAnisoHuberGate(),
             AdaptiveJointCriticallyDampedFilter(
                 joint_groups, pos_lo, pos_hi, vel_max, acc_max,
-                omega_arm_range=(24.0, 65.0), omega_leg_range=(20.0, 50.0),
+                omega_arm_range=(24.0, 44.0), omega_leg_range=(20.0, 40.0),
                 omega_root_pos=32.0, omega_root_rot=30.0,
             ),
         )
