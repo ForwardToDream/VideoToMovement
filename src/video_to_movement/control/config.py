@@ -73,7 +73,9 @@ class ExecutionQualityThresholds:
     max_upper_body_rmse_rad: float = 0.40
     max_rms_jerk_rad_s3: float = 350.0
     max_acc_power_above_6hz_ratio: float = 0.30
-    max_foot_slip_per_step_m: float = 0.025
+    max_foot_slip_per_step_m: float = 0.002
+    max_touchdown_slip_p95_m: float = 0.005
+    max_contact_chatter_per_min: float = 30.0
     max_torque_saturation_rate: float = 0.05
     max_self_collision_mm: float = 2.0
     max_joint_limit_violation_rate: float = 0.0
@@ -81,8 +83,12 @@ class ExecutionQualityThresholds:
     max_acc_limit_violation_rate: float = 0.01
     max_root_pos_err_m: float = 0.50
     max_root_ori_err_deg: float = 25.0
-    max_forearm_direction_err_deg: float = 25.0
-    max_torso_up_err_deg: float = 15.0
+    max_forearm_direction_err_deg: float = 20.0
+    max_torso_up_err_deg: float = 18.0
+    max_human_xy_rmse_m: float = 0.30
+    min_root_xy_range_ratio: float = 0.75
+    max_root_xy_range_ratio: float = 1.25
+    min_root_xy_vel_corr: float = 0.45
 
 
 @dataclass(frozen=True)
@@ -167,7 +173,9 @@ def load_control_config(
         max_upper_body_rmse_rad=float(eq.get("max_upper_body_rmse_rad", 0.40)),
         max_rms_jerk_rad_s3=float(eq.get("max_rms_jerk_rad_s3", 350.0)),
         max_acc_power_above_6hz_ratio=float(eq.get("max_acc_power_above_6hz_ratio", 0.30)),
-        max_foot_slip_per_step_m=float(eq.get("max_foot_slip_per_step_m", 0.025)),
+        max_foot_slip_per_step_m=float(eq.get("max_foot_slip_per_step_m", 0.002)),
+        max_touchdown_slip_p95_m=float(eq.get("max_touchdown_slip_p95_m", 0.005)),
+        max_contact_chatter_per_min=float(eq.get("max_contact_chatter_per_min", 30.0)),
         max_torque_saturation_rate=float(eq.get("max_torque_saturation_rate", 0.05)),
         max_self_collision_mm=float(eq.get("max_self_collision_mm", 2.0)),
         max_joint_limit_violation_rate=float(eq.get("max_joint_limit_violation_rate", 0.0)),
@@ -175,8 +183,12 @@ def load_control_config(
         max_acc_limit_violation_rate=float(eq.get("max_acc_limit_violation_rate", 0.01)),
         max_root_pos_err_m=float(eq.get("max_root_pos_err_m", 0.50)),
         max_root_ori_err_deg=float(eq.get("max_root_ori_err_deg", 25.0)),
-        max_forearm_direction_err_deg=float(eq.get("max_forearm_direction_err_deg", 25.0)),
-        max_torso_up_err_deg=float(eq.get("max_torso_up_err_deg", 15.0)),
+        max_forearm_direction_err_deg=float(eq.get("max_forearm_direction_err_deg", 20.0)),
+        max_torso_up_err_deg=float(eq.get("max_torso_up_err_deg", 18.0)),
+        max_human_xy_rmse_m=float(eq.get("max_human_xy_rmse_m", 0.30)),
+        min_root_xy_range_ratio=float(eq.get("min_root_xy_range_ratio", 0.75)),
+        max_root_xy_range_ratio=float(eq.get("max_root_xy_range_ratio", 1.25)),
+        min_root_xy_vel_corr=float(eq.get("min_root_xy_vel_corr", 0.45)),
     )
 
     sonic_raw = rl.get("sonic") or {}

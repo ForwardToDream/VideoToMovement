@@ -402,3 +402,87 @@ def test_motion_fidelity_lower_limb_and_heading_alignment():
     assert fid_rot["left"]["thigh_direction_error_deg"]["mean"] == pytest.approx(
         fid0["left"]["thigh_direction_error_deg"]["mean"], abs=1e-4
     )
+    assert fid0["human_xy_rmse_m"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_strict_execution_quality_gates_and_conjunctive_batch_audit():
+    """Verify chatter/touchdown/human-XY gates trigger and 1 bad clip fails the entire batch."""
+    from video_to_movement.control.config import ExecutionQualityThresholds
+    from video_to_movement.evaluation import (
+        audit_batch_quality,
+        evaluate_execution_quality_gates,
+        format_batch_quality_audit,
+    )
+
+    th = ExecutionQualityThresholds()
+    clean_rl = {
+        "dof_tracking_rmse_rad": 0.12,
+        "upper_body_dof_rmse_rad": 0.10,
+        "rms_jerk_rad_s3": 200.0,
+        "acc_power_above_6hz_ratio": 0.08,
+        "mean_foot_slip_per_step_m": 0.0005,
+        "touchdown_slip_p95_m": 0.002,
+        "contact_chatter_per_min": 12.0,
+        "torque_saturation_rate": 0.0,
+        "joint_limit_violation_rate": 0.0,
+        "vel_limit_violation_rate": 0.0,
+        "acc_limit_violation_rate": 0.0,
+        "root_pos_err_m": 0.10,
+        "root_ori_err_deg": 5.0,
+    }
+    clean_fid = {
+        "left": {"forearm_direction_error_deg": {"mean": 9.0}},
+        "right": {"forearm_direction_error_deg": {"mean": 11.0}},
+        "torso_up_error_deg": {"mean": 6.0},
+        "human_xy_rmse_m": 0.12,
+        "root_xy_range_ratio": 0.95,
+        "root_xy_vel_corr": 0.72,
+    }
+    res_ok = evaluate_execution_quality_gates(
+        rl_metrics=clean_rl,
+        human_fidelity=clean_fid,
+        worst_self_collision_mm=0.0,
+        fell=False,
+        thresholds=th,
+    )
+    assert res_ok["passed"] is True
+    assert res_ok["status"] == "passed"
+    assert res_ok["violations"] == []
+
+    # Single bad metric on one clip: high chatter + poor human XY tracking
+    bad_rl = {**clean_rl, "contact_chatter_per_min": 85.0, "touchdown_slip_p95_m": 0.009}
+    bad_fid = {**clean_fid, "human_xy_rmse_m": 0.48, "root_xy_range_ratio": 0.52, "root_xy_vel_corr": 0.18}
+    res_bad = evaluate_execution_quality_gates(
+        rl_metrics=bad_rl,
+        human_fidelity=bad_fid,
+        worst_self_collision_mm=0.0,
+        fell=False,
+        thresholds=th,
+    )
+    assert res_bad["passed"] is False
+    assert res_bad["status"] == "degraded"
+    assert set(res_bad["violations"]) == {
+        "contact_chatter_per_min",
+        "touchdown_slip_p95_m",
+        "human_xy_rmse_m",
+        "root_xy_range_ratio",
+        "root_xy_vel_corr",
+    }
+
+    # Conjunctive batch audit: 1 failing clip out of 2 MUST fail the entire batch
+    audit = audit_batch_quality(
+        [
+            {"clip": "good_dance", **res_ok},
+            {"clip": "bad_dance", **res_bad},
+        ]
+    )
+    assert audit["overall_passed"] is False
+    assert audit["pass_rate"] == "1/2"
+    assert len(audit["failed_clips"]) == 1
+    assert audit["failed_clips"][0]["clip"] == "bad_dance"
+    assert audit["worst_by_metric"]["contact_chatter_per_min"]["clip"] == "bad_dance"
+    assert audit["worst_by_metric"]["root_xy_vel_corr"]["clip"] == "bad_dance"
+    report_txt = format_batch_quality_audit(audit)
+    assert "FAIL (1/2" in report_txt
+    assert "bad_dance" in report_txt
+    assert "contact_chatter_per_min=85" in report_txt

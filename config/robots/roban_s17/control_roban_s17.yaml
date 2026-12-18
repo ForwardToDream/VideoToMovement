@@ -99,13 +99,15 @@ control:
       csv_export:
         enabled: true
         delimiter: ","
-    # Formal physical execution quality gates (fall is hard accident failure; others mark degraded)
+    # Formal physical execution quality gates (fall is hard accident failure; ANY violation marks degraded)
     execution_quality:
       max_dof_tracking_rmse_rad: 0.35
       max_upper_body_rmse_rad: 0.40
       max_rms_jerk_rad_s3: 2500.0
       max_acc_power_above_6hz_ratio: 0.35
-      max_foot_slip_per_step_m: 0.025
+      max_foot_slip_per_step_m: 0.002
+      max_touchdown_slip_p95_m: 0.005
+      max_contact_chatter_per_min: 30.0
       max_torque_saturation_rate: 0.05
       max_self_collision_mm: 2.0
       max_joint_limit_violation_rate: 0.005
@@ -113,8 +115,12 @@ control:
       max_acc_limit_violation_rate: 0.08
       max_root_pos_err_m: 0.80
       max_root_ori_err_deg: 25.0
-      max_forearm_direction_err_deg: 25.0
+      max_forearm_direction_err_deg: 20.0
       max_torso_up_err_deg: 18.0
+      max_human_xy_rmse_m: 0.30
+      min_root_xy_range_ratio: 0.75
+      max_root_xy_range_ratio: 1.25
+      min_root_xy_vel_corr: 0.45
     fall_termination:
       min_base_height_m: 0.38
       max_roll_pitch_rad: 1.2566  # 72 deg (matches OpenLET SONIC dynamic dance tolerance)

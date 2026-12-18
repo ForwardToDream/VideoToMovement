@@ -57,32 +57,42 @@ def _locomotion_fidelity(
     robot_root_xy: np.ndarray,
     times: np.ndarray,
     nominal_leg_length_m: float,
-) -> tuple[float | None, float | None]:
-    """Compute leg-scaled horizontal range ratio and low-frequency velocity correlation."""
+) -> tuple[float | None, float | None, float | None]:
+    """Compute leg-scaled horizontal range ratio, low-freq velocity correlation, and human-XY RMSE."""
     m = len(times)
     if m < 5:
-        return None, None
+        return None, None, None
     h_xy = np.asarray(human_pts[:, 0, :2], dtype=np.float64)
     r_xy = np.asarray(robot_root_xy, dtype=np.float64)
     finite = np.all(np.isfinite(h_xy), axis=1) & np.all(np.isfinite(r_xy), axis=1)
     if int(np.sum(finite)) < 5:
-        return None, None
+        return None, None, None
 
     h_leg = float(np.nanmedian(human_pts[:, 0, 2] - 0.5 * (human_pts[:, 7, 2] + human_pts[:, 8, 2])))
     leg_scale = float(np.clip(nominal_leg_length_m / max(h_leg, 0.35), 0.55, 1.15))
 
     dt = float(np.median(np.diff(times)))
     if dt <= 1e-6:
-        return None, None
+        return None, None, None
     # Reject isolated single-frame monocular explosion spikes via MAD speed filter
     h_raw_spd = np.linalg.norm(np.gradient(h_xy, dt, axis=0), axis=1)
     spd_med = float(np.nanmedian(h_raw_spd[finite]))
     spd_mad = float(np.nanmedian(np.abs(h_raw_spd[finite] - spd_med)))
-    valid = finite & (h_raw_spd <= spd_med + 5.0 * max(spd_mad, 0.25) + 1.5)
+    jump_cap = max(2.5, spd_med + 5.0 * max(spd_mad, 0.25) + 1.5)
+    valid = finite & (h_raw_spd <= jump_cap)
     if int(np.sum(valid)) < 5:
         valid = finite
 
-    h_v = h_xy[valid] * leg_scale
+    # Reconstruct jump-clamped leg-scaled human XY path for origin-aligned position RMSE
+    h_scaled = h_xy * leg_scale
+    dh = np.diff(h_scaled, axis=0)
+    dh_spd = np.linalg.norm(dh, axis=1) / dt
+    dh_scale = np.where(dh_spd > jump_cap, jump_cap / np.maximum(dh_spd, 1e-6), 1.0)
+    h_clean = np.vstack([np.zeros((1, 2), dtype=np.float64), np.cumsum(dh * dh_scale[:, None], axis=0)])
+    r_rel = r_xy - r_xy[0]
+    human_xy_rmse_m = float(np.sqrt(np.mean(np.sum((r_rel[valid] - h_clean[valid]) ** 2, axis=1))))
+
+    h_v = h_scaled[valid]
     r_v = r_xy[valid]
     h_span = float(
         np.hypot(
@@ -91,7 +101,7 @@ def _locomotion_fidelity(
         )
     )
     if h_span < 0.20:
-        return None, None
+        return None, None, human_xy_rmse_m
     r_span = float(
         np.hypot(
             np.percentile(r_v[:, 0], 98.0) - np.percentile(r_v[:, 0], 2.0),
@@ -101,14 +111,14 @@ def _locomotion_fidelity(
     range_ratio = float(r_span / h_span)
 
     sigma = max(1.0, 0.15 / dt)
-    vh = np.gradient(gaussian_filter1d(h_xy * leg_scale, sigma=sigma, axis=0, mode="nearest"), dt, axis=0)[valid]
+    vh = np.gradient(gaussian_filter1d(h_clean, sigma=sigma, axis=0, mode="nearest"), dt, axis=0)[valid]
     vr = np.gradient(gaussian_filter1d(r_xy, sigma=sigma, axis=0, mode="nearest"), dt, axis=0)[valid]
     vh_rms = float(np.sqrt(np.mean(np.sum(vh * vh, axis=1))))
     if vh_rms < 0.05:
-        return range_ratio, None
+        return range_ratio, None, human_xy_rmse_m
     denom = float(np.linalg.norm(vh) * np.linalg.norm(vr))
     vel_corr = float(np.sum(vh * vr) / denom) if denom > 1e-8 else 0.0
-    return range_ratio, vel_corr
+    return range_ratio, vel_corr, human_xy_rmse_m
 
 
 def _rotate_z(vecs: np.ndarray, yaw: np.ndarray) -> np.ndarray:
@@ -281,7 +291,9 @@ def compute_motion_fidelity(
             r_shin,
         ) = _robot_landmarks(mj, model, config, trajectory, times)
         r_root_xy = _resample(trajectory.root_pos[:, :2], trajectory.fps, times)
-        xy_range_ratio, xy_vel_corr = _locomotion_fidelity(h, r_root_xy, times, nominal_leg)
+        xy_range_ratio, xy_vel_corr, human_xy_rmse_m = _locomotion_fidelity(
+            h, r_root_xy, times, nominal_leg
+        )
         angles = _angle_deg(forearm_local, _rotate_z(r_forearm, -r_yaw))
         wrist_error = np.linalg.norm(wrist_local - _rotate_z(r_wrist, -r_yaw), axis=-1)
         torso_err = _angle_deg(torso_up_local, _rotate_z(r_torso, -r_yaw))
@@ -301,6 +313,7 @@ def compute_motion_fidelity(
             "torso_up_error_deg": _summary(torso_err, times),
             "root_xy_range_ratio": xy_range_ratio,
             "root_xy_vel_corr": xy_vel_corr,
+            "human_xy_rmse_m": human_xy_rmse_m,
         }
         for side, label in enumerate(("left", "right")):
             offset = pitch_delta[:, side]

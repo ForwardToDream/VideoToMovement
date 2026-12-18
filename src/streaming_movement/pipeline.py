@@ -58,6 +58,7 @@ from video_to_movement.evaluation import (
     compute_rl_execution_metrics,
     compute_trajectory_metrics,
     compute_vision_metrics,
+    evaluate_execution_quality_gates,
     save_evaluation_report,
 )
 from video_to_movement.simulation import render_four_panel_comparison, run_kinematic_playback
@@ -317,46 +318,20 @@ def _build_execution_verdict(
     root_xy_vel_corr = (
         human_rl_fid.get("root_xy_vel_corr") if isinstance(human_rl_fid, dict) else None
     )
+    human_xy_rmse_m = (
+        human_rl_fid.get("human_xy_rmse_m") if isinstance(human_rl_fid, dict) else None
+    )
 
     eq = ctrl_cfg.rl_tracker.execution_quality
-    quality_violations: list[str] = []
-    if dof_rmse is not None and float(dof_rmse) > eq.max_dof_tracking_rmse_rad:
-        quality_violations.append("dof_tracking_rmse_rad")
-    if upper_rmse is not None and float(upper_rmse) > eq.max_upper_body_rmse_rad:
-        quality_violations.append("upper_body_dof_rmse_rad")
-    if rms_jerk is not None and float(rms_jerk) > eq.max_rms_jerk_rad_s3:
-        quality_violations.append("rms_jerk_rad_s3")
-    if acc_gt6 is not None and float(acc_gt6) > eq.max_acc_power_above_6hz_ratio:
-        quality_violations.append("acc_power_above_6hz_ratio")
-    if slip_val is not None and float(slip_val) > eq.max_foot_slip_per_step_m:
-        quality_violations.append("mean_foot_slip_per_step_m")
-    if float(rl_metrics["torque_saturation_rate"]) > eq.max_torque_saturation_rate:
-        quality_violations.append("torque_saturation_rate")
-    if worst_self_collision_mm > eq.max_self_collision_mm:
-        quality_violations.append("worst_self_collision_mm")
-    if pos_viol is not None and float(pos_viol) > eq.max_joint_limit_violation_rate:
-        quality_violations.append("joint_limit_violation_rate")
-    if vel_viol is not None and float(vel_viol) > eq.max_vel_limit_violation_rate:
-        quality_violations.append("vel_limit_violation_rate")
-    if acc_viol is not None and float(acc_viol) > eq.max_acc_limit_violation_rate:
-        quality_violations.append("acc_limit_violation_rate")
-    if root_pos_err is not None and float(root_pos_err) > eq.max_root_pos_err_m:
-        quality_violations.append("root_pos_err_m")
-    if root_ori_err_deg is not None and float(root_ori_err_deg) > eq.max_root_ori_err_deg:
-        quality_violations.append("root_ori_err_deg")
-    if (
-        (forearm_l_deg is not None and float(forearm_l_deg) > eq.max_forearm_direction_err_deg)
-        or (forearm_r_deg is not None and float(forearm_r_deg) > eq.max_forearm_direction_err_deg)
-    ):
-        quality_violations.append("forearm_direction_error_deg")
-    if torso_up_deg is not None and float(torso_up_deg) > eq.max_torso_up_err_deg:
-        quality_violations.append("torso_up_error_deg")
-
-    exec_status = (
-        "failed_fall"
-        if fell_at_step is not None
-        else ("passed" if not quality_violations else "degraded")
+    gate_eval = evaluate_execution_quality_gates(
+        rl_metrics=rl_metrics,
+        human_fidelity=human_rl_fid if isinstance(human_rl_fid, dict) else None,
+        worst_self_collision_mm=float(worst_self_collision_mm),
+        fell=fell_at_step is not None,
+        thresholds=eq,
     )
+    quality_violations: list[str] = gate_eval["violations"]
+    exec_status: str = gate_eval["status"]
     rl_metrics_report: dict[str, Any] = {
         **rl_metrics,
         "worst_self_collision_mm": worst_self_collision_mm,
@@ -386,6 +361,7 @@ def _build_execution_verdict(
         "torso_up_err_deg": float(torso_up_deg) if torso_up_deg is not None else None,
         "root_xy_range_ratio": float(root_xy_range_ratio) if root_xy_range_ratio is not None else None,
         "root_xy_vel_corr": float(root_xy_vel_corr) if root_xy_vel_corr is not None else None,
+        "human_xy_rmse_m": float(human_xy_rmse_m) if human_xy_rmse_m is not None else None,
         "rms_jerk_rad_s3": rms_jerk,
         "acc_power_above_6hz_ratio": acc_gt6,
         "action_da_rms": rl_metrics["action_da_rms"],
@@ -403,6 +379,7 @@ def _build_execution_verdict(
         "vel_limit_violation_rate": vel_viol,
         "acc_limit_violation_rate": acc_viol,
         "quality_violations": quality_violations,
+        "quality_violation_details": gate_eval["violation_details"],
         "policy_checkpoint": str(resolved_rl_policy),
     }
     return rl_metrics_report, physical_execution
